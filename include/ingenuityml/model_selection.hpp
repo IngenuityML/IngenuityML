@@ -154,6 +154,60 @@ public:
 };
 
 /**
+ * Stratified Group K-Fold. Groups do not overlap across test folds.
+ * shuffle matches scikit-learn's per-group permutation.
+ */
+class StratifiedGroupKFold {
+private:
+    int n_splits_;
+    bool shuffle_;
+    int random_state_;
+
+public:
+    StratifiedGroupKFold(int n_splits = 5, bool shuffle = false, int random_state = -1);
+
+    std::vector<std::pair<std::vector<int>, std::vector<int>>> split(
+        const MatrixXd& X, const VectorXd& y, const VectorXd& groups) const;
+    int get_n_splits() const { return n_splits_; }
+    Params get_params() const;
+    void set_params(const Params& params);
+};
+
+/**
+ * Leave-One-Group-Out. One split per distinct group, groups in sorted order.
+ */
+class LeaveOneGroupOut {
+private:
+    mutable int n_splits_ = 0;
+
+public:
+    LeaveOneGroupOut() = default;
+
+    std::vector<std::pair<std::vector<int>, std::vector<int>>> split(
+        const MatrixXd& X, const VectorXd& y, const VectorXd& groups) const;
+    int get_n_splits() const { return n_splits_; }
+    int get_n_splits(const VectorXd& groups) const;
+};
+
+/**
+ * Leave-P-Groups-Out. Test sets are combinations of p distinct groups.
+ */
+class LeavePGroupsOut {
+private:
+    int n_groups_;
+    mutable int n_splits_ = 0;
+
+public:
+    explicit LeavePGroupsOut(int n_groups = 2);
+
+    std::vector<std::pair<std::vector<int>, std::vector<int>>> split(
+        const MatrixXd& X, const VectorXd& y, const VectorXd& groups) const;
+    int get_n_splits() const { return n_splits_; }
+    int get_n_splits(const VectorXd& groups) const;
+    Params get_params() const;
+};
+
+/**
  * ShuffleSplit cross-validator
  */
 class ShuffleSplit : public BaseCrossValidator {
@@ -267,6 +321,39 @@ public:
  */
 VectorXd cross_val_score(Estimator& estimator, const MatrixXd& X, const VectorXd& y,
                         const BaseCrossValidator& cv, const std::string& scoring = "accuracy");
+
+struct CrossValidateResult {
+    VectorXd test_score;
+    VectorXd train_score;
+    VectorXd fit_time;
+    VectorXd score_time;
+};
+
+CrossValidateResult cross_validate(Estimator& estimator, const MatrixXd& X, const VectorXd& y,
+                                   const BaseCrossValidator& cv, const std::string& scoring = "r2",
+                                   bool return_train_score = false);
+
+VectorXd cross_val_predict(Estimator& estimator, const MatrixXd& X, const VectorXd& y,
+                           const BaseCrossValidator& cv);
+
+struct LearningCurveResult {
+    VectorXd train_sizes;
+    MatrixXd train_scores;
+    MatrixXd test_scores;
+};
+
+LearningCurveResult learning_curve(Estimator& estimator, const MatrixXd& X, const VectorXd& y,
+                                   const BaseCrossValidator& cv, const VectorXd& train_sizes,
+                                   const std::string& scoring = "r2", bool fractions = true);
+
+struct ValidationCurveResult {
+    MatrixXd train_scores;
+    MatrixXd test_scores;
+};
+
+ValidationCurveResult validation_curve(Estimator& estimator, const MatrixXd& X, const VectorXd& y,
+                                       const std::string& param_name, const VectorXd& param_range,
+                                       const BaseCrossValidator& cv, const std::string& scoring = "r2");
 
 /**
  * Grid search cross-validation

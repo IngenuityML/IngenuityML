@@ -1,51 +1,188 @@
 #include "ingenuityml/ensemble_wrappers.hpp"
 #include "ingenuityml/base.hpp"
+#include "ingenuityml/extratree.hpp"
+#include "ingenuityml/model_selection.hpp"
 #include <random>
 #include <algorithm>
+#include <array>
+#include <cstdint>
 #include <numeric>
 #include <unordered_map>
+#include <unordered_set>
 #include <set>
+
+namespace {
+
+constexpr uint32_t kRandMax = 2147483647u;
+
+class NumpyStream {
+public:
+    explicit NumpyStream(uint32_t seed) {
+        uint32_t state = seed;
+        for (int index = 0; index < 624; ++index) {
+            key_[static_cast<size_t>(index)] = state;
+            state = 1812433253u * (state ^ (state >> 30)) + static_cast<uint32_t>(index) + 1u;
+        }
+    }
+
+    uint32_t randint(uint32_t high) {
+        if (high <= 1) {
+            return 0;
+        }
+        const uint32_t maximum = high - 1;
+        uint32_t mask = maximum;
+        mask |= mask >> 1;
+        mask |= mask >> 2;
+        mask |= mask >> 4;
+        mask |= mask >> 8;
+        mask |= mask >> 16;
+        uint32_t draw = 0;
+        do {
+            draw = next() & mask;
+        } while (draw > maximum);
+        return draw;
+    }
+
+private:
+    std::array<uint32_t, 624> key_{};
+    int position_ = 624;
+
+    void twist() {
+        for (int index = 0; index < 227; ++index) {
+            const uint32_t mixed = (key_[static_cast<size_t>(index)] & 0x80000000u) |
+                                   (key_[static_cast<size_t>(index + 1)] & 0x7fffffffu);
+            key_[static_cast<size_t>(index)] =
+                key_[static_cast<size_t>(index + 397)] ^ (mixed >> 1) ^ (mixed & 1u ? 0x9908b0dfu : 0u);
+        }
+        for (int index = 227; index < 623; ++index) {
+            const uint32_t mixed = (key_[static_cast<size_t>(index)] & 0x80000000u) |
+                                   (key_[static_cast<size_t>(index + 1)] & 0x7fffffffu);
+            key_[static_cast<size_t>(index)] =
+                key_[static_cast<size_t>(index - 227)] ^ (mixed >> 1) ^ (mixed & 1u ? 0x9908b0dfu : 0u);
+        }
+        const uint32_t mixed = (key_[623] & 0x80000000u) | (key_[0] & 0x7fffffffu);
+        key_[623] = key_[396] ^ (mixed >> 1) ^ (mixed & 1u ? 0x9908b0dfu : 0u);
+        position_ = 0;
+    }
+
+    uint32_t next() {
+        if (position_ == 624) {
+            twist();
+        }
+        uint32_t value = key_[static_cast<size_t>(position_++)];
+        value ^= value >> 11;
+        value ^= (value << 7) & 0x9d2c5680u;
+        value ^= (value << 15) & 0xefc60000u;
+        value ^= value >> 18;
+        return value;
+    }
+};
+
+std::vector<int> sample_without_replacement(int n_population, int n_samples, NumpyStream& rng) {
+    if (n_samples == n_population) {
+        std::vector<int> identity(static_cast<size_t>(n_population));
+        std::iota(identity.begin(), identity.end(), 0);
+        return identity;
+    }
+    const double ratio = static_cast<double>(n_samples) / static_cast<double>(n_population);
+    if (ratio > 0.01 && ratio < 0.99) {
+        std::vector<int> values(static_cast<size_t>(n_population));
+        std::iota(values.begin(), values.end(), 0);
+        for (int index = n_population - 1; index > 0; --index) {
+            const int other = static_cast<int>(rng.randint(static_cast<uint32_t>(index + 1)));
+            std::swap(values[static_cast<size_t>(index)], values[static_cast<size_t>(other)]);
+        }
+        values.resize(static_cast<size_t>(n_samples));
+        return values;
+    }
+    if (ratio < 0.2) {
+        std::vector<int> out(static_cast<size_t>(n_samples));
+        std::unordered_set<int> selected;
+        for (int index = 0; index < n_samples; ++index) {
+            int draw = static_cast<int>(rng.randint(static_cast<uint32_t>(n_population)));
+            while (selected.count(draw) != 0) {
+                draw = static_cast<int>(rng.randint(static_cast<uint32_t>(n_population)));
+            }
+            selected.insert(draw);
+            out[static_cast<size_t>(index)] = draw;
+        }
+        return out;
+    }
+    std::vector<int> out(static_cast<size_t>(n_samples));
+    std::iota(out.begin(), out.end(), 0);
+    for (int index = n_samples; index < n_population; ++index) {
+        const int draw = static_cast<int>(rng.randint(static_cast<uint32_t>(index + 1)));
+        if (draw < n_samples) {
+            out[static_cast<size_t>(draw)] = index;
+        }
+    }
+    return out;
+}
+
+std::vector<int> draw_indices(NumpyStream& rng, bool bootstrap, int n_population, int n_draws) {
+    if (bootstrap) {
+        std::vector<int> indices(static_cast<size_t>(n_draws));
+        for (int index = 0; index < n_draws; ++index) {
+            indices[static_cast<size_t>(index)] = static_cast<int>(rng.randint(static_cast<uint32_t>(n_population)));
+        }
+        return indices;
+    }
+    return sample_without_replacement(n_population, n_draws, rng);
+}
+
+ingenuityml::MatrixXd take_rows(const ingenuityml::MatrixXd& source, const std::vector<int>& rows) {
+    ingenuityml::MatrixXd out(static_cast<Eigen::Index>(rows.size()), source.cols());
+    for (size_t index = 0; index < rows.size(); ++index) {
+        out.row(static_cast<Eigen::Index>(index)) = source.row(rows[index]);
+    }
+    return out;
+}
+
+ingenuityml::VectorXd take_targets(const ingenuityml::VectorXd& source, const std::vector<int>& rows) {
+    ingenuityml::VectorXd out(static_cast<Eigen::Index>(rows.size()));
+    for (size_t index = 0; index < rows.size(); ++index) {
+        out(static_cast<Eigen::Index>(index)) = source(rows[index]);
+    }
+    return out;
+}
+
+ingenuityml::MatrixXd take_columns(const ingenuityml::MatrixXd& X, const std::vector<int>& columns) {
+    ingenuityml::MatrixXd sliced(X.rows(), static_cast<Eigen::Index>(columns.size()));
+    for (Eigen::Index row = 0; row < X.rows(); ++row) {
+        for (size_t column = 0; column < columns.size(); ++column) {
+            sliced(row, static_cast<Eigen::Index>(column)) = X(row, columns[column]);
+        }
+    }
+    return sliced;
+}
+
+void assign_estimator_seed(ingenuityml::Estimator& estimator, int seed) {
+    ingenuityml::Params params = estimator.get_params();
+    if (params.find("random_state") == params.end()) {
+        return;
+    }
+    NumpyStream stream(static_cast<uint32_t>(seed));
+    params["random_state"] = std::to_string(static_cast<int>(stream.randint(kRandMax)));
+    estimator.set_params(params);
+}
+
+}  // namespace
 
 namespace ingenuityml {
 namespace ensemble {
 
-// Helper function for bootstrap sampling
-static std::vector<int> bootstrap_indices(int n, int max_samples, std::mt19937& rng) {
-    int n_samples = (max_samples > 0 && max_samples < n) ? max_samples : n;
-    std::uniform_int_distribution<int> uni(0, n - 1);
-    std::vector<int> idx(n_samples);
-    for (int i = 0; i < n_samples; ++i) {
-        idx[i] = uni(rng);
-    }
-    return idx;
-}
-
-// Helper function for feature sampling
-static std::vector<int> sample_features(int n_features, int max_features, std::mt19937& rng) {
-    if (max_features <= 0 || max_features >= n_features) {
-        std::vector<int> all_features(n_features);
-        std::iota(all_features.begin(), all_features.end(), 0);
-        return all_features;
-    }
-    
-    std::vector<int> all_features(n_features);
-    std::iota(all_features.begin(), all_features.end(), 0);
-    std::shuffle(all_features.begin(), all_features.end(), rng);
-    all_features.resize(max_features);
-    return all_features;
-}
-
 // BaggingClassifier implementation
 
 BaggingClassifier::BaggingClassifier(
-    std::shared_ptr<Classifier> base_estimator,
+    ClassifierFactory base_estimator,
     int n_estimators,
     int max_samples,
     int max_features,
-    int random_state
-) : base_estimator_(base_estimator), n_estimators_(n_estimators),
+    int random_state,
+    bool bootstrap
+) : base_estimator_(std::move(base_estimator)), n_estimators_(n_estimators),
     max_samples_(max_samples), max_features_(max_features),
-    random_state_(random_state), fitted_(false) {
+    random_state_(random_state), bootstrap_(bootstrap), fitted_(false) {
     if (!base_estimator_) {
         throw std::invalid_argument("Base estimator must not be null");
     }
@@ -69,36 +206,43 @@ Estimator& BaggingClassifier::fit(const MatrixXd& X, const VectorXd& y) {
     }
     
     estimators_.clear();
+    estimator_features_.clear();
     estimators_.reserve(n_estimators_);
-    
-    std::mt19937 rng(random_state_ >= 0 ? random_state_ : std::random_device{}());
-    
-    for (int i = 0; i < n_estimators_; ++i) {
-        // Bootstrap sample
-        std::vector<int> sample_indices = bootstrap_indices(n_samples, max_samples_, rng);
-        std::vector<int> feature_indices = sample_features(n_features, max_features_, rng);
-        
-        // Create bootstrap data
-        MatrixXd X_bootstrap(sample_indices.size(), feature_indices.size());
-        VectorXd y_bootstrap(sample_indices.size());
-        
-        for (size_t j = 0; j < sample_indices.size(); ++j) {
-            for (size_t k = 0; k < feature_indices.size(); ++k) {
-                X_bootstrap(j, k) = X(sample_indices[j], feature_indices[k]);
-            }
-            y_bootstrap(j) = y(sample_indices[j]);
-        }
-        
-        // Clone and fit estimator
-        auto estimator = base_estimator_;
-        // Cast Classifier to Estimator to access fit
-        Estimator* est = dynamic_cast<Estimator*>(estimator.get());
-        if (est) {
-            est->fit(X_bootstrap, y_bootstrap);
-        } else {
+    const int sample_draws = max_samples_ <= 0 ? n_samples : max_samples_;
+    const int feature_draws = max_features_ <= 0 ? n_features : max_features_;
+    NumpyStream forest(random_state_ >= 0 ? static_cast<uint32_t>(random_state_) : std::random_device{}());
+    for (int estimator_index = 0; estimator_index < n_estimators_; ++estimator_index) {
+        const int seed = static_cast<int>(forest.randint(kRandMax));
+        auto estimator = base_estimator_();
+        Estimator* fitted = dynamic_cast<Estimator*>(estimator.get());
+        if (fitted == nullptr) {
             throw std::runtime_error("Base estimator must inherit from both Estimator and Classifier");
         }
-        estimators_.push_back(estimator);
+        assign_estimator_seed(*fitted, seed);
+        NumpyStream index_rng(static_cast<uint32_t>(seed));
+        std::vector<int> feature_indices = draw_indices(index_rng, false, n_features, feature_draws);
+        std::vector<int> sample_indices = draw_indices(index_rng, bootstrap_, n_samples, sample_draws);
+        if (auto* tree = dynamic_cast<tree::ExtraTreeClassifier*>(estimator.get())) {
+            VectorXd weights = VectorXd::Zero(n_samples);
+            for (int sample : sample_indices) {
+                weights(sample) += 1.0;
+            }
+            const MatrixXd features = take_columns(X, feature_indices);
+            tree->fit(features, y, weights);
+        } else {
+            MatrixXd X_bootstrap(static_cast<Eigen::Index>(sample_indices.size()), static_cast<Eigen::Index>(feature_indices.size()));
+            VectorXd y_bootstrap(static_cast<Eigen::Index>(sample_indices.size()));
+            for (size_t row = 0; row < sample_indices.size(); ++row) {
+                for (size_t column = 0; column < feature_indices.size(); ++column) {
+                    X_bootstrap(static_cast<Eigen::Index>(row), static_cast<Eigen::Index>(column)) =
+                        X(sample_indices[row], feature_indices[column]);
+                }
+                y_bootstrap(static_cast<Eigen::Index>(row)) = y(sample_indices[row]);
+            }
+            fitted->fit(X_bootstrap, y_bootstrap);
+        }
+        estimators_.push_back(std::move(estimator));
+        estimator_features_.push_back(std::move(feature_indices));
     }
     
     fitted_ = true;
@@ -110,28 +254,13 @@ VectorXi BaggingClassifier::predict_classes(const MatrixXd& X) const {
         throw std::runtime_error("BaggingClassifier must be fitted before predict");
     }
     
-    VectorXi predictions = VectorXi::Zero(X.rows());
-    
-    // Voting
-    for (int i = 0; i < X.rows(); ++i) {
-        std::unordered_map<int, int> votes;
-        for (const auto& estimator : estimators_) {
-            VectorXi pred = estimator->predict_classes(X.row(i));
-            votes[pred(0)]++;
-        }
-        
-        // Find class with most votes
-        int max_votes = 0;
-        int predicted_class = classes_(0);
-        for (const auto& [cls, count] : votes) {
-            if (count > max_votes) {
-                max_votes = count;
-                predicted_class = cls;
-            }
-        }
-        predictions(i) = predicted_class;
+    const MatrixXd proba = predict_proba(X);
+    VectorXi predictions(X.rows());
+    for (Eigen::Index row = 0; row < X.rows(); ++row) {
+        Eigen::Index best = 0;
+        proba.row(row).maxCoeff(&best);
+        predictions(row) = classes_(best);
     }
-    
     return predictions;
 }
 
@@ -141,10 +270,8 @@ MatrixXd BaggingClassifier::predict_proba(const MatrixXd& X) const {
     }
     
     MatrixXd proba = MatrixXd::Zero(X.rows(), classes_.size());
-    
-    for (const auto& estimator : estimators_) {
-        MatrixXd est_proba = estimator->predict_proba(X);
-        proba += est_proba;
+    for (size_t index = 0; index < estimators_.size(); ++index) {
+        proba += estimators_[index]->predict_proba(take_columns(X, estimator_features_[index]));
     }
     
     proba /= estimators_.size();
@@ -186,14 +313,15 @@ Estimator& BaggingClassifier::set_params(const Params& params) {
 // BaggingRegressor implementation
 
 BaggingRegressor::BaggingRegressor(
-    std::shared_ptr<Regressor> base_estimator,
+    RegressorFactory base_estimator,
     int n_estimators,
     int max_samples,
     int max_features,
-    int random_state
-) : base_estimator_(base_estimator), n_estimators_(n_estimators),
+    int random_state,
+    bool bootstrap
+) : base_estimator_(std::move(base_estimator)), n_estimators_(n_estimators),
     max_samples_(max_samples), max_features_(max_features),
-    random_state_(random_state), fitted_(false) {
+    random_state_(random_state), bootstrap_(bootstrap), fitted_(false) {
     if (!base_estimator_) {
         throw std::invalid_argument("Base estimator must not be null");
     }
@@ -206,33 +334,42 @@ Estimator& BaggingRegressor::fit(const MatrixXd& X, const VectorXd& y) {
     int n_features = X.cols();
     
     estimators_.clear();
+    estimator_features_.clear();
     estimators_.reserve(n_estimators_);
-    
-    std::mt19937 rng(random_state_ >= 0 ? random_state_ : std::random_device{}());
-    
-    for (int i = 0; i < n_estimators_; ++i) {
-        std::vector<int> sample_indices = bootstrap_indices(n_samples, max_samples_, rng);
-        std::vector<int> feature_indices = sample_features(n_features, max_features_, rng);
-        
-        MatrixXd X_bootstrap(sample_indices.size(), feature_indices.size());
-        VectorXd y_bootstrap(sample_indices.size());
-        
-        for (size_t j = 0; j < sample_indices.size(); ++j) {
-            for (size_t k = 0; k < feature_indices.size(); ++k) {
-                X_bootstrap(j, k) = X(sample_indices[j], feature_indices[k]);
-            }
-            y_bootstrap(j) = y(sample_indices[j]);
-        }
-        
-        auto estimator = base_estimator_;
-        // Cast Regressor to Estimator to access fit
-        Estimator* est = dynamic_cast<Estimator*>(estimator.get());
-        if (est) {
-            est->fit(X_bootstrap, y_bootstrap);
-        } else {
+    const int sample_draws = max_samples_ <= 0 ? n_samples : max_samples_;
+    const int feature_draws = max_features_ <= 0 ? n_features : max_features_;
+    NumpyStream forest(random_state_ >= 0 ? static_cast<uint32_t>(random_state_) : std::random_device{}());
+    for (int estimator_index = 0; estimator_index < n_estimators_; ++estimator_index) {
+        const int seed = static_cast<int>(forest.randint(kRandMax));
+        auto estimator = base_estimator_();
+        Estimator* fitted = dynamic_cast<Estimator*>(estimator.get());
+        if (fitted == nullptr) {
             throw std::runtime_error("Base estimator must inherit from both Estimator and Regressor");
         }
-        estimators_.push_back(estimator);
+        assign_estimator_seed(*fitted, seed);
+        NumpyStream index_rng(static_cast<uint32_t>(seed));
+        std::vector<int> feature_indices = draw_indices(index_rng, false, n_features, feature_draws);
+        std::vector<int> sample_indices = draw_indices(index_rng, bootstrap_, n_samples, sample_draws);
+        if (auto* tree = dynamic_cast<tree::ExtraTreeRegressor*>(estimator.get())) {
+            VectorXd weights = VectorXd::Zero(n_samples);
+            for (int sample : sample_indices) {
+                weights(sample) += 1.0;
+            }
+            tree->fit(take_columns(X, feature_indices), y, weights);
+        } else {
+            MatrixXd X_bootstrap(static_cast<Eigen::Index>(sample_indices.size()), static_cast<Eigen::Index>(feature_indices.size()));
+            VectorXd y_bootstrap(static_cast<Eigen::Index>(sample_indices.size()));
+            for (size_t row = 0; row < sample_indices.size(); ++row) {
+                for (size_t column = 0; column < feature_indices.size(); ++column) {
+                    X_bootstrap(static_cast<Eigen::Index>(row), static_cast<Eigen::Index>(column)) =
+                        X(sample_indices[row], feature_indices[column]);
+                }
+                y_bootstrap(static_cast<Eigen::Index>(row)) = y(sample_indices[row]);
+            }
+            fitted->fit(X_bootstrap, y_bootstrap);
+        }
+        estimators_.push_back(std::move(estimator));
+        estimator_features_.push_back(std::move(feature_indices));
     }
     
     fitted_ = true;
@@ -245,9 +382,8 @@ VectorXd BaggingRegressor::predict(const MatrixXd& X) const {
     }
     
     VectorXd predictions = VectorXd::Zero(X.rows());
-    
-    for (const auto& estimator : estimators_) {
-        predictions += estimator->predict(X);
+    for (size_t index = 0; index < estimators_.size(); ++index) {
+        predictions += estimators_[index]->predict(take_columns(X, estimator_features_[index]));
     }
     
     predictions /= estimators_.size();
@@ -327,10 +463,10 @@ VectorXi VotingClassifier::predict_classes(const MatrixXd& X) const {
                 votes[pred(0)]++;
             }
             
-            int max_votes = 0;
+            int max_votes = -1;
             int predicted_class = classes_(0);
             for (const auto& [cls, count] : votes) {
-                if (count > max_votes) {
+                if (count > max_votes || (count == max_votes && cls < predicted_class)) {
                     max_votes = count;
                     predicted_class = cls;
                 }
@@ -450,6 +586,38 @@ Estimator& VotingRegressor::set_params(const Params& params) {
     return *this;
 }
 
+namespace {
+
+int stacking_probability_width(int n_classes) {
+    return n_classes == 2 ? 1 : n_classes;
+}
+
+int stacking_probability_start(int n_classes) {
+    return n_classes == 2 ? 1 : 0;
+}
+
+ingenuityml::MatrixXd stacked_probabilities(
+    const std::vector<std::pair<std::string, std::shared_ptr<ingenuityml::Classifier>>>& estimators,
+    const ingenuityml::MatrixXd& features, int n_classes) {
+    const int width = stacking_probability_width(n_classes);
+    const int start = stacking_probability_start(n_classes);
+    ingenuityml::MatrixXd meta(features.rows(), static_cast<Eigen::Index>(width * static_cast<int>(estimators.size())));
+    int block = 0;
+    for (const auto& item : estimators) {
+        ingenuityml::MatrixXd probabilities = item.second->predict_proba(features);
+        if (probabilities.cols() < start + width) {
+            throw std::runtime_error("Base classifier probabilities do not cover every class");
+        }
+        for (int column = 0; column < width; ++column) {
+            meta.col(block + column) = probabilities.col(start + column);
+        }
+        block += width;
+    }
+    return meta;
+}
+
+}  // namespace
+
 // StackingClassifier implementation
 
 StackingClassifier::StackingClassifier(
@@ -466,52 +634,46 @@ StackingClassifier::StackingClassifier(
 
 Estimator& StackingClassifier::fit(const MatrixXd& X, const VectorXd& y) {
     validation::check_X_y(X, y);
-    
-    // Fit base estimators
-    for (auto& [name, estimator] : base_estimators_) {
-        // Cast Classifier to Estimator to access fit
-        Estimator* est = dynamic_cast<Estimator*>(estimator.get());
-        if (est) {
-            est->fit(X, y);
-        } else {
+    std::set<int> unique_classes;
+    for (Eigen::Index row = 0; row < y.size(); ++row) {
+        unique_classes.insert(static_cast<int>(y(row)));
+    }
+    classes_.resize(static_cast<Eigen::Index>(unique_classes.size()));
+    int class_index = 0;
+    for (int label : unique_classes) {
+        classes_(class_index++) = label;
+    }
+    const int n_classes = static_cast<int>(classes_.size());
+    const int width = stacking_probability_width(n_classes);
+    const int start = stacking_probability_start(n_classes);
+    MatrixXd meta_features = MatrixXd::Zero(X.rows(), static_cast<Eigen::Index>(width * static_cast<int>(base_estimators_.size())));
+    const auto folds = model_selection::StratifiedKFold(5, false, -1).split(X, y);
+    int block = 0;
+    for (auto& item : base_estimators_) {
+        Estimator* estimator = dynamic_cast<Estimator*>(item.second.get());
+        if (estimator == nullptr) {
             throw std::runtime_error("Base estimator must inherit from both Estimator and Classifier");
         }
-    }
-    
-    // Create meta features (predictions from base estimators)
-    MatrixXd meta_features = MatrixXd::Zero(X.rows(), base_estimators_.size() * 2); // proba + decision
-    int col_idx = 0;
-    for (const auto& [name, estimator] : base_estimators_) {
-        MatrixXd proba = estimator->predict_proba(X);
-        VectorXd decision = estimator->decision_function(X);
-        
-        // Use first two columns of proba and decision
-        for (int i = 0; i < X.rows(); ++i) {
-            if (proba.cols() > 0) meta_features(i, col_idx) = proba(i, 0);
-            if (proba.cols() > 1) meta_features(i, col_idx + 1) = proba(i, 1);
+        for (const auto& fold : folds) {
+            estimator->fit(take_rows(X, fold.first), take_targets(y, fold.first));
+            MatrixXd probabilities = item.second->predict_proba(take_rows(X, fold.second));
+            if (probabilities.cols() < start + width) {
+                throw std::runtime_error("A cross-validation fold did not contain every class");
+            }
+            for (size_t row = 0; row < fold.second.size(); ++row) {
+                for (int column = 0; column < width; ++column) {
+                    meta_features(fold.second[row], block + column) = probabilities(static_cast<Eigen::Index>(row), start + column);
+                }
+            }
         }
-        col_idx += 2;
+        estimator->fit(X, y);
+        block += width;
     }
-    
-    // Fit meta classifier - cast Classifier to Estimator to access fit
-    Estimator* meta_est = dynamic_cast<Estimator*>(meta_classifier_.get());
-    if (meta_est) {
-        meta_est->fit(meta_features, y);
-    } else {
+    Estimator* meta_estimator = dynamic_cast<Estimator*>(meta_classifier_.get());
+    if (meta_estimator == nullptr) {
         throw std::runtime_error("Meta classifier must inherit from both Estimator and Classifier");
     }
-    
-    // Find unique classes
-    std::set<int> unique_classes_set;
-    for (int i = 0; i < y.size(); ++i) {
-        unique_classes_set.insert(static_cast<int>(y(i)));
-    }
-    classes_.resize(unique_classes_set.size());
-    int idx = 0;
-    for (int cls : unique_classes_set) {
-        classes_(idx++) = cls;
-    }
-    
+    meta_estimator->fit(meta_features, y);
     fitted_ = true;
     return *this;
 }
@@ -521,19 +683,7 @@ VectorXi StackingClassifier::predict_classes(const MatrixXd& X) const {
         throw std::runtime_error("StackingClassifier must be fitted before predict");
     }
     
-    // Get meta features
-    MatrixXd meta_features = MatrixXd::Zero(X.rows(), base_estimators_.size() * 2);
-    int col_idx = 0;
-    for (const auto& [name, estimator] : base_estimators_) {
-        MatrixXd proba = estimator->predict_proba(X);
-        for (int i = 0; i < X.rows(); ++i) {
-            if (proba.cols() > 0) meta_features(i, col_idx) = proba(i, 0);
-            if (proba.cols() > 1) meta_features(i, col_idx + 1) = proba(i, 1);
-        }
-        col_idx += 2;
-    }
-    
-    return meta_classifier_->predict_classes(meta_features);
+    return meta_classifier_->predict_classes(stacked_probabilities(base_estimators_, X, static_cast<int>(classes_.size())));
 }
 
 MatrixXd StackingClassifier::predict_proba(const MatrixXd& X) const {
@@ -541,18 +691,7 @@ MatrixXd StackingClassifier::predict_proba(const MatrixXd& X) const {
         throw std::runtime_error("StackingClassifier must be fitted before predict_proba");
     }
     
-    MatrixXd meta_features = MatrixXd::Zero(X.rows(), base_estimators_.size() * 2);
-    int col_idx = 0;
-    for (const auto& [name, estimator] : base_estimators_) {
-        MatrixXd proba = estimator->predict_proba(X);
-        for (int i = 0; i < X.rows(); ++i) {
-            if (proba.cols() > 0) meta_features(i, col_idx) = proba(i, 0);
-            if (proba.cols() > 1) meta_features(i, col_idx + 1) = proba(i, 1);
-        }
-        col_idx += 2;
-    }
-    
-    return meta_classifier_->predict_proba(meta_features);
+    return meta_classifier_->predict_proba(stacked_probabilities(base_estimators_, X, static_cast<int>(classes_.size())));
 }
 
 VectorXd StackingClassifier::decision_function(const MatrixXd& X) const {
@@ -560,18 +699,7 @@ VectorXd StackingClassifier::decision_function(const MatrixXd& X) const {
         throw std::runtime_error("StackingClassifier must be fitted before decision_function");
     }
     
-    MatrixXd meta_features = MatrixXd::Zero(X.rows(), base_estimators_.size() * 2);
-    int col_idx = 0;
-    for (const auto& [name, estimator] : base_estimators_) {
-        MatrixXd proba = estimator->predict_proba(X);
-        for (int i = 0; i < X.rows(); ++i) {
-            if (proba.cols() > 0) meta_features(i, col_idx) = proba(i, 0);
-            if (proba.cols() > 1) meta_features(i, col_idx + 1) = proba(i, 1);
-        }
-        col_idx += 2;
-    }
-    
-    return meta_classifier_->decision_function(meta_features);
+    return meta_classifier_->decision_function(stacked_probabilities(base_estimators_, X, static_cast<int>(classes_.size())));
 }
 
 Params StackingClassifier::get_params() const {
@@ -602,34 +730,29 @@ StackingRegressor::StackingRegressor(
 
 Estimator& StackingRegressor::fit(const MatrixXd& X, const VectorXd& y) {
     validation::check_X_y(X, y);
-    
-    // Fit base estimators
-    for (auto& [name, estimator] : base_estimators_) {
-        // Cast Regressor to Estimator to access fit
-        Estimator* est = dynamic_cast<Estimator*>(estimator.get());
-        if (est) {
-            est->fit(X, y);
-        } else {
+    MatrixXd meta_features = MatrixXd::Zero(X.rows(), static_cast<Eigen::Index>(base_estimators_.size()));
+    const auto folds = model_selection::KFold(5, false, -1).split(X, y);
+    int column = 0;
+    for (auto& item : base_estimators_) {
+        Estimator* estimator = dynamic_cast<Estimator*>(item.second.get());
+        if (estimator == nullptr) {
             throw std::runtime_error("Base estimator must inherit from both Estimator and Regressor");
         }
+        for (const auto& fold : folds) {
+            estimator->fit(take_rows(X, fold.first), take_targets(y, fold.first));
+            VectorXd prediction = item.second->predict(take_rows(X, fold.second));
+            for (size_t row = 0; row < fold.second.size(); ++row) {
+                meta_features(fold.second[row], column) = prediction(static_cast<Eigen::Index>(row));
+            }
+        }
+        estimator->fit(X, y);
+        ++column;
     }
-    
-    // Create meta features
-    MatrixXd meta_features = MatrixXd::Zero(X.rows(), base_estimators_.size());
-    int col_idx = 0;
-    for (const auto& [name, estimator] : base_estimators_) {
-        VectorXd pred = estimator->predict(X);
-        meta_features.col(col_idx++) = pred;
-    }
-    
-    // Fit meta regressor - cast Regressor to Estimator to access fit
-    Estimator* meta_est = dynamic_cast<Estimator*>(meta_regressor_.get());
-    if (meta_est) {
-        meta_est->fit(meta_features, y);
-    } else {
+    Estimator* meta_estimator = dynamic_cast<Estimator*>(meta_regressor_.get());
+    if (meta_estimator == nullptr) {
         throw std::runtime_error("Meta regressor must inherit from both Estimator and Regressor");
     }
-    
+    meta_estimator->fit(meta_features, y);
     fitted_ = true;
     return *this;
 }

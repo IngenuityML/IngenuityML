@@ -3,6 +3,7 @@
 #include "base.hpp"
 #include <Eigen/Dense>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace ingenuityml {
@@ -59,6 +60,32 @@ double homogeneity_score(const VectorXi& labels_true, const VectorXi& labels_pre
 double completeness_score(const VectorXi& labels_true, const VectorXi& labels_pred);
 double v_measure_score(const VectorXi& labels_true, const VectorXi& labels_pred);
 double fowlkes_mallows_score(const VectorXi& labels_true, const VectorXi& labels_pred);
+
+// Named scores used by model selection. "mse" and "mae" are sign-flipped.
+double score_predictions(const std::string& scoring, const VectorXd& y_true, const VectorXd& y_pred);
+
+class Scorer {
+private:
+    std::string name_;
+    bool greater_is_better_;
+
+public:
+    Scorer(std::string name, bool greater_is_better = true);
+    double score(const Estimator& estimator, const MatrixXd& X, const VectorXd& y) const;
+    const std::string& name() const { return name_; }
+    bool greater_is_better() const { return greater_is_better_; }
+};
+
+Scorer make_scorer(const std::string& name, bool greater_is_better = true);
+
+// Curves and pairwise distances
+std::tuple<VectorXd, VectorXd, VectorXd> roc_curve(const VectorXi& y_true, const VectorXd& y_score,
+                                                    int pos_label = 1, bool drop_intermediate = true);
+std::tuple<VectorXd, VectorXd, VectorXd> precision_recall_curve(const VectorXi& y_true, const VectorXd& y_score,
+                                                                 int pos_label = 1, bool drop_intermediate = false);
+double auc(const VectorXd& x, const VectorXd& y);
+MatrixXd euclidean_distances(const MatrixXd& X, const MatrixXd& Y);
+MatrixXd cosine_similarity(const MatrixXd& X, const MatrixXd& Y);
 
 // Utility functions
 std::vector<int> unique_values(const VectorXi& vec);

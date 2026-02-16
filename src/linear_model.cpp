@@ -4,6 +4,64 @@
 #include <fstream>
 #include <set>
 #include <cmath>
+#include <algorithm>
+#include <stdexcept>
+
+namespace {
+
+double soft_threshold(double value, double threshold) {
+    if (value > threshold) return value - threshold;
+    if (value < -threshold) return value + threshold;
+    return 0.0;
+}
+
+// Objective matches sklearn: (1 / 2n) ||y - Xw||^2 + alpha * l1_ratio * ||w||_1
+// + 0.5 * alpha * (1 - l1_ratio) * ||w||^2. The intercept is not penalized.
+void fit_elastic_net_coordinate_descent(const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y,
+                                        double alpha, double l1_ratio, bool fit_intercept,
+                                        int max_iter, double tol,
+                                        ingenuityml::VectorXd& coef, double& intercept) {
+    ingenuityml::MatrixXd X_work = X;
+    ingenuityml::VectorXd y_work = y;
+    ingenuityml::VectorXd X_mean = ingenuityml::VectorXd::Zero(X.cols());
+    double y_mean = 0.0;
+    if (fit_intercept) {
+        X_mean = X.colwise().mean();
+        y_mean = y.mean();
+        X_work.rowwise() -= X_mean.transpose();
+        y_work.array() -= y_mean;
+    }
+
+    const int n_samples = X_work.rows();
+    const int n_features = X_work.cols();
+    coef = ingenuityml::VectorXd::Zero(n_features);
+    const double l1 = alpha * l1_ratio;
+    const double l2 = alpha * (1.0 - l1_ratio);
+    const double inv_n = 1.0 / static_cast<double>(n_samples);
+
+    ingenuityml::VectorXd col_norms(n_features);
+    for (int j = 0; j < n_features; ++j) {
+        col_norms(j) = X_work.col(j).squaredNorm() * inv_n;
+    }
+
+    ingenuityml::VectorXd y_pred = ingenuityml::VectorXd::Zero(n_samples);
+    for (int iter = 0; iter < max_iter; ++iter) {
+        ingenuityml::VectorXd coef_old = coef;
+        for (int j = 0; j < n_features; ++j) {
+            const double tmp = coef(j);
+            const double rho = X_work.col(j).dot(y_work - y_pred + X_work.col(j) * tmp) * inv_n;
+            const double denom = col_norms(j) + l2;
+            coef(j) = denom > 0.0 ? soft_threshold(rho, l1) / denom : 0.0;
+            y_pred += X_work.col(j) * (coef(j) - tmp);
+        }
+        if ((coef - coef_old).norm() < tol) {
+            break;
+        }
+    }
+    intercept = fit_intercept ? (y_mean - X_mean.dot(coef)) : 0.0;
+}
+
+}
 
 namespace ingenuityml {
 namespace linear_model {
@@ -207,44 +265,23 @@ void Ridge::load_from_file(const std::string& path) {
     fitted_ = true;
 }
 
-// Lasso implementation (simplified - just framework)
-Lasso::Lasso(double alpha, bool fit_intercept, bool copy_X, int n_jobs)
-    : coef_(), intercept_(0.0), fitted_(false), alpha_(alpha), 
-      fit_intercept_(fit_intercept), copy_X_(copy_X), n_jobs_(n_jobs) {}
+Lasso::Lasso(double alpha, bool fit_intercept, bool copy_X, int n_jobs, int max_iter, double tol)
+    : coef_(), intercept_(0.0), fitted_(false), alpha_(alpha),
+      fit_intercept_(fit_intercept), copy_X_(copy_X), n_jobs_(n_jobs),
+      max_iter_(max_iter), tol_(tol) {}
 
 Estimator& Lasso::fit(const MatrixXd& X, const VectorXd& y) {
     if (alpha_ <= 0.0) {
         throw std::invalid_argument("alpha must be positive");
     }
-    validation::check_X_y(X, y);
-    
-    // Simplified implementation - just use Ridge for now
-    // In a full implementation, this would use coordinate descent
-    MatrixXd X_work = copy_X_ ? X : X;
-    VectorXd y_work = y;
-    
-    if (fit_intercept_) {
-        VectorXd X_mean = X_work.colwise().mean();
-        double y_mean = y_work.mean();
-        
-        X_work.rowwise() -= X_mean.transpose();
-        y_work.array() -= y_mean;
-        
-        MatrixXd XtX = X_work.transpose() * X_work;
-        MatrixXd regularization = alpha_ * MatrixXd::Identity(X.cols(), X.cols());
-        VectorXd Xty = X_work.transpose() * y_work;
-        
-        coef_ = (XtX + regularization).ldlt().solve(Xty);
-        intercept_ = y_mean - X_mean.dot(coef_);
-    } else {
-        MatrixXd XtX = X_work.transpose() * X_work;
-        MatrixXd regularization = alpha_ * MatrixXd::Identity(X.cols(), X.cols());
-        VectorXd Xty = X_work.transpose() * y_work;
-        
-        coef_ = (XtX + regularization).ldlt().solve(Xty);
-        intercept_ = 0.0;
+    if (max_iter_ <= 0) {
+        throw std::invalid_argument("max_iter must be positive");
     }
-    
+    if (tol_ <= 0.0) {
+        throw std::invalid_argument("tol must be positive");
+    }
+    validation::check_X_y(X, y);
+    fit_elastic_net_coordinate_descent(X, y, alpha_, 1.0, fit_intercept_, max_iter_, tol_, coef_, intercept_);
     fitted_ = true;
     return *this;
 }
@@ -271,7 +308,9 @@ Params Lasso::get_params() const {
         {"alpha", std::to_string(alpha_)},
         {"fit_intercept", fit_intercept_ ? "true" : "false"},
         {"copy_X", copy_X_ ? "true" : "false"},
-        {"n_jobs", std::to_string(n_jobs_)}
+        {"n_jobs", std::to_string(n_jobs_)},
+        {"max_iter", std::to_string(max_iter_)},
+        {"tol", std::to_string(tol_)}
     };
 }
 
@@ -280,6 +319,8 @@ Estimator& Lasso::set_params(const Params& params) {
     fit_intercept_ = utils::get_param_bool(params, "fit_intercept", fit_intercept_);
     copy_X_ = utils::get_param_bool(params, "copy_X", copy_X_);
     n_jobs_ = utils::get_param_int(params, "n_jobs", n_jobs_);
+    max_iter_ = utils::get_param_int(params, "max_iter", max_iter_);
+    tol_ = utils::get_param_double(params, "tol", tol_);
     return *this;
 }
 
@@ -301,66 +342,15 @@ Estimator& ElasticNet::fit(const MatrixXd& X, const VectorXd& y) {
     if (l1_ratio_ < 0.0 || l1_ratio_ > 1.0) {
         throw std::invalid_argument("l1_ratio must be between 0 and 1");
     }
-    validation::check_X_y(X, y);
-    
-    MatrixXd X_work = copy_X_ ? X : X;
-    VectorXd y_work = y;
-    
-    if (fit_intercept_) {
-        VectorXd X_mean = X_work.colwise().mean();
-        double y_mean = y_work.mean();
-        
-        X_work.rowwise() -= X_mean.transpose();
-        y_work.array() -= y_mean;
-        
-        // Elastic Net: combines L1 and L2 regularization
-        // Regularization = α * (l1_ratio * L1 + (1 - l1_ratio) * L2)
-        double l1_reg = alpha_ * l1_ratio_;
-        double l2_reg = alpha_ * (1.0 - l1_ratio_);
-        
-        MatrixXd XtX = X_work.transpose() * X_work;
-        MatrixXd regularization = l2_reg * MatrixXd::Identity(X.cols(), X.cols());
-        VectorXd Xty = X_work.transpose() * y_work;
-        
-        // Solve with L2 part, then apply soft thresholding for L1
-        coef_ = (XtX + regularization).ldlt().solve(Xty);
-        
-        // Apply soft thresholding for L1 regularization
-        for (int i = 0; i < coef_.size(); ++i) {
-            if (coef_(i) > l1_reg) {
-                coef_(i) -= l1_reg;
-            } else if (coef_(i) < -l1_reg) {
-                coef_(i) += l1_reg;
-            } else {
-                coef_(i) = 0.0;
-            }
-        }
-        
-        intercept_ = y_mean - X_mean.dot(coef_);
-    } else {
-        double l1_reg = alpha_ * l1_ratio_;
-        double l2_reg = alpha_ * (1.0 - l1_ratio_);
-        
-        MatrixXd XtX = X_work.transpose() * X_work;
-        MatrixXd regularization = l2_reg * MatrixXd::Identity(X.cols(), X.cols());
-        VectorXd Xty = X_work.transpose() * y_work;
-        
-        coef_ = (XtX + regularization).ldlt().solve(Xty);
-        
-        // Apply soft thresholding
-        for (int i = 0; i < coef_.size(); ++i) {
-            if (coef_(i) > l1_reg) {
-                coef_(i) -= l1_reg;
-            } else if (coef_(i) < -l1_reg) {
-                coef_(i) += l1_reg;
-            } else {
-                coef_(i) = 0.0;
-            }
-        }
-        
-        intercept_ = 0.0;
+    if (max_iter_ <= 0) {
+        throw std::invalid_argument("max_iter must be positive");
     }
-    
+    if (tol_ <= 0.0) {
+        throw std::invalid_argument("tol must be positive");
+    }
+    validation::check_X_y(X, y);
+    fit_elastic_net_coordinate_descent(
+        X, y, alpha_, l1_ratio_, fit_intercept_, max_iter_, tol_, coef_, intercept_);
     fitted_ = true;
     return *this;
 }
@@ -413,7 +403,8 @@ bool ElasticNet::is_fitted() const {
 LogisticRegression::LogisticRegression(double C, bool fit_intercept, int max_iter, 
                                       double tol, int random_state)
     : coef_(), intercept_(0.0), fitted_(false), C_(C), fit_intercept_(fit_intercept),
-      max_iter_(max_iter), tol_(tol), random_state_(random_state), n_classes_(0) {}
+      max_iter_(max_iter), tol_(tol), random_state_(random_state), n_classes_(0),
+      coef_multi_(), intercept_multi_() {}
 
 // Sigmoid function
 static double sigmoid(double z) {
@@ -498,8 +489,53 @@ Estimator& LogisticRegression::fit(const MatrixXd& X, const VectorXd& y) {
             coef_ = weights;
         }
     } else {
-        // Multi-class: One-vs-Rest approach
-        throw std::runtime_error("Multi-class LogisticRegression not yet implemented");
+        // Multinomial logistic regression with L2 penalty, matching sklearn's default.
+        const int n_samples = X.rows();
+        const int n_features = X.cols();
+        const double lambda = 1.0 / C_;
+        const double learning_rate = 0.1;
+        coef_multi_ = MatrixXd::Zero(n_features, n_classes_);
+        intercept_multi_ = VectorXd::Zero(n_classes_);
+
+        MatrixXd Y = MatrixXd::Zero(n_samples, n_classes_);
+        for (int i = 0; i < n_samples; ++i) {
+            const int label = static_cast<int>(y(i));
+            for (int k = 0; k < n_classes_; ++k) {
+                if (classes_[k] == label) {
+                    Y(i, k) = 1.0;
+                    break;
+                }
+            }
+        }
+
+        for (int iter = 0; iter < max_iter_; ++iter) {
+            MatrixXd logits = X * coef_multi_;
+            if (fit_intercept_) {
+                logits.rowwise() += intercept_multi_.transpose();
+            }
+            MatrixXd probs(n_samples, n_classes_);
+            for (int i = 0; i < n_samples; ++i) {
+                double max_logit = logits.row(i).maxCoeff();
+                double sum_exp = 0.0;
+                for (int k = 0; k < n_classes_; ++k) {
+                    probs(i, k) = std::exp(logits(i, k) - max_logit);
+                    sum_exp += probs(i, k);
+                }
+                probs.row(i) /= sum_exp;
+            }
+            MatrixXd residual = (probs - Y) / static_cast<double>(n_samples);
+            MatrixXd grad_w = X.transpose() * residual + lambda * coef_multi_;
+            VectorXd grad_b = residual.colwise().sum();
+            coef_multi_ -= learning_rate * grad_w;
+            if (fit_intercept_) {
+                intercept_multi_ -= learning_rate * grad_b;
+            }
+            if (grad_w.norm() < tol_) {
+                break;
+            }
+        }
+        coef_ = coef_multi_.col(0);
+        intercept_ = fit_intercept_ ? intercept_multi_(0) : 0.0;
     }
     
     fitted_ = true;
@@ -511,17 +547,28 @@ VectorXi LogisticRegression::predict_classes(const MatrixXd& X) const {
         throw std::runtime_error("LogisticRegression must be fitted before predict");
     }
     
+    if (n_classes_ > 2) {
+        if (X.cols() != coef_multi_.rows()) {
+            throw std::runtime_error("X must have the same number of features as training data");
+        }
+        MatrixXd logits = X * coef_multi_;
+        if (fit_intercept_) {
+            logits.rowwise() += intercept_multi_.transpose();
+        }
+        VectorXi predictions(X.rows());
+        for (int i = 0; i < logits.rows(); ++i) {
+            Eigen::Index best = 0;
+            logits.row(i).maxCoeff(&best);
+            predictions(i) = classes_[static_cast<int>(best)];
+        }
+        return predictions;
+    }
+
     VectorXd decision = decision_function(X);
     VectorXi predictions(decision.size());
-    
     for (int i = 0; i < decision.size(); ++i) {
-        if (n_classes_ == 2) {
-            predictions(i) = (decision(i) >= 0.0) ? classes_[1] : classes_[0];
-        } else {
-            predictions(i) = classes_[0]; // Placeholder for multi-class
-        }
+        predictions(i) = (decision(i) >= 0.0) ? classes_[1] : classes_[0];
     }
-    
     return predictions;
 }
 
@@ -530,20 +577,33 @@ MatrixXd LogisticRegression::predict_proba(const MatrixXd& X) const {
         throw std::runtime_error("LogisticRegression must be fitted before predict_proba");
     }
     
-    VectorXd decision = decision_function(X);
     MatrixXd proba(X.rows(), n_classes_);
-    
-    if (n_classes_ == 2) {
-        for (int i = 0; i < decision.size(); ++i) {
-            double prob_pos = sigmoid(decision(i));
-            proba(i, 0) = 1.0 - prob_pos;
-            proba(i, 1) = prob_pos;
+    if (n_classes_ > 2) {
+        if (X.cols() != coef_multi_.rows()) {
+            throw std::runtime_error("X must have the same number of features as training data");
         }
-    } else {
-        // Multi-class would need softmax
-        throw std::runtime_error("Multi-class predict_proba not yet implemented");
+        MatrixXd logits = X * coef_multi_;
+        if (fit_intercept_) {
+            logits.rowwise() += intercept_multi_.transpose();
+        }
+        for (int i = 0; i < logits.rows(); ++i) {
+            double max_logit = logits.row(i).maxCoeff();
+            double sum_exp = 0.0;
+            for (int k = 0; k < n_classes_; ++k) {
+                proba(i, k) = std::exp(logits(i, k) - max_logit);
+                sum_exp += proba(i, k);
+            }
+            proba.row(i) /= sum_exp;
+        }
+        return proba;
     }
-    
+
+    VectorXd decision = decision_function(X);
+    for (int i = 0; i < decision.size(); ++i) {
+        double prob_pos = sigmoid(decision(i));
+        proba(i, 0) = 1.0 - prob_pos;
+        proba(i, 1) = prob_pos;
+    }
     return proba;
 }
 

@@ -4,8 +4,10 @@
 #include "ingenuityml/model_selection.hpp"
 #include "ingenuityml/linear_model.hpp"
 #include "ingenuityml/svm.hpp"
+#include <array>
 #include <cmath>
 #include <algorithm>
+#include <cstdint>
 #include <numeric>
 #include <unordered_map>
 #include <map>
@@ -989,8 +991,7 @@ std::vector<int> SequentialFeatureSelector::get_support() const {
 namespace scores {
 
 double f_classif(const VectorXd& X_feature, const VectorXd& y) {
-    // Simplified F-statistic for classification
-    // Convert y to integer labels if needed
+    // One-way ANOVA F, the same statistic as sklearn.feature_selection.f_classif.
     VectorXi y_int = y.cast<int>();
     
     // Calculate between-group and within-group variance
@@ -1030,84 +1031,302 @@ double f_classif(const VectorXd& X_feature, const VectorXd& y) {
 }
 
 double f_regression(const VectorXd& X_feature, const VectorXd& y) {
-    // Simplified F-statistic for regression (uses R²)
-    // Calculate correlation
+    // sklearn f_regression: F = r^2 * (n - 2) / (1 - r^2), centered Pearson r.
+    const int n = static_cast<int>(X_feature.size());
+    if (n < 3) {
+        return 0.0;
+    }
     double x_mean = X_feature.mean();
     double y_mean = y.mean();
-    
     double numerator = 0.0;
     double x_var = 0.0;
     double y_var = 0.0;
-    
-    for (int i = 0; i < X_feature.size(); ++i) {
+    for (int i = 0; i < n; ++i) {
         double x_diff = X_feature(i) - x_mean;
         double y_diff = y(i) - y_mean;
         numerator += x_diff * y_diff;
         x_var += x_diff * x_diff;
         y_var += y_diff * y_diff;
     }
-    
-    if (x_var == 0.0 || y_var == 0.0) {
+    if (x_var <= 0.0 || y_var <= 0.0) {
         return 0.0;
     }
-    
-    double correlation = numerator / std::sqrt(x_var * y_var);
-    return correlation * correlation; // Return R² as proxy for F-statistic
+    double r = numerator / std::sqrt(x_var * y_var);
+    double r2 = std::min(1.0, r * r);
+    if (r2 >= 1.0 - 1e-15) {
+        return std::numeric_limits<double>::infinity();
+    }
+    return r2 * static_cast<double>(n - 2) / (1.0 - r2);
 }
+
+namespace {
+
+bool nearly_integer(double value) {
+    return std::abs(value - std::round(value)) < 1e-8;
+}
+
+double discrete_mutual_info(const std::vector<int>& x_labels, const std::vector<int>& y_labels) {
+    const double n = static_cast<double>(x_labels.size());
+    if (n <= 0.0) {
+        return 0.0;
+    }
+    std::map<std::pair<int, int>, double> joint;
+    std::map<int, double> px;
+    std::map<int, double> py;
+    for (size_t i = 0; i < x_labels.size(); ++i) {
+        joint[{x_labels[i], y_labels[i]}] += 1.0;
+        px[x_labels[i]] += 1.0;
+        py[y_labels[i]] += 1.0;
+    }
+    double mi = 0.0;
+    for (const auto& [key, count] : joint) {
+        double pxy = count / n;
+        double p_x = px[key.first] / n;
+        double p_y = py[key.second] / n;
+        mi += pxy * std::log(pxy / (p_x * p_y));
+    }
+    return mi;
+}
+
+std::vector<int> labels_for_mi(const VectorXd& values) {
+    std::vector<int> labels(static_cast<size_t>(values.size()));
+    bool discrete = true;
+    for (int i = 0; i < values.size(); ++i) {
+        if (!nearly_integer(values(i))) {
+            discrete = false;
+            break;
+        }
+    }
+    if (discrete) {
+        for (int i = 0; i < values.size(); ++i) {
+            labels[static_cast<size_t>(i)] = static_cast<int>(std::llround(values(i)));
+        }
+        return labels;
+    }
+    const int n_bins = std::max(2, static_cast<int>(std::sqrt(static_cast<double>(values.size()))));
+    double min_val = values.minCoeff();
+    double max_val = values.maxCoeff();
+    double width = (max_val - min_val) / static_cast<double>(n_bins);
+    if (width <= 0.0) {
+        std::fill(labels.begin(), labels.end(), 0);
+        return labels;
+    }
+    for (int i = 0; i < values.size(); ++i) {
+        int bin = static_cast<int>((values(i) - min_val) / width);
+        labels[static_cast<size_t>(i)] = std::min(n_bins - 1, std::max(0, bin));
+    }
+    return labels;
+}
+
+class NumpyStream {
+public:
+    explicit NumpyStream(uint32_t seed) {
+        uint32_t state = seed;
+        for (int index = 0; index < 624; ++index) {
+            key_[static_cast<size_t>(index)] = state;
+            state = 1812433253u * (state ^ (state >> 30)) + static_cast<uint32_t>(index) + 1u;
+        }
+    }
+
+    double random() {
+        const double high = static_cast<double>(next() >> 5) * 67108864.0;
+        const double low = static_cast<double>(next() >> 6);
+        return (high + low) / 9007199254740992.0;
+    }
+
+    double standard_normal() {
+        if (has_gauss_) {
+            has_gauss_ = false;
+            return cached_gauss_;
+        }
+        double x1 = 0.0;
+        double x2 = 0.0;
+        double radius = 0.0;
+        do {
+            x1 = 2.0 * random() - 1.0;
+            x2 = 2.0 * random() - 1.0;
+            radius = x1 * x1 + x2 * x2;
+        } while (radius >= 1.0 || radius == 0.0);
+        const double factor = std::sqrt(-2.0 * std::log(radius) / radius);
+        cached_gauss_ = factor * x1;
+        has_gauss_ = true;
+        return factor * x2;
+    }
+
+private:
+    std::array<uint32_t, 624> key_{};
+    int position_ = 624;
+    bool has_gauss_ = false;
+    double cached_gauss_ = 0.0;
+
+    void twist() {
+        for (int index = 0; index < 227; ++index) {
+            const uint32_t mixed = (key_[static_cast<size_t>(index)] & 0x80000000u) |
+                                   (key_[static_cast<size_t>(index + 1)] & 0x7fffffffu);
+            key_[static_cast<size_t>(index)] =
+                key_[static_cast<size_t>(index + 397)] ^ (mixed >> 1) ^ (mixed & 1u ? 0x9908b0dfu : 0u);
+        }
+        for (int index = 227; index < 623; ++index) {
+            const uint32_t mixed = (key_[static_cast<size_t>(index)] & 0x80000000u) |
+                                   (key_[static_cast<size_t>(index + 1)] & 0x7fffffffu);
+            key_[static_cast<size_t>(index)] =
+                key_[static_cast<size_t>(index - 227)] ^ (mixed >> 1) ^ (mixed & 1u ? 0x9908b0dfu : 0u);
+        }
+        const uint32_t mixed = (key_[623] & 0x80000000u) | (key_[0] & 0x7fffffffu);
+        key_[623] = key_[396] ^ (mixed >> 1) ^ (mixed & 1u ? 0x9908b0dfu : 0u);
+        position_ = 0;
+    }
+
+    uint32_t next() {
+        if (position_ == 624) {
+            twist();
+        }
+        uint32_t value = key_[static_cast<size_t>(position_++)];
+        value ^= value >> 11;
+        value ^= (value << 7) & 0x9d2c5680u;
+        value ^= (value << 15) & 0xefc60000u;
+        value ^= value >> 18;
+        return value;
+    }
+};
+
+double population_scale(double sum_of_squares, double sum, int count) {
+    const double mean = sum / static_cast<double>(count);
+    double variance = sum_of_squares / static_cast<double>(count) - mean * mean;
+    if (variance < 0.0) {
+        variance = 0.0;
+    }
+    const double deviation = std::sqrt(variance);
+    return deviation == 0.0 ? 1.0 : deviation;
+}
+
+double digamma_positive(int value) {
+    constexpr double euler = 0.5772156649015328606;
+    double result = -euler;
+    for (int term = 1; term < value; ++term) {
+        result += 1.0 / static_cast<double>(term);
+    }
+    return result;
+}
+
+} // namespace
 
 double mutual_info_classif(const VectorXd& X_feature, const VectorXd& y) {
-    // Simplified mutual information - uses correlation as proxy
-    return std::abs(f_regression(X_feature, y));
+    // Discrete mutual information in nats. Integer features match
+    // sklearn mutual_info_classif(..., discrete_features=True).
+    return discrete_mutual_info(labels_for_mi(X_feature), labels_for_mi(y));
 }
 
-double mutual_info_regression(const VectorXd& X_feature, const VectorXd& y) {
-    // Simplified mutual information - uses correlation as proxy
-    return std::abs(f_regression(X_feature, y));
+double mutual_info_regression(const VectorXd& X_feature, const VectorXd& y, int n_neighbors, int random_state) {
+    if (X_feature.size() != y.size()) {
+        throw std::invalid_argument("X_feature and y must have the same number of samples");
+    }
+    if (n_neighbors < 1) {
+        throw std::invalid_argument("n_neighbors must be at least 1");
+    }
+    const int n_samples = static_cast<int>(X_feature.size());
+    if (n_samples <= n_neighbors) {
+        throw std::invalid_argument("n_neighbors must be smaller than the number of samples");
+    }
+    double feature_sum = 0.0;
+    double feature_square = 0.0;
+    double target_sum = 0.0;
+    double target_square = 0.0;
+    for (int row = 0; row < n_samples; ++row) {
+        feature_sum += X_feature(row);
+        feature_square += X_feature(row) * X_feature(row);
+        target_sum += y(row);
+        target_square += y(row) * y(row);
+    }
+    const double feature_scale = population_scale(feature_square, feature_sum, n_samples);
+    const double target_scale = population_scale(target_square, target_sum, n_samples);
+    std::vector<double> feature(static_cast<size_t>(n_samples));
+    std::vector<double> target(static_cast<size_t>(n_samples));
+    double feature_abs = 0.0;
+    double target_abs = 0.0;
+    for (int row = 0; row < n_samples; ++row) {
+        feature[static_cast<size_t>(row)] = X_feature(row) / feature_scale;
+        target[static_cast<size_t>(row)] = y(row) / target_scale;
+        feature_abs += std::abs(feature[static_cast<size_t>(row)]);
+        target_abs += std::abs(target[static_cast<size_t>(row)]);
+    }
+    const double feature_noise = 1e-10 * std::max(1.0, feature_abs / static_cast<double>(n_samples));
+    const double target_noise = 1e-10 * std::max(1.0, target_abs / static_cast<double>(n_samples));
+    NumpyStream rng(static_cast<uint32_t>(random_state < 0 ? 0 : random_state));
+    for (int row = 0; row < n_samples; ++row) {
+        feature[static_cast<size_t>(row)] += feature_noise * rng.standard_normal();
+    }
+    for (int row = 0; row < n_samples; ++row) {
+        target[static_cast<size_t>(row)] += target_noise * rng.standard_normal();
+    }
+
+    double neighbor_x = 0.0;
+    double neighbor_y = 0.0;
+    std::vector<double> distances(static_cast<size_t>(n_samples - 1));
+    for (int row = 0; row < n_samples; ++row) {
+        int cursor = 0;
+        for (int other = 0; other < n_samples; ++other) {
+            if (other == row) {
+                continue;
+            }
+            const double dx = std::abs(feature[static_cast<size_t>(row)] - feature[static_cast<size_t>(other)]);
+            const double dy = std::abs(target[static_cast<size_t>(row)] - target[static_cast<size_t>(other)]);
+            distances[static_cast<size_t>(cursor++)] = std::max(dx, dy);
+        }
+        std::nth_element(distances.begin(), distances.begin() + (n_neighbors - 1), distances.end());
+        const double radius = std::nextafter(distances[static_cast<size_t>(n_neighbors - 1)], 0.0);
+        int count_x = 0;
+        int count_y = 0;
+        for (int other = 0; other < n_samples; ++other) {
+            if (other == row) {
+                continue;
+            }
+            if (std::abs(feature[static_cast<size_t>(row)] - feature[static_cast<size_t>(other)]) <= radius) {
+                ++count_x;
+            }
+            if (std::abs(target[static_cast<size_t>(row)] - target[static_cast<size_t>(other)]) <= radius) {
+                ++count_y;
+            }
+        }
+        neighbor_x += digamma_positive(count_x + 1);
+        neighbor_y += digamma_positive(count_y + 1);
+    }
+    const double mi = digamma_positive(n_samples) + digamma_positive(n_neighbors) -
+                      neighbor_x / static_cast<double>(n_samples) - neighbor_y / static_cast<double>(n_samples);
+    return std::max(0.0, mi);
 }
 
 double chi2(const VectorXd& X_feature, const VectorXi& y) {
-    // Simplified chi-squared statistic
-    // Discretize X_feature into bins
-    int n_bins = 10;
-    double min_val = X_feature.minCoeff();
-    double max_val = X_feature.maxCoeff();
-    double bin_width = (max_val - min_val) / n_bins;
-    
-    if (bin_width == 0.0) {
+    // sklearn chi2: observed class sums of a non-negative feature versus
+    // expected sums under class-frequency independence.
+    const int n = static_cast<int>(X_feature.size());
+    if (n == 0) {
         return 0.0;
     }
-    
-    // Count occurrences in each bin for each class
-    std::unordered_map<int, std::unordered_map<int, int>> contingency;
-    std::unordered_map<int, int> class_counts;
-    
-    for (int i = 0; i < X_feature.size(); ++i) {
-        int bin = std::min(static_cast<int>((X_feature(i) - min_val) / bin_width), n_bins - 1);
+    std::map<int, double> observed;
+    std::map<int, double> class_count;
+    double feature_sum = 0.0;
+    for (int i = 0; i < n; ++i) {
+        if (X_feature(i) < 0.0) {
+            throw std::invalid_argument("chi2 requires non-negative features");
+        }
         int label = y(i);
-        contingency[bin][label]++;
-        class_counts[label]++;
+        observed[label] += X_feature(i);
+        class_count[label] += 1.0;
+        feature_sum += X_feature(i);
     }
-    
-    // Calculate chi-squared statistic
+    if (feature_sum <= 0.0) {
+        return 0.0;
+    }
     double chi2_stat = 0.0;
-    int n = X_feature.size();
-    
-    for (const auto& [bin, class_map] : contingency) {
-        int bin_total = 0;
-        for (const auto& [label, count] : class_map) {
-            bin_total += count;
-        }
-        
-        for (const auto& [label, observed] : class_map) {
-            int class_total = class_counts[label];
-            double expected = (static_cast<double>(bin_total) * class_total) / n;
-            if (expected > 0) {
-                double diff = observed - expected;
-                chi2_stat += (diff * diff) / expected;
-            }
+    const double n_d = static_cast<double>(n);
+    for (const auto& [label, obs] : observed) {
+        double expected = (class_count[label] / n_d) * feature_sum;
+        if (expected > 0.0) {
+            double diff = obs - expected;
+            chi2_stat += (diff * diff) / expected;
         }
     }
-    
     return chi2_stat;
 }
 

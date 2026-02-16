@@ -25,11 +25,12 @@ private:
     int n_features_;
     bool fitted_ = false;
     std::vector<tree::ExtraTreeRegressor> trees_;
+    std::vector<std::vector<int>> categories_;
 
 public:
-    RandomTreesEmbedding(int n_estimators = 100, int max_depth = -1,
+    RandomTreesEmbedding(int n_estimators = 100, int max_depth = 5,
                          int min_samples_split = 2, int min_samples_leaf = 1,
-                         int max_features = -1, bool bootstrap = false,
+                         int max_features = 1, bool bootstrap = false,
                          int random_state = -1)
         : n_estimators_(n_estimators), max_depth_(max_depth),
           min_samples_split_(min_samples_split), min_samples_leaf_(min_samples_leaf),

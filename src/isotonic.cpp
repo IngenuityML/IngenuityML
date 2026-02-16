@@ -2,6 +2,7 @@
 #include "ingenuityml/base.hpp"
 #include <algorithm>
 #include <cmath>
+#include <vector>
 
 namespace ingenuityml {
 namespace isotonic {
@@ -17,110 +18,67 @@ Estimator& IsotonicRegression::fit(const MatrixXd& X, const VectorXd& y) {
         throw std::invalid_argument("IsotonicRegression requires 1D input");
     }
     
-    // Create pairs of (x, y) and sort
+    // Weighted pool-adjacent-violators. Decreasing fits are an increasing fit on -y.
     std::vector<std::pair<double, double>> points;
+    points.reserve(static_cast<size_t>(X.rows()));
+    const double y_sign = increasing_ ? 1.0 : -1.0;
     for (int i = 0; i < X.rows(); ++i) {
-        points.push_back({X(i, 0), y(i)});
+        points.push_back({X(i, 0), y_sign * y(i)});
     }
-    
-    if (increasing_) {
-        std::sort(points.begin(), points.end());
-    } else {
-        std::sort(points.begin(), points.end(), std::greater<std::pair<double, double>>());
-    }
-    
-    // Pool Adjacent Violators Algorithm (PAV) - simplified
-    thresholds_.clear();
+    std::sort(points.begin(), points.end(), [](const auto& a, const auto& b) {
+        return a.first < b.first;
+    });
+
+    std::vector<double> xs;
+    std::vector<double> ys;
+    std::vector<double> ws;
     for (const auto& point : points) {
-        thresholds_.push_back(point);
-    }
-    
-    // Apply PAV (Pool Adjacent Violators Algorithm) to ensure monotonicity
-    // Pool groups of adjacent violators until monotonicity is achieved
-    bool changed = true;
-    const int MAX_ITERATIONS = thresholds_.size() * 2;  // Reasonable upper bound
-    int iterations = 0;
-    
-    while (changed && iterations < MAX_ITERATIONS) {
-        changed = false;
-        
-        // Find and pool adjacent violators
-        for (size_t i = 0; i < thresholds_.size() - 1; ++i) {
-            bool is_violation = false;
-            if (increasing_) {
-                is_violation = thresholds_[i].second > thresholds_[i + 1].second;
-            } else {
-                is_violation = thresholds_[i].second < thresholds_[i + 1].second;
-            }
-            
-            if (is_violation) {
-                // Find the extent of the violation group
-                size_t start = i;
-                size_t end = i + 1;
-                
-                // Extend backward
-                while (start > 0) {
-                    bool prev_violation = increasing_ 
-                        ? thresholds_[start - 1].second > thresholds_[start].second
-                        : thresholds_[start - 1].second < thresholds_[start].second;
-                    if (prev_violation) {
-                        start--;
-                    } else {
-                        break;
-                    }
-                }
-                
-                // Extend forward
-                while (end < thresholds_.size() - 1) {
-                    bool next_violation = increasing_
-                        ? thresholds_[end].second > thresholds_[end + 1].second
-                        : thresholds_[end].second < thresholds_[end + 1].second;
-                    if (next_violation) {
-                        end++;
-                    } else {
-                        break;
-                    }
-                }
-                
-                // Pool the group: set all to the average
-                double sum = 0.0;
-                for (size_t j = start; j <= end; ++j) {
-                    sum += thresholds_[j].second;
-                }
-                double avg = sum / (end - start + 1);
-                
-                for (size_t j = start; j <= end; ++j) {
-                    thresholds_[j].second = avg;
-                }
-                
-                changed = true;
-                i = end;  // Skip ahead since we've fixed this group
-            }
-        }
-        iterations++;
-    }
-    
-    if (iterations >= MAX_ITERATIONS) {
-        // If we can't converge, at least ensure basic monotonicity by sorting
-        // This is a fallback - shouldn't normally happen
-        std::vector<double> values;
-        for (const auto& thresh : thresholds_) {
-            values.push_back(thresh.second);
-        }
-        if (increasing_) {
-            std::sort(values.begin(), values.end());
+        if (!xs.empty() && xs.back() == point.first) {
+            ys.back() += point.second;
+            ws.back() += 1.0;
         } else {
-            std::sort(values.begin(), values.end(), std::greater<double>());
-        }
-        for (size_t i = 0; i < thresholds_.size(); ++i) {
-            thresholds_[i].second = values[i];
+            xs.push_back(point.first);
+            ys.push_back(point.second);
+            ws.push_back(1.0);
         }
     }
-    
-    X_min_ = VectorXd::Constant(1, points.front().first);
-    X_max_ = VectorXd::Constant(1, points.back().first);
-    y_min_ = VectorXd::Constant(1, points.front().second);
-    y_max_ = VectorXd::Constant(1, points.back().second);
+    for (size_t i = 0; i < ys.size(); ++i) {
+        ys[i] /= ws[i];
+    }
+
+    struct Block {
+        double y;
+        double w;
+        int start;
+        int end;
+    };
+    std::vector<Block> blocks;
+    blocks.reserve(xs.size());
+    for (int i = 0; i < static_cast<int>(xs.size()); ++i) {
+        blocks.push_back(Block{ys[static_cast<size_t>(i)], ws[static_cast<size_t>(i)], i, i});
+        while (blocks.size() >= 2 && blocks[blocks.size() - 2].y > blocks.back().y) {
+            Block right = blocks.back();
+            blocks.pop_back();
+            Block left = blocks.back();
+            blocks.pop_back();
+            double w = left.w + right.w;
+            double level = (left.y * left.w + right.y * right.w) / w;
+            blocks.push_back(Block{level, w, left.start, right.end});
+        }
+    }
+
+    thresholds_.clear();
+    thresholds_.reserve(xs.size());
+    for (const Block& block : blocks) {
+        for (int i = block.start; i <= block.end; ++i) {
+            thresholds_.push_back({xs[static_cast<size_t>(i)], y_sign * block.y});
+        }
+    }
+
+    X_min_ = VectorXd::Constant(1, thresholds_.front().first);
+    X_max_ = VectorXd::Constant(1, thresholds_.back().first);
+    y_min_ = VectorXd::Constant(1, thresholds_.front().second);
+    y_max_ = VectorXd::Constant(1, thresholds_.back().second);
     
     fitted_ = true;
     return *this;
@@ -135,28 +93,23 @@ VectorXd IsotonicRegression::predict(const MatrixXd& X) const {
     
     for (int i = 0; i < X.rows(); ++i) {
         double x_val = X(i, 0);
-        
-        // Find closest threshold
-        double prediction = thresholds_[0].second;
-        double min_dist = std::abs(x_val - thresholds_[0].first);
-        
-        for (size_t j = 0; j < thresholds_.size(); ++j) {
-            double dist = std::abs(x_val - thresholds_[j].first);
-            if (dist < min_dist) {
-                min_dist = dist;
-                prediction = thresholds_[j].second;
+        double prediction = thresholds_.front().second;
+        if (x_val <= thresholds_.front().first) {
+            prediction = thresholds_.front().second;
+        } else if (x_val >= thresholds_.back().first) {
+            prediction = thresholds_.back().second;
+        } else {
+            for (size_t j = 0; j + 1 < thresholds_.size(); ++j) {
+                double x0 = thresholds_[j].first;
+                double x1 = thresholds_[j + 1].first;
+                if (x_val >= x0 && x_val <= x1) {
+                    double span = x1 - x0;
+                    double t = span > 0.0 ? (x_val - x0) / span : 0.0;
+                    prediction = thresholds_[j].second + t * (thresholds_[j + 1].second - thresholds_[j].second);
+                    break;
+                }
             }
         }
-        
-        // Linear interpolation if between thresholds
-        for (size_t j = 0; j < thresholds_.size() - 1; ++j) {
-            if (x_val >= thresholds_[j].first && x_val <= thresholds_[j + 1].first) {
-                double t = (x_val - thresholds_[j].first) / (thresholds_[j + 1].first - thresholds_[j].first);
-                prediction = thresholds_[j].second + t * (thresholds_[j + 1].second - thresholds_[j].second);
-                break;
-            }
-        }
-        
         predictions(i) = prediction;
     }
     

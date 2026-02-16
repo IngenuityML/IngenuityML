@@ -42,6 +42,9 @@ public:
     bool is_fitted() const override { return fitted_; }
     
     std::vector<int> classes() const { return classes_; }
+
+private:
+    MatrixXd class_scores(const MatrixXd& X) const;
 };
 
 /**

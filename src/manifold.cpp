@@ -356,5 +356,71 @@ Estimator& SpectralEmbedding::set_params(const Params& params) {
     return *this;
 }
 
+Estimator& ClassicalMDS::fit(const MatrixXd& X, const VectorXd& y) {
+    (void)y;
+    validation::check_X(X);
+    if (n_components_ <= 0) {
+        throw std::invalid_argument("n_components must be positive");
+    }
+    MatrixXd distances = pairwise_distances(X);
+    const int n = static_cast<int>(distances.rows());
+    const int comps = std::min(n_components_, n);
+    MatrixXd B = distances.array().square().matrix();
+    VectorXd column_means = B.colwise().mean();
+    B.rowwise() -= column_means.transpose();
+    VectorXd row_means = B.rowwise().mean();
+    B.colwise() -= row_means;
+    B *= -0.5;
+
+    Eigen::SelfAdjointEigenSolver<MatrixXd> solver(B);
+    if (solver.info() != Eigen::Success) {
+        throw std::runtime_error("Eigen decomposition failed in ClassicalMDS");
+    }
+    VectorXd evals = solver.eigenvalues().reverse().head(comps);
+    MatrixXd evecs = solver.eigenvectors().rowwise().reverse().leftCols(comps);
+    for (int j = 0; j < comps; ++j) {
+        Eigen::Index pivot = 0;
+        evecs.col(j).cwiseAbs().maxCoeff(&pivot);
+        if (evecs(pivot, j) < 0.0) {
+            evecs.col(j) *= -1.0;
+        }
+    }
+    eigenvalues_ = evals;
+    embedding_ = MatrixXd::Zero(n, comps);
+    for (int j = 0; j < comps; ++j) {
+        double scale = evals(j) > 0.0 ? std::sqrt(evals(j)) : 0.0;
+        embedding_.col(j) = evecs.col(j) * scale;
+    }
+    fitted_ = true;
+    return *this;
+}
+
+MatrixXd ClassicalMDS::transform(const MatrixXd& X) const {
+    if (!fitted_) {
+        throw std::runtime_error("ClassicalMDS must be fitted before transform");
+    }
+    (void)X;
+    return embedding_;
+}
+
+MatrixXd ClassicalMDS::inverse_transform(const MatrixXd& X) const {
+    (void)X;
+    throw std::runtime_error("ClassicalMDS does not support inverse_transform");
+}
+
+MatrixXd ClassicalMDS::fit_transform(const MatrixXd& X, const VectorXd& y) {
+    fit(X, y);
+    return embedding_;
+}
+
+Params ClassicalMDS::get_params() const {
+    return {{"n_components", std::to_string(n_components_)}};
+}
+
+Estimator& ClassicalMDS::set_params(const Params& params) {
+    n_components_ = utils::get_param_int(params, "n_components", n_components_);
+    return *this;
+}
+
 } // namespace manifold
 } // namespace ingenuityml

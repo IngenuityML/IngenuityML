@@ -9,6 +9,7 @@
 #include <memory>
 #include <algorithm>
 #include <fstream>
+#include <functional>
 
 namespace ingenuityml {
 namespace tree {
@@ -25,9 +26,10 @@ struct TreeNode {
     std::map<int, int> class_counts;  // For classification probability calculation
     std::unique_ptr<TreeNode> left;
     std::unique_ptr<TreeNode> right;
+    int node_id;
     
     TreeNode() : is_leaf(false), feature_index(-1), threshold(0.0), 
-                 value(0.0), class_label(-1) {}
+                 value(0.0), class_label(-1), node_id(-1) {}
 };
 
 /**
@@ -44,6 +46,8 @@ private:
     int min_samples_split_;
     int min_samples_leaf_;
     double min_impurity_decrease_;
+    int random_state_;
+    int max_features_;
     int n_classes_;
     int n_features_;
     std::vector<int> classes_;
@@ -52,9 +56,12 @@ private:
 public:
     DecisionTreeClassifier(const std::string& criterion = "gini", int max_depth = -1,
                           int min_samples_split = 2, int min_samples_leaf = 1,
-                          double min_impurity_decrease = 0.0);
+                          double min_impurity_decrease = 0.0, int random_state = -1,
+                          int max_features = -1);
+    const std::vector<int>& classes() const { return classes_; }
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight);
     VectorXi predict_classes(const MatrixXd& X) const override;
     MatrixXd predict_proba(const MatrixXd& X) const override;
     VectorXd decision_function(const MatrixXd& X) const override;
@@ -96,15 +103,22 @@ private:
     int min_samples_split_;
     int min_samples_leaf_;
     double min_impurity_decrease_;
+    int random_state_;
+    int max_features_;
+    int splitter_seed_ = -1;
     int n_features_;
     MatrixXd X_train_;
 
 public:
     DecisionTreeRegressor(const std::string& criterion = "mse", int max_depth = -1,
                          int min_samples_split = 2, int min_samples_leaf = 1,
-                         double min_impurity_decrease = 0.0);
+                         double min_impurity_decrease = 0.0, int random_state = -1,
+                         int max_features = -1);
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight);
+    void set_splitter_seed(int seed) { splitter_seed_ = seed; }
+    void replace_terminal_values(const MatrixXd& X, const std::function<double(const std::vector<int>&)>& value_of);
     VectorXd predict(const MatrixXd& X) const override;
     Params get_params() const override;
     Estimator& set_params(const Params& params) override;

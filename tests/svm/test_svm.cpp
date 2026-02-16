@@ -51,9 +51,8 @@ TEST_F(SVMTest, LinearSVCPredictClasses) {
     VectorXi y_pred = svm.predict_classes(X);
     EXPECT_EQ(y_pred.size(), n_samples);
     
-    // Check that predictions are valid class labels
     for (int i = 0; i < n_samples; ++i) {
-        EXPECT_TRUE(y_pred(i) == 1 || y_pred(i) == 0);
+        EXPECT_TRUE(y_pred(i) == 1 || y_pred(i) == -1);
     }
 }
 
@@ -112,9 +111,8 @@ TEST_F(SVMTest, LinearSVCMulticlass) {
     VectorXi y_pred = svm.predict_classes(X);
     EXPECT_EQ(y_pred.size(), n_samples);
     
-    // Check that predictions are valid class labels
     for (int i = 0; i < n_samples; ++i) {
-        EXPECT_TRUE(y_pred(i) == 1 || y_pred(i) == 0);
+        EXPECT_TRUE(y_pred(i) == 1 || y_pred(i) == -1);
     }
 }
 
@@ -146,12 +144,7 @@ TEST_F(SVMTest, LinearSVCSingleSample) {
     VectorXd y_single = VectorXd::Ones(1);
     
     svm::LinearSVC svm(1.0, 1000, 0.01);
-    svm.fit(X_single, y_single);
-    
-    EXPECT_TRUE(svm.is_fitted());
-    
-    VectorXi y_pred = svm.predict_classes(X_single);
-    EXPECT_EQ(y_pred.size(), 1);
+    EXPECT_THROW(svm.fit(X_single, y_single), std::invalid_argument);
 }
 
 TEST_F(SVMTest, LinearSVCSingleFeature) {
@@ -197,7 +190,7 @@ TEST_F(SVMTest, LinearSVCPerfectSeparation) {
     // Should achieve good accuracy on separable data
     int correct = 0;
     for (int i = 0; i < n_samples; ++i) {
-        int expected = (y_perfect(i) > 0) ? 1 : 0;  // Convert -1/1 to 0/1
+        int expected = static_cast<int>(y_perfect(i));
         if (y_pred(i) == expected) correct++;
     }
     EXPECT_GT(correct, n_samples * 0.8);  // At least 80% accuracy

@@ -160,5 +160,74 @@ public:
     double threshold() const { return threshold_; }
 };
 
+/**
+ * L1-penalized sparse inverse covariance (Friedman graphical lasso, coordinate descent).
+ * The diagonal of the precision matrix is not penalized.
+ */
+class GraphicalLasso : public Estimator {
+private:
+    double alpha_;
+    double tol_;
+    double enet_tol_;
+    int max_iter_;
+    bool assume_centered_;
+    bool fitted_ = false;
+    int n_iter_ = 0;
+    MatrixXd covariance_;
+    MatrixXd precision_;
+    VectorXd location_;
+
+public:
+    GraphicalLasso(double alpha = 0.01, double tol = 1e-4, double enet_tol = 1e-4, int max_iter = 100,
+                   bool assume_centered = false);
+
+    Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Params get_params() const override;
+    Estimator& set_params(const Params& params) override;
+    bool is_fitted() const override { return fitted_; }
+
+    const MatrixXd& covariance() const { return covariance_; }
+    const MatrixXd& precision() const { return precision_; }
+    const VectorXd& location() const { return location_; }
+    int n_iter() const { return n_iter_; }
+};
+
+/**
+ * Graphical lasso with the penalty chosen by unshuffled K-fold cross-validation.
+ * An empty alpha list builds the decreasing log-spaced grid and refines it.
+ */
+class GraphicalLassoCV : public Estimator {
+private:
+    std::vector<double> alphas_;
+    int n_alphas_;
+    int n_refinements_;
+    int cv_;
+    double tol_;
+    double enet_tol_;
+    int max_iter_;
+    bool assume_centered_;
+    bool fitted_ = false;
+    double alpha_ = 0.0;
+    int n_iter_ = 0;
+    MatrixXd covariance_;
+    MatrixXd precision_;
+    VectorXd location_;
+
+public:
+    GraphicalLassoCV(std::vector<double> alphas = {}, int n_alphas = 4, int n_refinements = 4, int cv = 5,
+                     double tol = 1e-4, double enet_tol = 1e-4, int max_iter = 100, bool assume_centered = false);
+
+    Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Params get_params() const override;
+    Estimator& set_params(const Params& params) override;
+    bool is_fitted() const override { return fitted_; }
+
+    double alpha() const { return alpha_; }
+    const MatrixXd& covariance() const { return covariance_; }
+    const MatrixXd& precision() const { return precision_; }
+    const VectorXd& location() const { return location_; }
+    int n_iter() const { return n_iter_; }
+};
+
 } // namespace covariance
 } // namespace ingenuityml

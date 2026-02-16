@@ -361,10 +361,11 @@ namespace scores {
     double mutual_info_classif(const VectorXd& X_feature, const VectorXd& y);
     
     /**
-     * mutual_info_regression - Mutual information for regression
-     * Simplified version - returns correlation-based score
+     * mutual_info_regression - Kraskov mutual information for a continuous target.
+     * A non-negative random_state adds the same NumPy noise scikit-learn adds.
      */
-    double mutual_info_regression(const VectorXd& X_feature, const VectorXd& y);
+    double mutual_info_regression(const VectorXd& X_feature, const VectorXd& y, int n_neighbors = 3,
+                                  int random_state = 0);
     
     /**
      * chi2 - Chi-squared statistic

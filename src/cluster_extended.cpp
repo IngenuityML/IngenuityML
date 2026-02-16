@@ -2,13 +2,18 @@
 #include "ingenuityml/base.hpp"
 #include "ingenuityml/kmeans.hpp"
 #include "ingenuityml/pca.hpp"
+#include <Eigen/Eigenvalues>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <random>
 #include <algorithm>
 #include <queue>
 #include <limits>
 #include <numeric>
 #include <deque>
+#include <cstdint>
+#include <map>
 #include <unordered_map>
 
 #include "ingenuityml/agglomerative.hpp"
@@ -16,111 +21,623 @@
 namespace ingenuityml {
 namespace cluster {
 
+namespace {
+
+class NumpyStream {
+public:
+    explicit NumpyStream(uint32_t seed) {
+        uint32_t state = seed;
+        for (int index = 0; index < 624; ++index) {
+            key_[static_cast<size_t>(index)] = state;
+            state = 1812433253u * (state ^ (state >> 30)) + static_cast<uint32_t>(index) + 1u;
+        }
+    }
+
+    double random() {
+        const uint32_t high = next() >> 5;
+        const uint32_t low = next() >> 6;
+        return (static_cast<double>(high) * 67108864.0 + static_cast<double>(low)) / 9007199254740992.0;
+    }
+
+    uint32_t randint(uint32_t high) {
+        if (high <= 1) {
+            return 0;
+        }
+        const uint32_t maximum = high - 1;
+        uint32_t mask = maximum;
+        mask |= mask >> 1;
+        mask |= mask >> 2;
+        mask |= mask >> 4;
+        mask |= mask >> 8;
+        mask |= mask >> 16;
+        uint32_t draw = 0;
+        do {
+            draw = next() & mask;
+        } while (draw > maximum);
+        return draw;
+    }
+
+    std::vector<int> permutation(int count) {
+        std::vector<int> values(static_cast<size_t>(count));
+        std::iota(values.begin(), values.end(), 0);
+        for (int index = count - 1; index > 0; --index) {
+            const int other = static_cast<int>(randint(static_cast<uint32_t>(index + 1)));
+            std::swap(values[static_cast<size_t>(index)], values[static_cast<size_t>(other)]);
+        }
+        return values;
+    }
+
+    void capture(std::array<uint32_t, 624>& key, int& position) const {
+        key = key_;
+        position = position_;
+    }
+
+    void restore(const std::array<uint32_t, 624>& key, int position) {
+        key_ = key;
+        position_ = position;
+    }
+
+private:
+    std::array<uint32_t, 624> key_{};
+    int position_ = 624;
+
+    void twist() {
+        for (int index = 0; index < 227; ++index) {
+            const uint32_t mixed = (key_[static_cast<size_t>(index)] & 0x80000000u) |
+                                   (key_[static_cast<size_t>(index + 1)] & 0x7fffffffu);
+            key_[static_cast<size_t>(index)] =
+                key_[static_cast<size_t>(index + 397)] ^ (mixed >> 1) ^ (mixed & 1u ? 0x9908b0dfu : 0u);
+        }
+        for (int index = 227; index < 623; ++index) {
+            const uint32_t mixed = (key_[static_cast<size_t>(index)] & 0x80000000u) |
+                                   (key_[static_cast<size_t>(index + 1)] & 0x7fffffffu);
+            key_[static_cast<size_t>(index)] =
+                key_[static_cast<size_t>(index - 227)] ^ (mixed >> 1) ^ (mixed & 1u ? 0x9908b0dfu : 0u);
+        }
+        const uint32_t mixed = (key_[623] & 0x80000000u) | (key_[0] & 0x7fffffffu);
+        key_[623] = key_[396] ^ (mixed >> 1) ^ (mixed & 1u ? 0x9908b0dfu : 0u);
+        position_ = 0;
+    }
+
+    uint32_t next() {
+        if (position_ == 624) {
+            twist();
+        }
+        uint32_t value = key_[static_cast<size_t>(position_++)];
+        value ^= value >> 11;
+        value ^= (value << 7) & 0x9d2c5680u;
+        value ^= (value << 15) & 0xefc60000u;
+        value ^= value >> 18;
+        return value;
+    }
+};
+
+int searchsorted_left(const std::vector<double>& cdf, double value) {
+    int index = 0;
+    while (index < static_cast<int>(cdf.size()) && cdf[static_cast<size_t>(index)] < value) {
+        ++index;
+    }
+    return index;
+}
+
+int searchsorted_right(const std::vector<double>& cdf, double value) {
+    int index = 0;
+    while (index < static_cast<int>(cdf.size()) && cdf[static_cast<size_t>(index)] <= value) {
+        ++index;
+    }
+    return index;
+}
+
+std::vector<int> choice_without_replacement(NumpyStream& rng, int population, int size) {
+    std::vector<double> weights(static_cast<size_t>(population), 1.0);
+    std::vector<int> found;
+    while (static_cast<int>(found.size()) < size) {
+        const int need = size - static_cast<int>(found.size());
+        std::vector<double> draws(static_cast<size_t>(need));
+        for (int index = 0; index < need; ++index) {
+            draws[static_cast<size_t>(index)] = rng.random();
+        }
+        if (!found.empty()) {
+            for (int index : found) {
+                weights[static_cast<size_t>(index)] = 0.0;
+            }
+        }
+        double total = 0.0;
+        for (double weight : weights) {
+            total += weight;
+        }
+        std::vector<double> cdf(static_cast<size_t>(population));
+        double running = 0.0;
+        for (int index = 0; index < population; ++index) {
+            running += weights[static_cast<size_t>(index)] / total;
+            cdf[static_cast<size_t>(index)] = running;
+        }
+        std::vector<char> seen(static_cast<size_t>(population), 0);
+        for (double draw : draws) {
+            int index = searchsorted_right(cdf, draw);
+            if (index >= population) {
+                index = population - 1;
+            }
+            if (seen[static_cast<size_t>(index)] == 0) {
+                seen[static_cast<size_t>(index)] = 1;
+                found.push_back(index);
+            }
+        }
+    }
+    return found;
+}
+
+std::vector<double> probability_cdf(int count) {
+    std::vector<double> cdf(static_cast<size_t>(count));
+    const double probability = 1.0 / static_cast<double>(count);
+    double running = 0.0;
+    for (int index = 0; index < count; ++index) {
+        running += probability;
+        cdf[static_cast<size_t>(index)] = running;
+    }
+    const double total = cdf.back();
+    for (double& value : cdf) {
+        value /= total;
+    }
+    return cdf;
+}
+
+double row_squared_norm(const ingenuityml::MatrixXd& data, int row) {
+    double sum = 0.0;
+    for (int feature = 0; feature < data.cols(); ++feature) {
+        const double value = data(row, feature);
+        const double square = value * value;
+        sum += square;
+    }
+    return sum;
+}
+
+double expanded_squared_distance(const ingenuityml::MatrixXd& left, int left_row, const ingenuityml::MatrixXd& right,
+                                 int right_row, double left_norm, double right_norm) {
+    double dot = 0.0;
+    for (int feature = 0; feature < left.cols(); ++feature) {
+        const double product = left(left_row, feature) * right(right_row, feature);
+        dot += product;
+    }
+    double distance = -2.0 * dot;
+    distance += left_norm;
+    distance += right_norm;
+    if (distance < 0.0) {
+        distance = 0.0;
+    }
+    return distance;
+}
+
+double plain_squared_distance(const ingenuityml::MatrixXd& left, int left_row, const ingenuityml::MatrixXd& right,
+                              int right_row) {
+    double sum = 0.0;
+    for (int feature = 0; feature < left.cols(); ++feature) {
+        const double delta = left(left_row, feature) - right(right_row, feature);
+        const double square = delta * delta;
+        sum += square;
+    }
+    return sum;
+}
+
+double validation_inertia(const ingenuityml::MatrixXd& data, const std::vector<int>& rows,
+                          const ingenuityml::MatrixXd& centers) {
+    double total = 0.0;
+    for (int row : rows) {
+        double best = std::numeric_limits<double>::infinity();
+        for (int cluster = 0; cluster < centers.rows(); ++cluster) {
+            best = std::min(best, plain_squared_distance(data, row, centers, cluster));
+        }
+        total += best;
+    }
+    return total;
+}
+
+double minibatch_update(ingenuityml::MatrixXd& centers, std::vector<double>& counts, int& since_reassign,
+                        const ingenuityml::MatrixXd& batch_data, double reassignment_ratio, NumpyStream& random_state) {
+    const int batch_size = static_cast<int>(batch_data.rows());
+    const int n_features = static_cast<int>(batch_data.cols());
+    const int n_clusters = static_cast<int>(centers.rows());
+    std::vector<int> assignments(static_cast<size_t>(batch_size));
+    double inertia = 0.0;
+    for (int index = 0; index < batch_size; ++index) {
+        double best = std::numeric_limits<double>::infinity();
+        int chosen = 0;
+        for (int cluster = 0; cluster < n_clusters; ++cluster) {
+            const double distance = plain_squared_distance(batch_data, index, centers, cluster);
+            if (distance < best) {
+                best = distance;
+                chosen = cluster;
+            }
+        }
+        assignments[static_cast<size_t>(index)] = chosen;
+        inertia += best;
+    }
+    since_reassign += batch_size;
+    bool reassign = false;
+    for (double count : counts) {
+        if (count == 0.0) {
+            reassign = true;
+            break;
+        }
+    }
+    if (since_reassign >= 10 * n_clusters) {
+        reassign = true;
+    }
+    if (reassign) {
+        since_reassign = 0;
+    }
+    ingenuityml::MatrixXd updated = centers;
+    for (int cluster = 0; cluster < n_clusters; ++cluster) {
+        double weight = 0.0;
+        std::vector<int> members;
+        for (int index = 0; index < batch_size; ++index) {
+            if (assignments[static_cast<size_t>(index)] == cluster) {
+                members.push_back(index);
+                weight += 1.0;
+            }
+        }
+        if (weight > 0.0) {
+            for (int feature = 0; feature < n_features; ++feature) {
+                updated(cluster, feature) = centers(cluster, feature) * counts[static_cast<size_t>(cluster)];
+            }
+            for (int member : members) {
+                for (int feature = 0; feature < n_features; ++feature) {
+                    updated(cluster, feature) += batch_data(member, feature);
+                }
+            }
+            counts[static_cast<size_t>(cluster)] += weight;
+            const double scale = 1.0 / counts[static_cast<size_t>(cluster)];
+            for (int feature = 0; feature < n_features; ++feature) {
+                updated(cluster, feature) *= scale;
+            }
+        }
+    }
+    if (reassign && reassignment_ratio > 0.0) {
+        double maximum = 0.0;
+        for (double count : counts) {
+            maximum = std::max(maximum, count);
+        }
+        std::vector<char> selected(static_cast<size_t>(n_clusters), 0);
+        int selected_count = 0;
+        for (int cluster = 0; cluster < n_clusters; ++cluster) {
+            if (counts[static_cast<size_t>(cluster)] < reassignment_ratio * maximum) {
+                selected[static_cast<size_t>(cluster)] = 1;
+                ++selected_count;
+            }
+        }
+        if (selected_count > static_cast<int>(0.5 * batch_size)) {
+            std::vector<int> order(static_cast<size_t>(n_clusters));
+            std::iota(order.begin(), order.end(), 0);
+            std::stable_sort(order.begin(), order.end(), [&](int left, int right) {
+                return counts[static_cast<size_t>(left)] < counts[static_cast<size_t>(right)];
+            });
+            const int keep = static_cast<int>(0.5 * batch_size);
+            for (int index = keep; index < n_clusters; ++index) {
+                const int cluster = order[static_cast<size_t>(index)];
+                if (selected[static_cast<size_t>(cluster)]) {
+                    selected[static_cast<size_t>(cluster)] = 0;
+                    --selected_count;
+                }
+            }
+        }
+        if (selected_count > 0) {
+            const std::vector<int> replacement = random_state.permutation(batch_size);
+            int replacement_index = 0;
+            for (int cluster = 0; cluster < n_clusters; ++cluster) {
+                if (!selected[static_cast<size_t>(cluster)]) {
+                    continue;
+                }
+                updated.row(cluster) = batch_data.row(replacement[static_cast<size_t>(replacement_index++)]);
+            }
+            double kept_minimum = std::numeric_limits<double>::infinity();
+            for (int cluster = 0; cluster < n_clusters; ++cluster) {
+                if (!selected[static_cast<size_t>(cluster)]) {
+                    kept_minimum = std::min(kept_minimum, counts[static_cast<size_t>(cluster)]);
+                }
+            }
+            for (int cluster = 0; cluster < n_clusters; ++cluster) {
+                if (selected[static_cast<size_t>(cluster)]) {
+                    counts[static_cast<size_t>(cluster)] = kept_minimum;
+                }
+            }
+        }
+    }
+    centers = updated;
+    return inertia;
+}
+
+ingenuityml::MatrixXd initial_centers(const ingenuityml::MatrixXd& X, NumpyStream& random_state, const std::string& init,
+                                     int n_clusters, int init_size, bool draw_validation) {
+    const int n_samples = static_cast<int>(X.rows());
+    const int n_features = static_cast<int>(X.cols());
+    std::vector<double> squared_norms(static_cast<size_t>(n_samples));
+    for (int row = 0; row < n_samples; ++row) {
+        squared_norms[static_cast<size_t>(row)] = row_squared_norm(X, row);
+    }
+    std::vector<int> validation;
+    if (draw_validation) {
+        validation.resize(static_cast<size_t>(init_size));
+        for (int draw = 0; draw < init_size; ++draw) {
+            validation[static_cast<size_t>(draw)] =
+                static_cast<int>(random_state.randint(static_cast<uint32_t>(n_samples)));
+        }
+    }
+    if (init == "random") {
+        ingenuityml::MatrixXd best_centers;
+        double best_inertia = std::numeric_limits<double>::infinity();
+        const int n_init = draw_validation ? 3 : 1;
+        for (int trial = 0; trial < n_init; ++trial) {
+            std::vector<int> pool(static_cast<size_t>(init_size));
+            if (init_size < n_samples) {
+                for (int draw = 0; draw < init_size; ++draw) {
+                    pool[static_cast<size_t>(draw)] =
+                        static_cast<int>(random_state.randint(static_cast<uint32_t>(n_samples)));
+                }
+            } else {
+                std::iota(pool.begin(), pool.end(), 0);
+            }
+            const std::vector<int> seeds =
+                choice_without_replacement(random_state, static_cast<int>(pool.size()), n_clusters);
+            ingenuityml::MatrixXd centers(n_clusters, n_features);
+            for (int cluster = 0; cluster < n_clusters; ++cluster) {
+                centers.row(cluster) = X.row(pool[static_cast<size_t>(seeds[static_cast<size_t>(cluster)])]);
+            }
+            const double inertia = draw_validation ? validation_inertia(X, validation, centers) : 0.0;
+            if (!draw_validation || inertia < best_inertia) {
+                best_inertia = inertia;
+                best_centers = std::move(centers);
+            }
+        }
+        return best_centers;
+    }
+    std::vector<int> init_rows(static_cast<size_t>(n_samples));
+    std::iota(init_rows.begin(), init_rows.end(), 0);
+    if (init_size < n_samples) {
+        init_rows.resize(static_cast<size_t>(init_size));
+        for (int draw = 0; draw < init_size; ++draw) {
+            init_rows[static_cast<size_t>(draw)] = static_cast<int>(random_state.randint(static_cast<uint32_t>(n_samples)));
+        }
+    }
+    const int trials = 2 + static_cast<int>(std::log(static_cast<double>(n_clusters)));
+    const auto init_cdf = probability_cdf(static_cast<int>(init_rows.size()));
+    int first = searchsorted_right(init_cdf, random_state.random());
+    if (first >= static_cast<int>(init_rows.size())) {
+        first = static_cast<int>(init_rows.size()) - 1;
+    }
+    ingenuityml::MatrixXd centers(n_clusters, n_features);
+    centers.row(0) = X.row(init_rows[static_cast<size_t>(first)]);
+    std::vector<double> closest(init_rows.size());
+    const double first_norm = row_squared_norm(centers, 0);
+    double potential = 0.0;
+    for (int index = 0; index < static_cast<int>(init_rows.size()); ++index) {
+        const int sample = init_rows[static_cast<size_t>(index)];
+        closest[static_cast<size_t>(index)] =
+            expanded_squared_distance(centers, 0, X, sample, first_norm, squared_norms[static_cast<size_t>(sample)]);
+        potential += closest[static_cast<size_t>(index)];
+    }
+    for (int center = 1; center < n_clusters; ++center) {
+        std::vector<double> cumulative(init_rows.size());
+        double running = 0.0;
+        for (int index = 0; index < static_cast<int>(init_rows.size()); ++index) {
+            running += closest[static_cast<size_t>(index)];
+            cumulative[static_cast<size_t>(index)] = running;
+        }
+        std::vector<int> candidates(static_cast<size_t>(trials));
+        for (int trial = 0; trial < trials; ++trial) {
+            const double draw = random_state.random() * potential;
+            int candidate = searchsorted_left(cumulative, draw);
+            if (candidate >= static_cast<int>(init_rows.size())) {
+                candidate = static_cast<int>(init_rows.size()) - 1;
+            }
+            candidates[static_cast<size_t>(trial)] = candidate;
+        }
+        double best_potential = std::numeric_limits<double>::infinity();
+        int best_trial = 0;
+        std::vector<double> best_distances(init_rows.size());
+        for (int trial = 0; trial < trials; ++trial) {
+            const int candidate_row = init_rows[static_cast<size_t>(candidates[static_cast<size_t>(trial)])];
+            const double candidate_norm = squared_norms[static_cast<size_t>(candidate_row)];
+            double candidate_potential = 0.0;
+            std::vector<double> distances(init_rows.size());
+            for (int index = 0; index < static_cast<int>(init_rows.size()); ++index) {
+                const int sample = init_rows[static_cast<size_t>(index)];
+                const double distance = expanded_squared_distance(X, candidate_row, X, sample, candidate_norm,
+                                                                  squared_norms[static_cast<size_t>(sample)]);
+                const double nearest = std::min(closest[static_cast<size_t>(index)], distance);
+                distances[static_cast<size_t>(index)] = nearest;
+                candidate_potential += nearest;
+            }
+            if (candidate_potential < best_potential) {
+                best_potential = candidate_potential;
+                best_trial = trial;
+                best_distances = std::move(distances);
+            }
+        }
+        potential = best_potential;
+        closest = std::move(best_distances);
+        centers.row(center) = X.row(init_rows[static_cast<size_t>(candidates[static_cast<size_t>(best_trial)])]);
+    }
+    return centers;
+}
+
+}  // namespace
+
 // MiniBatchKMeans implementation
 
-MiniBatchKMeans::MiniBatchKMeans(
-    int n_clusters,
-    int max_iter,
-    double tol,
-    int batch_size,
-    int random_state
-) : n_clusters_(n_clusters), max_iter_(max_iter), tol_(tol),
-    batch_size_(batch_size), random_state_(random_state), fitted_(false) {
-}
-
-void MiniBatchKMeans::init_centroids(const MatrixXd& X, std::mt19937& rng) {
-    std::uniform_int_distribution<int> dist(0, X.rows() - 1);
-    cluster_centers_ = MatrixXd::Zero(n_clusters_, X.cols());
-    
-    for (int i = 0; i < n_clusters_; ++i) {
-        int idx = dist(rng);
-        cluster_centers_.row(i) = X.row(idx);
-    }
-}
-
-void MiniBatchKMeans::update_centroids_minibatch(const MatrixXd& X_batch, const VectorXi& assignments,
-                                                 std::vector<int>& counts, std::mt19937& rng) {
-    for (int i = 0; i < X_batch.rows(); ++i) {
-        int cluster = assignments(i);
-        counts[cluster]++;
-        
-        // Update centroid with learning rate
-        double learning_rate = 1.0 / counts[cluster];
-        cluster_centers_.row(cluster) = (1.0 - learning_rate) * cluster_centers_.row(cluster) +
-                                         learning_rate * X_batch.row(i);
+MiniBatchKMeans::MiniBatchKMeans(int n_clusters, int max_iter, double tol, int batch_size, int random_state,
+                                 int max_no_improvement, double reassignment_ratio, std::string init)
+    : n_clusters_(n_clusters), max_iter_(max_iter), tol_(tol), batch_size_(batch_size), random_state_(random_state),
+      init_(std::move(init)), fitted_(false), max_no_improvement_(max_no_improvement),
+      reassignment_ratio_(reassignment_ratio) {
+    if (init_ != "k-means++" && init_ != "random") {
+        throw std::invalid_argument("init must be k-means++ or random");
     }
 }
 
 Estimator& MiniBatchKMeans::fit(const MatrixXd& X, const VectorXd& y) {
+    (void)y;
     validation::check_X(X);
-    
-    std::mt19937 rng;
+    const int n_samples = static_cast<int>(X.rows());
+    const int n_features = static_cast<int>(X.cols());
+    if (n_clusters_ < 1 || n_clusters_ > n_samples) {
+        throw std::invalid_argument("n_clusters must be in [1, n_samples]");
+    }
+    if (batch_size_ < 1 || reassignment_ratio_ < 0.0) {
+        throw std::invalid_argument("batch_size must be positive and reassignment_ratio must be non-negative");
+    }
+    const int batch_size = std::min(batch_size_, n_samples);
+    int init_size = 3 * batch_size;
+    if (init_size < n_clusters_) {
+        init_size = 3 * n_clusters_;
+    }
+    init_size = std::min(init_size, n_samples);
+    uint32_t seed = 0;
     if (random_state_ >= 0) {
-        rng.seed(random_state_);
+        seed = static_cast<uint32_t>(random_state_);
     } else {
-        std::random_device rd;
-        rng.seed(rd());
+        seed = std::random_device{}();
     }
-    
-    init_centroids(X, rng);
-    
-    int n_samples = X.rows();
-    std::vector<int> counts(n_clusters_, 0);
-    
-    std::vector<int> indices(n_samples);
-    std::iota(indices.begin(), indices.end(), 0);
-    
-    for (int iter = 0; iter < max_iter_; ++iter) {
-        // Shuffle indices
-        std::shuffle(indices.begin(), indices.end(), rng);
-        
-        // Process in batches
-        for (int batch_start = 0; batch_start < n_samples; batch_start += batch_size_) {
-            int batch_end = std::min(batch_start + batch_size_, n_samples);
-            int current_batch_size = batch_end - batch_start;
-            
-            MatrixXd X_batch(current_batch_size, X.cols());
-            for (int i = 0; i < current_batch_size; ++i) {
-                X_batch.row(i) = X.row(indices[batch_start + i]);
+    NumpyStream random_state(seed);
+    cluster_centers_ = initial_centers(X, random_state, init_, n_clusters_, init_size, true);
+    counts_.assign(static_cast<size_t>(n_clusters_), 0.0);
+    since_reassign_ = 0;
+    rng_ready_ = false;
+    std::vector<double>& counts = counts_;
+    double ewa_inertia = 0.0;
+    bool have_ewa = false;
+    double ewa_minimum = 0.0;
+    bool have_minimum = false;
+    int without_improvement = 0;
+    const int n_steps = (max_iter_ * n_samples) / batch_size;
+    const auto sample_cdf = probability_cdf(n_samples);
+    int completed_steps = 0;
+    for (int step = 0; step < n_steps; ++step) {
+        std::vector<int> batch(static_cast<size_t>(batch_size));
+        for (int index = 0; index < batch_size; ++index) {
+            int sample = searchsorted_right(sample_cdf, random_state.random());
+            if (sample >= n_samples) {
+                sample = n_samples - 1;
             }
-            
-            // Assign to nearest centroid
-            VectorXi assignments = VectorXi::Zero(current_batch_size);
-            for (int i = 0; i < current_batch_size; ++i) {
-                double min_dist = (X_batch.row(i) - cluster_centers_.row(0)).squaredNorm();
-                int nearest = 0;
-                
-                for (int k = 1; k < n_clusters_; ++k) {
-                    double dist = (X_batch.row(i) - cluster_centers_.row(k)).squaredNorm();
-                    if (dist < min_dist) {
-                        min_dist = dist;
-                        nearest = k;
-                    }
+            batch[static_cast<size_t>(index)] = sample;
+        }
+        MatrixXd batch_data(batch_size, n_features);
+        for (int index = 0; index < batch_size; ++index) {
+            batch_data.row(index) = X.row(batch[static_cast<size_t>(index)]);
+        }
+        const MatrixXd previous = cluster_centers_;
+        const double inertia = minibatch_update(cluster_centers_, counts, since_reassign_, batch_data, reassignment_ratio_,
+                                                random_state);
+        double center_shift = 0.0;
+        if (tol_ > 0.0) {
+            for (int cluster = 0; cluster < n_clusters_; ++cluster) {
+                for (int feature = 0; feature < n_features; ++feature) {
+                    const double delta = cluster_centers_(cluster, feature) - previous(cluster, feature);
+                    center_shift += delta * delta;
                 }
-                assignments(i) = nearest;
             }
-            
-            // Update centroids
-            update_centroids_minibatch(X_batch, assignments, counts, rng);
+        }
+        ++completed_steps;
+        const double mean_inertia = inertia / static_cast<double>(batch_size);
+        const int reported_step = step + 1;
+        if (reported_step == 1) {
+            continue;
+        }
+        if (!have_ewa) {
+            ewa_inertia = mean_inertia;
+            have_ewa = true;
+        } else {
+            double alpha = static_cast<double>(batch_size) * 2.0 / (static_cast<double>(n_samples) + 1.0);
+            alpha = std::min(alpha, 1.0);
+            ewa_inertia = ewa_inertia * (1.0 - alpha) + mean_inertia * alpha;
+        }
+        if (tol_ > 0.0 && center_shift <= tol_) {
+            break;
+        }
+        if (!have_minimum || ewa_inertia < ewa_minimum) {
+            without_improvement = 0;
+            ewa_minimum = ewa_inertia;
+            have_minimum = true;
+        } else {
+            ++without_improvement;
+        }
+        if (max_no_improvement_ >= 0 && without_improvement >= max_no_improvement_) {
+            break;
         }
     }
-    
-    // Final assignment
+    (void)completed_steps;
     labels_ = VectorXi::Zero(n_samples);
-    for (int i = 0; i < n_samples; ++i) {
-        double min_dist = (X.row(i) - cluster_centers_.row(0)).squaredNorm();
-        int nearest = 0;
-        
-        for (int k = 1; k < n_clusters_; ++k) {
-            double dist = (X.row(i) - cluster_centers_.row(k)).squaredNorm();
-            if (dist < min_dist) {
-                min_dist = dist;
-                nearest = k;
+    for (int row = 0; row < n_samples; ++row) {
+        double best = std::numeric_limits<double>::infinity();
+        int chosen = 0;
+        for (int cluster = 0; cluster < n_clusters_; ++cluster) {
+            const double distance = plain_squared_distance(X, row, cluster_centers_, cluster);
+            if (distance < best) {
+                best = distance;
+                chosen = cluster;
             }
         }
-        labels_(i) = nearest;
+        labels_(row) = chosen;
     }
-    
+    fitted_ = true;
+    return *this;
+}
+
+Estimator& MiniBatchKMeans::partial_fit(const MatrixXd& X, const VectorXd& y) {
+    (void)y;
+    validation::check_X(X);
+    if (batch_size_ < 1 || reassignment_ratio_ < 0.0) {
+        throw std::invalid_argument("batch_size must be positive and reassignment_ratio must be non-negative");
+    }
+    const int n_samples = static_cast<int>(X.rows());
+    const int n_features = static_cast<int>(X.cols());
+    uint32_t seed = 0;
+    if (random_state_ >= 0) {
+        seed = static_cast<uint32_t>(random_state_);
+    } else {
+        seed = std::random_device{}();
+    }
+    if (!fitted_) {
+        if (n_clusters_ < 1 || n_clusters_ > n_samples) {
+            throw std::invalid_argument("n_clusters must be in [1, n_samples]");
+        }
+        const int batch_size = std::min(batch_size_, n_samples);
+        int init_size = 3 * batch_size;
+        if (init_size < n_clusters_) {
+            init_size = 3 * n_clusters_;
+        }
+        init_size = std::min(init_size, n_samples);
+        NumpyStream random_state(seed);
+        cluster_centers_ = initial_centers(X, random_state, init_, n_clusters_, init_size, false);
+        counts_.assign(static_cast<size_t>(n_clusters_), 0.0);
+        since_reassign_ = 0;
+        minibatch_update(cluster_centers_, counts_, since_reassign_, X, reassignment_ratio_, random_state);
+        random_state.capture(rng_key_, rng_position_);
+        rng_ready_ = true;
+    } else {
+        if (n_features != cluster_centers_.cols()) {
+            throw std::invalid_argument("partial_fit received a different number of features");
+        }
+        NumpyStream random_state(seed);
+        if (rng_ready_) {
+            random_state.restore(rng_key_, rng_position_);
+        }
+        minibatch_update(cluster_centers_, counts_, since_reassign_, X, reassignment_ratio_, random_state);
+        random_state.capture(rng_key_, rng_position_);
+        rng_ready_ = true;
+    }
+    labels_ = VectorXi::Zero(n_samples);
+    for (int row = 0; row < n_samples; ++row) {
+        double best = std::numeric_limits<double>::infinity();
+        int chosen = 0;
+        for (int cluster = 0; cluster < n_clusters_; ++cluster) {
+            const double distance = plain_squared_distance(X, row, cluster_centers_, cluster);
+            if (distance < best) {
+                best = distance;
+                chosen = cluster;
+            }
+        }
+        labels_(row) = chosen;
+    }
     fitted_ = true;
     return *this;
 }
@@ -136,19 +653,17 @@ VectorXi MiniBatchKMeans::predict(const MatrixXd& X) const {
     }
     
     VectorXi predictions = VectorXi::Zero(X.rows());
-    
-    for (int i = 0; i < X.rows(); ++i) {
-        double min_dist = (X.row(i) - cluster_centers_.row(0)).squaredNorm();
+    for (int row = 0; row < X.rows(); ++row) {
+        double best = std::numeric_limits<double>::infinity();
         int nearest = 0;
-        
-        for (int k = 1; k < n_clusters_; ++k) {
-            double dist = (X.row(i) - cluster_centers_.row(k)).squaredNorm();
-            if (dist < min_dist) {
-                min_dist = dist;
-                nearest = k;
+        for (int cluster = 0; cluster < n_clusters_; ++cluster) {
+            const double distance = plain_squared_distance(X, row, cluster_centers_, cluster);
+            if (distance < best) {
+                best = distance;
+                nearest = cluster;
             }
         }
-        predictions(i) = nearest;
+        predictions(row) = nearest;
     }
     
     return predictions;
@@ -224,33 +739,65 @@ MatrixXd SpectralClustering::build_affinity_matrix(const MatrixXd& X) const {
 }
 
 void SpectralClustering::perform_clustering(const MatrixXd& X) {
-    // Build affinity matrix
     MatrixXd affinity = build_affinity_matrix(X);
-    
-    // Compute normalized Laplacian
-    VectorXd degree = affinity.rowwise().sum();
-    for (int i = 0; i < degree.size(); ++i) {
-        if (degree(i) > 0) {
-            degree(i) = 1.0 / std::sqrt(degree(i));
+    const int n_samples = static_cast<int>(affinity.rows());
+    if (n_clusters_ < 1 || n_clusters_ > n_samples) {
+        throw std::invalid_argument("n_clusters must be between 1 and the number of samples");
+    }
+
+    VectorXd degree = VectorXd::Zero(n_samples);
+    for (int i = 0; i < n_samples; ++i) {
+        for (int j = 0; j < n_samples; ++j) {
+            if (i != j) {
+                degree(i) += affinity(i, j);
+            }
         }
     }
-    
-    MatrixXd normalized_affinity = affinity;
-    for (int i = 0; i < normalized_affinity.rows(); ++i) {
-        for (int j = 0; j < normalized_affinity.cols(); ++j) {
-            normalized_affinity(i, j) *= degree(i) * degree(j);
+    VectorXd scale(n_samples);
+    for (int i = 0; i < n_samples; ++i) {
+        scale(i) = degree(i) > 0.0 ? std::sqrt(degree(i)) : 1.0;
+    }
+
+    MatrixXd laplacian = MatrixXd::Identity(n_samples, n_samples);
+    for (int i = 0; i < n_samples; ++i) {
+        if (degree(i) <= 0.0) {
+            continue;
+        }
+        for (int j = i + 1; j < n_samples; ++j) {
+            if (degree(j) <= 0.0) {
+                continue;
+            }
+            const double value = -affinity(i, j) / (scale(i) * scale(j));
+            laplacian(i, j) = value;
+            laplacian(j, i) = value;
         }
     }
-    
-    // Use PCA to reduce dimensionality (simplified spectral clustering)
-    decomposition::PCA pca(n_clusters_);
-    pca.fit(normalized_affinity, VectorXd());
-    MatrixXd embeddings = pca.transform(normalized_affinity);
-    
-    // Apply KMeans on embeddings
-    KMeans kmeans(n_clusters_, 100, 1e-4, "k-means++", random_state_);
-    kmeans.fit(embeddings, VectorXd());
-    labels_ = kmeans.predict_labels(embeddings);
+
+    Eigen::SelfAdjointEigenSolver<MatrixXd> solver(laplacian);
+    if (solver.info() != Eigen::Success) {
+        throw std::runtime_error("Spectral clustering failed to decompose the Laplacian");
+    }
+    MatrixXd embedding = solver.eigenvectors().leftCols(n_clusters_);
+    embedding.array().colwise() /= scale.array();
+    for (int component = 0; component < n_clusters_; ++component) {
+        int pivot = 0;
+        double peak = std::abs(embedding(0, component));
+        for (int row = 1; row < n_samples; ++row) {
+            const double magnitude = std::abs(embedding(row, component));
+            if (magnitude > peak) {
+                peak = magnitude;
+                pivot = row;
+            }
+        }
+        if (embedding(pivot, component) < 0.0) {
+            embedding.col(component) *= -1.0;
+        }
+    }
+    embedding_ = embedding;
+
+    KMeans kmeans(n_clusters_, 300, 1e-4, "k-means++", random_state_);
+    kmeans.fit(embedding_, VectorXd());
+    labels_ = kmeans.predict_labels(embedding_);
 }
 
 Estimator& SpectralClustering::fit(const MatrixXd& X, const VectorXd& y) {
@@ -292,72 +839,199 @@ MeanShift::MeanShift(double bandwidth, const std::vector<VectorXd>& seeds, bool 
     : bandwidth_(bandwidth), seeds_(seeds), bin_seeding_(bin_seeding),
       min_bin_freq_(min_bin_freq), cluster_all_(cluster_all), max_iter_(max_iter), fitted_(false) {}
 
-Estimator& MeanShift::fit(const MatrixXd& X, const VectorXd& y) {
-    validation::check_X(X);
-    
-    int n_samples = X.rows();
-    int n_features = X.cols();
-    
-    // Estimate bandwidth if not provided
-    if (bandwidth_ <= 0) {
-        bandwidth_ = estimate_bandwidth(X);
+namespace {
+
+VectorXd as_column(const Eigen::Ref<const VectorXd>& point) {
+    return point;
+}
+
+VectorXd row_as_column(const ingenuityml::MatrixXd& X, int row) {
+    return X.row(row).transpose();
+}
+
+double euclidean(const VectorXd& left, const VectorXd& right) {
+    return (left - right).norm();
+}
+
+struct ShiftedSeed {
+    VectorXd mean;
+    int points = 0;
+    int iterations = 0;
+};
+
+ShiftedSeed shift_seed(const ingenuityml::MatrixXd& X, VectorXd mean, double bandwidth, int max_iter) {
+    const double stop = 1e-3 * bandwidth;
+    int completed = 0;
+    int points = 0;
+    const int n_features = static_cast<int>(mean.size());
+    while (true) {
+        std::vector<int> neighbors;
+        for (int row = 0; row < X.rows(); ++row) {
+            if (euclidean(row_as_column(X, row), mean) <= bandwidth) {
+                neighbors.push_back(row);
+            }
+        }
+        if (neighbors.empty()) {
+            return {std::move(mean), 0, completed};
+        }
+        VectorXd next = VectorXd::Zero(n_features);
+        for (int row : neighbors) {
+            next += row_as_column(X, row);
+        }
+        next /= static_cast<double>(neighbors.size());
+        points = static_cast<int>(neighbors.size());
+        const double movement = euclidean(next, mean);
+        mean = std::move(next);
+        if (movement <= stop || completed == max_iter) {
+            break;
+        }
+        ++completed;
     }
-    
-    // Initialize seeds
+    return {std::move(mean), points, completed};
+}
+
+std::vector<double> coordinate_key(const VectorXd& point) {
+    std::vector<double> key(static_cast<size_t>(point.size()));
+    for (int index = 0; index < point.size(); ++index) {
+        key[static_cast<size_t>(index)] = point(index);
+    }
+    return key;
+}
+
+std::vector<VectorXd> bin_seeds(const ingenuityml::MatrixXd& X, double bin_size, int min_bin_freq) {
+    if (bin_size == 0.0) {
+        std::vector<VectorXd> points;
+        points.reserve(static_cast<size_t>(X.rows()));
+        for (int row = 0; row < X.rows(); ++row) {
+            points.push_back(row_as_column(X, row));
+        }
+        return points;
+    }
+    struct Key {
+        std::vector<float> bins;
+        bool operator<(const Key& other) const { return bins < other.bins; }
+    };
+    std::map<Key, int> counts;
+    std::vector<Key> order;
+    for (int row = 0; row < X.rows(); ++row) {
+        Key key;
+        key.bins.resize(static_cast<size_t>(X.cols()));
+        for (int column = 0; column < X.cols(); ++column) {
+            key.bins[static_cast<size_t>(column)] = static_cast<float>(std::nearbyint(X(row, column) / bin_size));
+        }
+        if (counts.emplace(key, 1).second) {
+            order.push_back(key);
+        } else {
+            counts[key] += 1;
+        }
+    }
+    if (static_cast<int>(order.size()) == X.rows()) {
+        return bin_seeds(X, 0.0, min_bin_freq);
+    }
     std::vector<VectorXd> seeds;
-    if (seeds_.empty()) {
-        seeds.reserve(n_samples);
-        for (int i = 0; i < n_samples; ++i) {
-            seeds.push_back(X.row(i));
+    for (const Key& key : order) {
+        if (counts[key] < min_bin_freq) {
+            continue;
         }
-    } else {
+        VectorXd seed(X.cols());
+        for (int column = 0; column < X.cols(); ++column) {
+            seed(column) = static_cast<double>(key.bins[static_cast<size_t>(column)]) * bin_size;
+        }
+        seeds.push_back(std::move(seed));
+    }
+    return seeds;
+}
+
+}  // namespace
+
+Estimator& MeanShift::fit(const MatrixXd& X, const VectorXd& y) {
+    (void)y;
+    validation::check_X(X);
+    const int n_samples = static_cast<int>(X.rows());
+    const int n_features = static_cast<int>(X.cols());
+    const double bandwidth = bandwidth_ > 0.0 ? bandwidth_ : estimate_bandwidth(X);
+    if (!(bandwidth > 0.0)) {
+        throw std::invalid_argument("bandwidth must be positive");
+    }
+
+    std::vector<VectorXd> seeds;
+    if (!seeds_.empty()) {
         seeds = seeds_;
+    } else if (bin_seeding_) {
+        seeds = bin_seeds(X, bandwidth, min_bin_freq_);
+    } else {
+        seeds = bin_seeds(X, 0.0, min_bin_freq_);
     }
-    
-    // Perform mean shift for each seed
+    if (seeds.empty()) {
+        throw std::invalid_argument("No point was within bandwidth of any seed. Try a different seeding strategy or increase the bandwidth.");
+    }
+
+    std::map<std::vector<double>, int> intensity;
+    for (const VectorXd& seed : seeds) {
+        const ShiftedSeed shifted = shift_seed(X, as_column(seed), bandwidth, max_iter_);
+        if (shifted.points > 0) {
+            intensity[coordinate_key(shifted.mean)] = shifted.points;
+        }
+    }
+    if (intensity.empty()) {
+        throw std::invalid_argument("No point was within bandwidth of any seed. Try a different seeding strategy or increase the bandwidth.");
+    }
+
+    std::vector<std::pair<std::vector<double>, int>> ranked(intensity.begin(), intensity.end());
+    std::sort(ranked.begin(), ranked.end(), [](const auto& left, const auto& right) {
+        if (left.second != right.second) {
+            return left.second > right.second;
+        }
+        return left.first > right.first;
+    });
+    std::vector<VectorXd> sorted_centers;
+    sorted_centers.reserve(ranked.size());
+    for (const auto& entry : ranked) {
+        VectorXd center(n_features);
+        for (int column = 0; column < n_features; ++column) {
+            center(column) = entry.first[static_cast<size_t>(column)];
+        }
+        sorted_centers.push_back(std::move(center));
+    }
+    std::vector<char> unique(sorted_centers.size(), 1);
+    for (size_t index = 0; index < sorted_centers.size(); ++index) {
+        if (!unique[index]) {
+            continue;
+        }
+        for (size_t neighbor = 0; neighbor < sorted_centers.size(); ++neighbor) {
+            if (euclidean(sorted_centers[index], sorted_centers[neighbor]) <= bandwidth) {
+                unique[neighbor] = 0;
+            }
+        }
+        unique[index] = 1;
+    }
     std::vector<VectorXd> centers;
-    for (const auto& seed : seeds) {
-        auto shifted = mean_shift_single_seed(X, seed);
-        centers.insert(centers.end(), shifted.begin(), shifted.end());
+    for (size_t index = 0; index < sorted_centers.size(); ++index) {
+        if (unique[index]) {
+            centers.push_back(sorted_centers[index]);
+        }
     }
-    
-    // Remove duplicate centers
-    std::vector<VectorXd> unique_centers;
-    for (const auto& center : centers) {
-        bool is_duplicate = false;
-        for (const auto& existing : unique_centers) {
-            if ((center - existing).norm() < bandwidth_ / 10.0) {
-                is_duplicate = true;
-                break;
+    cluster_centers_ = MatrixXd(static_cast<Eigen::Index>(centers.size()), n_features);
+    for (size_t index = 0; index < centers.size(); ++index) {
+        cluster_centers_.row(static_cast<Eigen::Index>(index)) = centers[index].transpose();
+    }
+
+    labels_ = VectorXi::Constant(n_samples, -1);
+    for (int row = 0; row < n_samples; ++row) {
+        double best = std::numeric_limits<double>::infinity();
+        int label = 0;
+        const VectorXd point = row_as_column(X, row);
+        for (size_t index = 0; index < centers.size(); ++index) {
+            const double distance = euclidean(point, centers[index]);
+            if (distance < best) {
+                best = distance;
+                label = static_cast<int>(index);
             }
         }
-        if (!is_duplicate) {
-            unique_centers.push_back(center);
+        if (cluster_all_ || best <= bandwidth) {
+            labels_(row) = label;
         }
     }
-    
-    // Convert to matrix
-    int n_clusters = unique_centers.size();
-    cluster_centers_ = MatrixXd(n_clusters, n_features);
-    for (int i = 0; i < n_clusters; ++i) {
-        cluster_centers_.row(i) = unique_centers[i];
-    }
-    
-    // Assign labels
-    labels_ = VectorXi(n_samples);
-    for (int i = 0; i < n_samples; ++i) {
-        double min_dist = std::numeric_limits<double>::max();
-        int best_cluster = 0;
-        for (int j = 0; j < n_clusters; ++j) {
-            double dist = (X.row(i) - cluster_centers_.row(j)).norm();
-            if (dist < min_dist) {
-                min_dist = dist;
-                best_cluster = j;
-            }
-        }
-        labels_(i) = best_cluster;
-    }
-    
     fitted_ = true;
     return *this;
 }
@@ -393,46 +1067,30 @@ VectorXi MeanShift::predict(const MatrixXd& X) const {
 }
 
 double MeanShift::estimate_bandwidth(const MatrixXd& X) const {
-    // Simple bandwidth estimation using median of pairwise distances
-    int n_samples = X.rows();
-    std::vector<double> distances;
-    
-    int max_samples = std::min(100, n_samples);
-    for (int i = 0; i < max_samples; ++i) {
-        for (int j = i + 1; j < max_samples; ++j) {
-            double dist = (X.row(i) - X.row(j)).norm();
-            distances.push_back(dist);
-        }
+    const int n_samples = static_cast<int>(X.rows());
+    int n_neighbors = static_cast<int>(static_cast<double>(n_samples) * 0.3);
+    if (n_neighbors < 1) {
+        n_neighbors = 1;
     }
-    
-    std::sort(distances.begin(), distances.end());
-    return distances[distances.size() / 2]; // median
+    double total = 0.0;
+    std::vector<double> distances(static_cast<size_t>(n_samples));
+    for (int row = 0; row < n_samples; ++row) {
+        for (int other = 0; other < n_samples; ++other) {
+            distances[static_cast<size_t>(other)] = (X.row(row) - X.row(other)).norm();
+        }
+        std::nth_element(distances.begin(), distances.begin() + (n_neighbors - 1), distances.end());
+        total += distances[static_cast<size_t>(n_neighbors - 1)];
+    }
+    return total / static_cast<double>(n_samples);
 }
 
 std::vector<VectorXd> MeanShift::mean_shift_single_seed(const MatrixXd& X, const VectorXd& seed) const {
-    VectorXd current = seed;
-    
-    for (int iter = 0; iter < max_iter_; ++iter) {
-        VectorXd numerator = VectorXd::Zero(current.size());
-        double denominator = 0.0;
-        
-        for (int i = 0; i < X.rows(); ++i) {
-            double dist = (X.row(i).transpose() - current).norm();
-            if (dist < bandwidth_) {
-                double weight = 1.0; // uniform kernel
-                numerator += weight * X.row(i).transpose();
-                denominator += weight;
-            }
-        }
-        
-        if (denominator == 0.0) break;
-        
-        VectorXd new_current = numerator / denominator;
-        if ((new_current - current).norm() < 1e-3) break;
-        current = new_current;
+    const double bandwidth = bandwidth_ > 0.0 ? bandwidth_ : estimate_bandwidth(X);
+    const ShiftedSeed shifted = shift_seed(X, as_column(seed), bandwidth, max_iter_);
+    if (shifted.points == 0) {
+        return {};
     }
-    
-    return {current};
+    return {shifted.mean};
 }
 
 Params MeanShift::get_params() const {
@@ -454,73 +1112,306 @@ Estimator& MeanShift::set_params(const Params& params) {
     return *this;
 }
 
+namespace {
+
+double around_decimals(double value, int decimals) {
+    if (!std::isfinite(value)) {
+        return value;
+    }
+    const double scale = std::pow(10.0, decimals);
+    return std::nearbyint(value * scale) / scale;
+}
+
+double row_distance(const ingenuityml::MatrixXd& X, int left, int right) {
+    return (X.row(left) - X.row(right)).norm();
+}
+
+int resolved_count(double requested, int n_samples) {
+    if (requested <= 1.0) {
+        return std::max(2, static_cast<int>(requested * static_cast<double>(n_samples)));
+    }
+    return static_cast<int>(requested);
+}
+
+struct SteepArea {
+    int start = 0;
+    int end = 0;
+    double mib = 0.0;
+};
+
+int extend_region(const std::vector<char>& steep, const std::vector<char>& xward, int start, int min_samples) {
+    const int n_samples = static_cast<int>(steep.size());
+    int non_xward = 0;
+    int index = start;
+    int end = start;
+    while (index < n_samples) {
+        if (steep[static_cast<size_t>(index)]) {
+            non_xward = 0;
+            end = index;
+        } else if (!xward[static_cast<size_t>(index)]) {
+            ++non_xward;
+            if (non_xward > min_samples) {
+                break;
+            }
+        } else {
+            return end;
+        }
+        ++index;
+    }
+    return end;
+}
+
+std::vector<SteepArea> filter_steep_areas(const std::vector<SteepArea>& areas, double mib, double xi_complement,
+                                          const std::vector<double>& reachability) {
+    if (std::isinf(mib)) {
+        return {};
+    }
+    std::vector<SteepArea> kept;
+    for (SteepArea area : areas) {
+        if (mib <= reachability[static_cast<size_t>(area.start)] * xi_complement) {
+            area.mib = std::max(area.mib, mib);
+            kept.push_back(area);
+        }
+    }
+    return kept;
+}
+
+std::pair<int, int> correct_predecessor(const std::vector<double>& reachability, const std::vector<int>& predecessor,
+                                        const std::vector<int>& ordering, int start, int end) {
+    while (start < end) {
+        if (reachability[static_cast<size_t>(start)] > reachability[static_cast<size_t>(end)]) {
+            return {start, end};
+        }
+        const int predecessor_end = predecessor[static_cast<size_t>(end)];
+        for (int index = start; index < end; ++index) {
+            if (predecessor_end == ordering[static_cast<size_t>(index)]) {
+                return {start, end};
+            }
+        }
+        --end;
+    }
+    return {-1, -1};
+}
+
+std::vector<std::pair<int, int>> xi_clusters(const std::vector<double>& ordered_reachability,
+                                             const std::vector<int>& ordered_predecessor,
+                                             const std::vector<int>& ordering, double xi, int min_samples,
+                                             int min_cluster_size, bool predecessor_correction) {
+    std::vector<double> reachability = ordered_reachability;
+    reachability.push_back(std::numeric_limits<double>::infinity());
+    const double xi_complement = 1.0 - xi;
+    const int n_points = static_cast<int>(ordered_reachability.size());
+    std::vector<char> steep_up(static_cast<size_t>(n_points), 0);
+    std::vector<char> steep_down(static_cast<size_t>(n_points), 0);
+    std::vector<char> downward(static_cast<size_t>(n_points), 0);
+    std::vector<char> upward(static_cast<size_t>(n_points), 0);
+    std::vector<int> steep_indices;
+    for (int index = 0; index < n_points; ++index) {
+        const double ratio = reachability[static_cast<size_t>(index)] / reachability[static_cast<size_t>(index + 1)];
+        steep_up[static_cast<size_t>(index)] = ratio <= xi_complement;
+        steep_down[static_cast<size_t>(index)] = ratio >= 1.0 / xi_complement;
+        downward[static_cast<size_t>(index)] = ratio > 1.0;
+        upward[static_cast<size_t>(index)] = ratio < 1.0;
+        if (steep_up[static_cast<size_t>(index)] || steep_down[static_cast<size_t>(index)]) {
+            steep_indices.push_back(index);
+        }
+    }
+    std::vector<SteepArea> areas;
+    std::vector<std::pair<int, int>> clusters;
+    int index = 0;
+    double mib = 0.0;
+    for (int steep_index : steep_indices) {
+        if (steep_index < index) {
+            continue;
+        }
+        double slice_max = reachability[static_cast<size_t>(index)];
+        for (int cursor = index; cursor <= steep_index; ++cursor) {
+            slice_max = std::max(slice_max, reachability[static_cast<size_t>(cursor)]);
+        }
+        mib = std::max(mib, slice_max);
+        if (steep_down[static_cast<size_t>(steep_index)]) {
+            areas = filter_steep_areas(areas, mib, xi_complement, reachability);
+            const int end = extend_region(steep_down, upward, steep_index, min_samples);
+            areas.push_back(SteepArea{steep_index, end, 0.0});
+            index = end + 1;
+            mib = reachability[static_cast<size_t>(index)];
+        } else {
+            areas = filter_steep_areas(areas, mib, xi_complement, reachability);
+            const int upward_end = extend_region(steep_up, downward, steep_index, min_samples);
+            index = upward_end + 1;
+            mib = reachability[static_cast<size_t>(index)];
+            std::vector<std::pair<int, int>> found;
+            for (const SteepArea& area : areas) {
+                int cluster_start = area.start;
+                int cluster_end = upward_end;
+                if (reachability[static_cast<size_t>(cluster_end + 1)] * xi_complement < area.mib) {
+                    continue;
+                }
+                const double down_max = reachability[static_cast<size_t>(area.start)];
+                if (down_max * xi_complement >= reachability[static_cast<size_t>(cluster_end + 1)]) {
+                    while (reachability[static_cast<size_t>(cluster_start + 1)] > reachability[static_cast<size_t>(cluster_end + 1)] &&
+                           cluster_start < area.end) {
+                        ++cluster_start;
+                    }
+                } else if (reachability[static_cast<size_t>(cluster_end + 1)] * xi_complement >= down_max) {
+                    while (reachability[static_cast<size_t>(cluster_end - 1)] > down_max && cluster_end > steep_index) {
+                        --cluster_end;
+                    }
+                }
+                if (predecessor_correction) {
+                    const auto corrected = correct_predecessor(reachability, ordered_predecessor, ordering, cluster_start, cluster_end);
+                    cluster_start = corrected.first;
+                    cluster_end = corrected.second;
+                }
+                if (cluster_start < 0) {
+                    continue;
+                }
+                if (cluster_end - cluster_start + 1 < min_cluster_size) {
+                    continue;
+                }
+                if (cluster_start > area.end || cluster_end < steep_index) {
+                    continue;
+                }
+                found.emplace_back(cluster_start, cluster_end);
+            }
+            std::reverse(found.begin(), found.end());
+            clusters.insert(clusters.end(), found.begin(), found.end());
+        }
+    }
+    return clusters;
+}
+
+}  // namespace
+
 // OPTICS implementation
-OPTICS::OPTICS(int min_samples, double max_eps, const std::string& metric, double eps)
-    : min_samples_(min_samples), max_eps_(max_eps), metric_(metric), eps_(eps), fitted_(false) {}
+OPTICS::OPTICS(int min_samples, double max_eps, const std::string& metric, double eps, const std::string& cluster_method,
+               double xi, bool predecessor_correction, int min_cluster_size)
+    : min_samples_(min_samples), max_eps_(max_eps), metric_(metric), eps_(eps), cluster_method_(cluster_method), xi_(xi),
+      predecessor_correction_(predecessor_correction), min_cluster_size_(min_cluster_size), fitted_(false) {}
 
 Estimator& OPTICS::fit(const MatrixXd& X, const VectorXd& y) {
+    (void)y;
     validation::check_X(X);
-    
-    int n_samples = X.rows();
+    if (metric_ != "euclidean" && metric_ != "minkowski" && metric_ != "l2") {
+        throw std::invalid_argument("OPTICS currently supports euclidean distance");
+    }
+    const int n_samples = static_cast<int>(X.rows());
+    const int min_samples = resolved_count(min_samples_, n_samples);
+    if (min_samples < 2) {
+        throw std::invalid_argument("min_samples must be at least 2");
+    }
+    if (min_samples > n_samples) {
+        throw std::invalid_argument("min_samples cannot exceed the number of samples");
+    }
     reachability_ = VectorXd::Constant(n_samples, std::numeric_limits<double>::infinity());
+    predecessor_ = VectorXi::Constant(n_samples, -1);
     core_distances_ = VectorXd::Constant(n_samples, std::numeric_limits<double>::infinity());
-    ordering_ = VectorXi::Constant(n_samples, -1);
-    labels_ = VectorXi::Constant(n_samples, -1);
-    
-    std::vector<bool> processed(n_samples, false);
-    std::priority_queue<std::pair<double, int>, std::vector<std::pair<double, int>>, std::greater<std::pair<double, int>>> seeds;
-    
-    int order_idx = 0;
-    
-    for (int i = 0; i < n_samples; ++i) {
-        if (!processed[i]) {
-            auto neighbors = get_neighbors(X, i, max_eps_);
-            processed[i] = true;
-            ordering_(order_idx++) = i;
-            
-            if (neighbors.size() >= min_samples_) {
-                core_distances_(i) = compute_core_distance(X, i, neighbors);
-                
-                for (int neighbor : neighbors) {
-                    if (!processed[neighbor]) {
-                        double new_reach = std::max(core_distances_(i), (X.row(i) - X.row(neighbor)).norm());
-                        if (new_reach < reachability_(neighbor)) {
-                            reachability_(neighbor) = new_reach;
-                            seeds.push({new_reach, neighbor});
-                        }
-                    }
-                }
-                
-                while (!seeds.empty()) {
-                    auto current = seeds.top();
-                    seeds.pop();
-                    int curr_idx = current.second;
-                    
-                    if (!processed[curr_idx]) {
-                        processed[curr_idx] = true;
-                        ordering_(order_idx++) = curr_idx;
-                        
-                        auto curr_neighbors = get_neighbors(X, curr_idx, max_eps_);
-                        if (curr_neighbors.size() >= min_samples_) {
-                            core_distances_(curr_idx) = compute_core_distance(X, curr_idx, curr_neighbors);
-                            
-                            for (int neighbor : curr_neighbors) {
-                                if (!processed[neighbor]) {
-                                    double new_reach = std::max(core_distances_(curr_idx), (X.row(curr_idx) - X.row(neighbor)).norm());
-                                    if (new_reach < reachability_(neighbor)) {
-                                        reachability_(neighbor) = new_reach;
-                                        seeds.push({new_reach, neighbor});
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+    ordering_ = VectorXi::Zero(n_samples);
+    std::vector<double> distances(static_cast<size_t>(n_samples));
+    for (int row = 0; row < n_samples; ++row) {
+        for (int other = 0; other < n_samples; ++other) {
+            distances[static_cast<size_t>(other)] = row_distance(X, row, other);
+        }
+        std::nth_element(distances.begin(), distances.begin() + (min_samples - 1), distances.end());
+        double core = distances[static_cast<size_t>(min_samples - 1)];
+        if (core > max_eps_) {
+            core = std::numeric_limits<double>::infinity();
+        }
+        core_distances_(row) = around_decimals(core, 15);
+    }
+    std::vector<char> processed(static_cast<size_t>(n_samples), 0);
+    for (int order_index = 0; order_index < n_samples; ++order_index) {
+        int point = -1;
+        double best = std::numeric_limits<double>::infinity();
+        for (int index = 0; index < n_samples; ++index) {
+            if (processed[static_cast<size_t>(index)]) {
+                continue;
+            }
+            if (point < 0 || reachability_(index) < best) {
+                best = reachability_(index);
+                point = index;
+            }
+        }
+        processed[static_cast<size_t>(point)] = 1;
+        ordering_(order_index) = point;
+        if (!std::isfinite(core_distances_(point))) {
+            continue;
+        }
+        for (int neighbor = 0; neighbor < n_samples; ++neighbor) {
+            if (processed[static_cast<size_t>(neighbor)]) {
+                continue;
+            }
+            const double distance = row_distance(X, point, neighbor);
+            if (distance > max_eps_) {
+                continue;
+            }
+            const double reach = around_decimals(std::max(distance, core_distances_(point)), 15);
+            if (reach < reachability_(neighbor)) {
+                reachability_(neighbor) = reach;
+                predecessor_(neighbor) = point;
             }
         }
     }
-    
-    extract_clusters();
+    labels_ = VectorXi::Constant(n_samples, -1);
+    if (cluster_method_ == "dbscan") {
+        const double eps = eps_ < 0.0 ? max_eps_ : eps_;
+        if (eps > max_eps_) {
+            throw std::invalid_argument("eps must be smaller than or equal to max_eps");
+        }
+        int cumulative = 0;
+        for (int index = 0; index < n_samples; ++index) {
+            const int sample = ordering_(index);
+            const bool far = reachability_(sample) > eps;
+            const bool near_core = core_distances_(sample) <= eps;
+            if (far && near_core) {
+                ++cumulative;
+            }
+            labels_(sample) = cumulative - 1;
+        }
+        for (int sample = 0; sample < n_samples; ++sample) {
+            if (reachability_(sample) > eps && !(core_distances_(sample) <= eps)) {
+                labels_(sample) = -1;
+            }
+        }
+    } else if (cluster_method_ == "xi") {
+        int min_cluster = min_cluster_size_ < 0.0 ? min_samples : resolved_count(min_cluster_size_, n_samples);
+        if (min_cluster < 2) {
+            min_cluster = 2;
+        }
+        std::vector<double> ordered_reach(static_cast<size_t>(n_samples));
+        std::vector<int> ordered_predecessor(static_cast<size_t>(n_samples));
+        std::vector<int> ordering(static_cast<size_t>(n_samples));
+        for (int index = 0; index < n_samples; ++index) {
+            const int sample = ordering_(index);
+            ordered_reach[static_cast<size_t>(index)] = reachability_(sample);
+            ordered_predecessor[static_cast<size_t>(index)] = predecessor_(sample);
+            ordering[static_cast<size_t>(index)] = sample;
+        }
+        const auto clusters = xi_clusters(ordered_reach, ordered_predecessor, ordering, xi_, min_samples, min_cluster,
+                                           predecessor_correction_);
+        std::vector<int> ordered_labels(static_cast<size_t>(n_samples), -1);
+        int label = 0;
+        for (const auto& cluster : clusters) {
+            bool occupied = false;
+            for (int index = cluster.first; index <= cluster.second; ++index) {
+                if (ordered_labels[static_cast<size_t>(index)] != -1) {
+                    occupied = true;
+                    break;
+                }
+            }
+            if (!occupied) {
+                for (int index = cluster.first; index <= cluster.second; ++index) {
+                    ordered_labels[static_cast<size_t>(index)] = label;
+                }
+                ++label;
+            }
+        }
+        for (int index = 0; index < n_samples; ++index) {
+            labels_(ordering_(index)) = ordered_labels[static_cast<size_t>(index)];
+        }
+    } else {
+        throw std::invalid_argument("cluster_method must be 'xi' or 'dbscan'");
+    }
     fitted_ = true;
     return *this;
 }
@@ -591,42 +1482,532 @@ Estimator& OPTICS::set_params(const Params& params) {
     return *this;
 }
 
+namespace {
+
+struct BirchNode;
+
+struct BirchSubcluster {
+    int n_samples = 0;
+    VectorXd linear_sum;
+    double squared_sum = 0.0;
+    VectorXd centroid;
+    double sq_norm = 0.0;
+    BirchNode* child = nullptr;
+
+    explicit BirchSubcluster(int n_features)
+        : linear_sum(VectorXd::Zero(n_features)), centroid(VectorXd::Zero(n_features)) {}
+
+    explicit BirchSubcluster(const VectorXd& point)
+        : n_samples(1), linear_sum(point), squared_sum(point.squaredNorm()), centroid(point),
+          sq_norm(point.squaredNorm()) {}
+
+    void update(const BirchSubcluster& other) {
+        n_samples += other.n_samples;
+        linear_sum += other.linear_sum;
+        squared_sum += other.squared_sum;
+        centroid = linear_sum / static_cast<double>(n_samples);
+        sq_norm = centroid.squaredNorm();
+    }
+
+    bool merge(const BirchSubcluster& nominee, double threshold) {
+        const double new_squared = squared_sum + nominee.squared_sum;
+        const VectorXd new_sum = linear_sum + nominee.linear_sum;
+        const int new_count = n_samples + nominee.n_samples;
+        const VectorXd new_centroid = new_sum / static_cast<double>(new_count);
+        const double new_norm = new_centroid.squaredNorm();
+        const double squared_radius = new_squared / static_cast<double>(new_count) - new_norm;
+        if (squared_radius <= threshold * threshold) {
+            n_samples = new_count;
+            linear_sum = new_sum;
+            squared_sum = new_squared;
+            centroid = new_centroid;
+            sq_norm = new_norm;
+            return true;
+        }
+        return false;
+    }
+};
+
+struct BirchNode {
+    double threshold = 0.0;
+    int branching_factor = 0;
+    bool is_leaf = true;
+    std::vector<BirchSubcluster*> subclusters;
+    std::vector<VectorXd> centroids;
+    std::vector<double> squared_norms;
+    BirchNode* previous_leaf = nullptr;
+    BirchNode* next_leaf = nullptr;
+
+    void append(BirchSubcluster* subcluster) {
+        subclusters.push_back(subcluster);
+        centroids.push_back(subcluster->centroid);
+        squared_norms.push_back(subcluster->sq_norm);
+    }
+
+    void replace(BirchSubcluster* current, BirchSubcluster* first, BirchSubcluster* second) {
+        const auto found = std::find(subclusters.begin(), subclusters.end(), current);
+        const int index = static_cast<int>(found - subclusters.begin());
+        subclusters[static_cast<size_t>(index)] = first;
+        centroids[static_cast<size_t>(index)] = first->centroid;
+        squared_norms[static_cast<size_t>(index)] = first->sq_norm;
+        append(second);
+    }
+};
+
+struct BirchTree {
+    double threshold;
+    int branching_factor;
+    int n_features;
+    std::vector<std::unique_ptr<BirchNode>> nodes;
+    std::vector<std::unique_ptr<BirchSubcluster>> subclusters;
+    BirchNode* root = nullptr;
+    BirchNode* dummy = nullptr;
+
+    BirchNode* make_node(bool leaf) {
+        auto node = std::make_unique<BirchNode>();
+        node->threshold = threshold;
+        node->branching_factor = branching_factor;
+        node->is_leaf = leaf;
+        BirchNode* raw = node.get();
+        nodes.push_back(std::move(node));
+        return raw;
+    }
+
+    BirchSubcluster* make_point(const VectorXd& point) {
+        auto subcluster = std::make_unique<BirchSubcluster>(point);
+        BirchSubcluster* raw = subcluster.get();
+        subclusters.push_back(std::move(subcluster));
+        return raw;
+    }
+
+    BirchSubcluster* make_empty() {
+        auto subcluster = std::make_unique<BirchSubcluster>(n_features);
+        BirchSubcluster* raw = subcluster.get();
+        subclusters.push_back(std::move(subcluster));
+        return raw;
+    }
+
+    std::pair<BirchSubcluster*, BirchSubcluster*> split(BirchNode* node) {
+        BirchSubcluster* first_cluster = make_empty();
+        BirchSubcluster* second_cluster = make_empty();
+        BirchNode* first_node = make_node(node->is_leaf);
+        BirchNode* second_node = make_node(node->is_leaf);
+        first_cluster->child = first_node;
+        second_cluster->child = second_node;
+        if (node->is_leaf) {
+            if (node->previous_leaf != nullptr) {
+                node->previous_leaf->next_leaf = first_node;
+            }
+            first_node->previous_leaf = node->previous_leaf;
+            first_node->next_leaf = second_node;
+            second_node->previous_leaf = first_node;
+            second_node->next_leaf = node->next_leaf;
+            if (node->next_leaf != nullptr) {
+                node->next_leaf->previous_leaf = second_node;
+            }
+        }
+        const int count = static_cast<int>(node->centroids.size());
+        const int n_features = static_cast<int>(node->centroids.front().size());
+        std::vector<double> packed(static_cast<size_t>(count * n_features));
+        std::vector<double> norms(static_cast<size_t>(count), 0.0);
+        for (int row = 0; row < count; ++row) {
+            double norm = 0.0;
+            for (int feature = 0; feature < n_features; ++feature) {
+                const double value = node->centroids[static_cast<size_t>(row)](feature);
+                packed[static_cast<size_t>(row * n_features + feature)] = value;
+                const double square = value * value;
+                norm += square;
+            }
+            norms[static_cast<size_t>(row)] = norm;
+        }
+        std::vector<double> gram(static_cast<size_t>(count * count), 0.0);
+        for (int row = 0; row < count; ++row) {
+            for (int column = row; column < count; ++column) {
+                double dot = 0.0;
+                for (int feature = 0; feature < n_features; ++feature) {
+                    const double product = packed[static_cast<size_t>(row * n_features + feature)] *
+                                           packed[static_cast<size_t>(column * n_features + feature)];
+                    dot += product;
+                }
+                gram[static_cast<size_t>(row * count + column)] = dot;
+                gram[static_cast<size_t>(column * count + row)] = dot;
+            }
+        }
+        double farthest = -1.0;
+        int first_index = 0;
+        int second_index = 0;
+        std::vector<double> distances(static_cast<size_t>(count * count), 0.0);
+        for (int row = 0; row < count; ++row) {
+            for (int column = 0; column < count; ++column) {
+                double distance = 0.0;
+                if (row != column) {
+                    distance = -2.0 * gram[static_cast<size_t>(row * count + column)];
+                    distance += norms[static_cast<size_t>(row)];
+                    distance += norms[static_cast<size_t>(column)];
+                    if (distance < 0.0) {
+                        distance = 0.0;
+                    }
+                }
+                distances[static_cast<size_t>(row * count + column)] = distance;
+                if (distance > farthest) {
+                    farthest = distance;
+                    first_index = row;
+                    second_index = column;
+                }
+            }
+        }
+        for (int index = 0; index < count; ++index) {
+            const double first_distance = distances[static_cast<size_t>(first_index * count + index)];
+            const double second_distance = distances[static_cast<size_t>(second_index * count + index)];
+            const bool closer_to_first = index == first_index || first_distance < second_distance;
+            BirchSubcluster* subcluster = node->subclusters[static_cast<size_t>(index)];
+            if (closer_to_first) {
+                first_node->append(subcluster);
+                first_cluster->update(*subcluster);
+            } else {
+                second_node->append(subcluster);
+                second_cluster->update(*subcluster);
+            }
+        }
+        return {first_cluster, second_cluster};
+    }
+
+    bool insert(BirchNode* node, BirchSubcluster* incoming) {
+        if (node->subclusters.empty()) {
+            node->append(incoming);
+            return false;
+        }
+        double best = std::numeric_limits<double>::infinity();
+        int closest_index = 0;
+        for (int index = 0; index < static_cast<int>(node->centroids.size()); ++index) {
+            const double distance = -2.0 * node->centroids[static_cast<size_t>(index)].dot(incoming->centroid) +
+                                    node->squared_norms[static_cast<size_t>(index)];
+            if (distance < best) {
+                best = distance;
+                closest_index = index;
+            }
+        }
+        BirchSubcluster* closest = node->subclusters[static_cast<size_t>(closest_index)];
+        if (closest->child != nullptr) {
+            const bool child_split = insert(closest->child, incoming);
+            if (!child_split) {
+                closest->update(*incoming);
+                node->centroids[static_cast<size_t>(closest_index)] = closest->centroid;
+                node->squared_norms[static_cast<size_t>(closest_index)] = closest->sq_norm;
+                return false;
+            }
+            const auto split_children = split(closest->child);
+            node->replace(closest, split_children.first, split_children.second);
+            return static_cast<int>(node->subclusters.size()) > node->branching_factor;
+        }
+        if (closest->merge(*incoming, node->threshold)) {
+            node->centroids[static_cast<size_t>(closest_index)] = closest->centroid;
+            node->squared_norms[static_cast<size_t>(closest_index)] = closest->sq_norm;
+            return false;
+        }
+        node->append(incoming);
+        return static_cast<int>(node->subclusters.size()) > node->branching_factor;
+    }
+};
+
+template <typename Left, typename Right>
+double plain_euclidean(const Eigen::MatrixBase<Left>& left, const Eigen::MatrixBase<Right>& right) {
+    double sum = 0.0;
+    for (int index = 0; index < left.size(); ++index) {
+        const double delta = left(index) - right(index);
+        sum += delta * delta;
+    }
+    return std::sqrt(sum);
+}
+
+std::int64_t condensed_index(std::int64_t count, std::int64_t left, std::int64_t right) {
+    if (left < right) {
+        return count * left - (left * (left + 1) / 2) + (right - left - 1);
+    }
+    return count * right - (right * (right + 1) / 2) + (left - right - 1);
+}
+
+double ward_distance(double left, double right, double between, int left_size, int right_size, int other_size) {
+    const double total = static_cast<double>(left_size + right_size + other_size);
+    const double scale = 1.0 / total;
+    return std::sqrt((other_size + left_size) * scale * left * left + (other_size + right_size) * scale * right * right -
+                     other_size * scale * between * between);
+}
+
+struct IntHeap {
+    std::vector<int> values;
+
+    void sift_down(int start, int position) {
+        const int item = values[static_cast<size_t>(position)];
+        while (position > start) {
+            const int parent = (position - 1) >> 1;
+            if (item < values[static_cast<size_t>(parent)]) {
+                values[static_cast<size_t>(position)] = values[static_cast<size_t>(parent)];
+                position = parent;
+                continue;
+            }
+            break;
+        }
+        values[static_cast<size_t>(position)] = item;
+    }
+
+    void sift_up(int position) {
+        const int end = static_cast<int>(values.size());
+        const int start = position;
+        const int item = values[static_cast<size_t>(position)];
+        int child = 2 * position + 1;
+        while (child < end) {
+            const int right = child + 1;
+            if (right < end && !(values[static_cast<size_t>(child)] < values[static_cast<size_t>(right)])) {
+                child = right;
+            }
+            values[static_cast<size_t>(position)] = values[static_cast<size_t>(child)];
+            position = child;
+            child = 2 * position + 1;
+        }
+        values[static_cast<size_t>(position)] = item;
+        sift_down(start, position);
+    }
+
+    void push(int item) {
+        values.push_back(item);
+        sift_down(0, static_cast<int>(values.size()) - 1);
+    }
+
+    void push_pop(int item) {
+        if (!values.empty() && values[0] < item) {
+            values[0] = item;
+            sift_up(0);
+        }
+    }
+};
+
+int find_union(std::vector<int>& parent, int node) {
+    int root = node;
+    while (parent[static_cast<size_t>(root)] != root) {
+        root = parent[static_cast<size_t>(root)];
+    }
+    while (parent[static_cast<size_t>(node)] != root) {
+        const int next = parent[static_cast<size_t>(node)];
+        parent[static_cast<size_t>(node)] = root;
+        node = next;
+    }
+    return root;
+}
+
+VectorXi ward_labels(const MatrixXd& centers, int n_clusters) {
+    const int count = static_cast<int>(centers.rows());
+    if (count == 1) {
+        return VectorXi::Zero(1);
+    }
+    const std::int64_t pairs = static_cast<std::int64_t>(count) * (count - 1) / 2;
+    std::vector<double> distances(static_cast<size_t>(pairs));
+    for (int left = 0; left < count; ++left) {
+        for (int right = left + 1; right < count; ++right) {
+            distances[static_cast<size_t>(condensed_index(count, left, right))] =
+                plain_euclidean(centers.row(left), centers.row(right));
+        }
+    }
+    std::vector<int> sizes(static_cast<size_t>(count), 1);
+    std::vector<int> chain(static_cast<size_t>(count));
+    int chain_length = 0;
+    struct Merge {
+        int left;
+        int right;
+        double distance;
+        int size;
+    };
+    std::vector<Merge> merges;
+    merges.reserve(static_cast<size_t>(count - 1));
+    for (int step = 0; step < count - 1; ++step) {
+        if (chain_length == 0) {
+            chain_length = 1;
+            for (int index = 0; index < count; ++index) {
+                if (sizes[static_cast<size_t>(index)] > 0) {
+                    chain[0] = index;
+                    break;
+                }
+            }
+        }
+        int left = 0;
+        int right = 0;
+        double nearest = 0.0;
+        while (true) {
+            left = chain[static_cast<size_t>(chain_length - 1)];
+            if (chain_length > 1) {
+                right = chain[static_cast<size_t>(chain_length - 2)];
+                nearest = distances[static_cast<size_t>(condensed_index(count, left, right))];
+            } else {
+                nearest = std::numeric_limits<double>::infinity();
+            }
+            for (int index = 0; index < count; ++index) {
+                if (sizes[static_cast<size_t>(index)] == 0 || index == left) {
+                    continue;
+                }
+                const double distance = distances[static_cast<size_t>(condensed_index(count, left, index))];
+                if (distance < nearest) {
+                    nearest = distance;
+                    right = index;
+                }
+            }
+            if (chain_length > 1 && right == chain[static_cast<size_t>(chain_length - 2)]) {
+                break;
+            }
+            chain[static_cast<size_t>(chain_length)] = right;
+            ++chain_length;
+        }
+        chain_length -= 2;
+        if (left > right) {
+            std::swap(left, right);
+        }
+        const int left_size = sizes[static_cast<size_t>(left)];
+        const int right_size = sizes[static_cast<size_t>(right)];
+        merges.push_back(Merge{left, right, nearest, left_size + right_size});
+        sizes[static_cast<size_t>(left)] = 0;
+        sizes[static_cast<size_t>(right)] = left_size + right_size;
+        for (int index = 0; index < count; ++index) {
+            const int other_size = sizes[static_cast<size_t>(index)];
+            if (other_size == 0 || index == right) {
+                continue;
+            }
+            distances[static_cast<size_t>(condensed_index(count, index, right))] = ward_distance(
+                distances[static_cast<size_t>(condensed_index(count, index, left))],
+                distances[static_cast<size_t>(condensed_index(count, index, right))], nearest, left_size, right_size,
+                other_size);
+        }
+    }
+    std::vector<int> order(merges.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int left, int right_index) {
+        return merges[static_cast<size_t>(left)].distance < merges[static_cast<size_t>(right_index)].distance;
+    });
+    std::vector<Merge> ordered;
+    ordered.reserve(merges.size());
+    for (int index : order) {
+        ordered.push_back(merges[static_cast<size_t>(index)]);
+    }
+    std::vector<int> parent(static_cast<size_t>(2 * count - 1));
+    std::iota(parent.begin(), parent.end(), 0);
+    std::vector<int> cluster_sizes(static_cast<size_t>(2 * count - 1), 1);
+    int next_label = count;
+    for (Merge& merge : ordered) {
+        const int left_root = find_union(parent, merge.left);
+        const int right_root = find_union(parent, merge.right);
+        if (left_root < right_root) {
+            merge.left = left_root;
+            merge.right = right_root;
+        } else {
+            merge.left = right_root;
+            merge.right = left_root;
+        }
+        parent[static_cast<size_t>(left_root)] = next_label;
+        parent[static_cast<size_t>(right_root)] = next_label;
+        cluster_sizes[static_cast<size_t>(next_label)] =
+            cluster_sizes[static_cast<size_t>(left_root)] + cluster_sizes[static_cast<size_t>(right_root)];
+        merge.size = cluster_sizes[static_cast<size_t>(next_label)];
+        ++next_label;
+    }
+    std::vector<std::pair<int, int>> children;
+    children.reserve(ordered.size());
+    for (const Merge& merge : ordered) {
+        children.emplace_back(merge.left, merge.right);
+    }
+    const int root = std::max(children.back().first, children.back().second) + 1;
+    IntHeap heap;
+    heap.values.push_back(-root);
+    for (int split = 0; split < n_clusters - 1; ++split) {
+        const int node = -heap.values[0];
+        const auto& child = children[static_cast<size_t>(node - count)];
+        heap.push(-child.first);
+        heap.push_pop(-child.second);
+    }
+    VectorXi labels = VectorXi::Zero(count);
+    for (int label = 0; label < static_cast<int>(heap.values.size()); ++label) {
+        std::vector<int> pending{(-heap.values[static_cast<size_t>(label)])};
+        while (!pending.empty()) {
+            const int node = pending.back();
+            pending.pop_back();
+            if (node < count) {
+                labels(node) = label;
+            } else {
+                pending.push_back(children[static_cast<size_t>(node - count)].first);
+                pending.push_back(children[static_cast<size_t>(node - count)].second);
+            }
+        }
+    }
+    return labels;
+}
+
+VectorXi nearest_subclusters(const MatrixXd& samples, const MatrixXd& centers) {
+    VectorXi assignment(samples.rows());
+    for (int row = 0; row < samples.rows(); ++row) {
+        double best = std::numeric_limits<double>::infinity();
+        int chosen = 0;
+        for (int center = 0; center < centers.rows(); ++center) {
+            const double distance = plain_euclidean(samples.row(row), centers.row(center));
+            if (distance < best) {
+                best = distance;
+                chosen = center;
+            }
+        }
+        assignment(row) = chosen;
+    }
+    return assignment;
+}
+
+}  // namespace
+
 // Birch implementation
 Birch::Birch(int n_clusters, double threshold, int branching_factor)
     : n_clusters_(n_clusters), threshold_(threshold), branching_factor_(branching_factor), fitted_(false) {}
 
 Estimator& Birch::fit(const MatrixXd& X, const VectorXd& y) {
+    (void)y;
     validation::check_X(X);
-    
-    int n_samples = X.rows();
-    int n_features = X.cols();
-    
-    // Initialize root node
-    root_ = std::make_unique<CFNode>(n_features);
-    
-    // Insert each point into CF-Tree
-    for (int i = 0; i < n_samples; ++i) {
-        insert_point(X.row(i), root_.get());
+    if (!(threshold_ > 0.0)) {
+        throw std::invalid_argument("threshold must be positive");
     }
-    
-    // Build subclusters from leaf nodes
-    build_subclusters();
-    
-    // Assign labels based on closest subcluster
-    labels_ = VectorXi(n_samples);
-    for (int i = 0; i < n_samples; ++i) {
-        double min_dist = std::numeric_limits<double>::max();
-        int best_cluster = 0;
-        for (int j = 0; j < subcluster_centers_.rows(); ++j) {
-            double dist = (X.row(i) - subcluster_centers_.row(j)).norm();
-            if (dist < min_dist) {
-                min_dist = dist;
-                best_cluster = j;
-            }
+    if (branching_factor_ < 2) {
+        throw std::invalid_argument("branching_factor must be at least 2");
+    }
+    if (n_clusters_ == 0) {
+        throw std::invalid_argument("n_clusters must be positive or omitted");
+    }
+    const int n_samples = static_cast<int>(X.rows());
+    const int n_features = static_cast<int>(X.cols());
+    BirchTree tree{threshold_, branching_factor_, n_features, {}, {}, nullptr, nullptr};
+    tree.root = tree.make_node(true);
+    tree.dummy = tree.make_node(true);
+    tree.dummy->next_leaf = tree.root;
+    tree.root->previous_leaf = tree.dummy;
+    for (int row = 0; row < n_samples; ++row) {
+        const VectorXd point = X.row(row).transpose();
+        BirchSubcluster* incoming = tree.make_point(point);
+        if (tree.insert(tree.root, incoming)) {
+            const auto halves = tree.split(tree.root);
+            tree.root = tree.make_node(false);
+            tree.root->append(halves.first);
+            tree.root->append(halves.second);
         }
-        labels_(i) = best_cluster % n_clusters_;
     }
-    
+    std::vector<VectorXd> centers;
+    for (BirchNode* leaf = tree.dummy->next_leaf; leaf != nullptr; leaf = leaf->next_leaf) {
+        centers.insert(centers.end(), leaf->centroids.begin(), leaf->centroids.end());
+    }
+    subcluster_centers_ = MatrixXd(static_cast<int>(centers.size()), n_features);
+    for (int row = 0; row < static_cast<int>(centers.size()); ++row) {
+        subcluster_centers_.row(row) = centers[static_cast<size_t>(row)].transpose();
+    }
+    if (n_clusters_ < 0 || subcluster_centers_.rows() < n_clusters_) {
+        subcluster_labels_ = VectorXi::LinSpaced(subcluster_centers_.rows(), 0, subcluster_centers_.rows() - 1);
+    } else {
+        subcluster_labels_ = ward_labels(subcluster_centers_, n_clusters_);
+    }
+    const VectorXi nearest = nearest_subclusters(X, subcluster_centers_);
+    labels_ = VectorXi(n_samples);
+    for (int row = 0; row < n_samples; ++row) {
+        labels_(row) = subcluster_labels_(nearest(row));
+    }
     fitted_ = true;
     return *this;
 }
@@ -640,90 +2021,16 @@ VectorXi Birch::predict(const MatrixXd& X) const {
     if (!fitted_) {
         throw std::runtime_error("Birch must be fitted before predict");
     }
-    
-    int n_samples = X.rows();
-    VectorXi predictions(n_samples);
-    
-    for (int i = 0; i < n_samples; ++i) {
-        double min_dist = std::numeric_limits<double>::max();
-        int best_cluster = 0;
-        for (int j = 0; j < subcluster_centers_.rows(); ++j) {
-            double dist = (X.row(i) - subcluster_centers_.row(j)).norm();
-            if (dist < min_dist) {
-                min_dist = dist;
-                best_cluster = j;
-            }
-        }
-        predictions(i) = best_cluster % n_clusters_;
+    validation::check_X(X);
+    if (X.cols() != subcluster_centers_.cols()) {
+        throw std::invalid_argument("X must have the same number of features as the fitted data");
     }
-    
+    const VectorXi nearest = nearest_subclusters(X, subcluster_centers_);
+    VectorXi predictions(X.rows());
+    for (int row = 0; row < X.rows(); ++row) {
+        predictions(row) = subcluster_labels_(nearest(row));
+    }
     return predictions;
-}
-
-void Birch::insert_point(const VectorXd& point, CFNode* node) {
-    if (node->is_leaf) {
-        // Update CF for leaf node
-        node->n_samples++;
-        node->linear_sum += point;
-        node->squared_sum += point.squaredNorm();
-    } else {
-        // Find closest child
-        double min_dist = std::numeric_limits<double>::max();
-        CFNode* best_child = nullptr;
-        
-        for (auto& child : node->children) {
-            double dist = distance_to_centroid(point, *child);
-            if (dist < min_dist) {
-                min_dist = dist;
-                best_child = child.get();
-            }
-        }
-        
-        if (best_child && min_dist < threshold_) {
-            insert_point(point, best_child);
-        } else if (node->children.size() < branching_factor_) {
-            // Create new child
-            auto new_child = std::make_unique<CFNode>(point.size());
-            new_child->n_samples = 1;
-            new_child->linear_sum = point;
-            new_child->squared_sum = point.squaredNorm();
-            node->children.push_back(std::move(new_child));
-        }
-    }
-}
-
-void Birch::build_subclusters() {
-    std::vector<VectorXd> centroids;
-    
-    // Simple approach: collect leaf centroids
-    std::function<void(CFNode*)> collect_leaves = [&](CFNode* node) {
-        if (node->is_leaf && node->n_samples > 0) {
-            VectorXd centroid = node->linear_sum / node->n_samples;
-            centroids.push_back(centroid);
-        } else {
-            for (auto& child : node->children) {
-                collect_leaves(child.get());
-            }
-        }
-    };
-    
-    collect_leaves(root_.get());
-    
-    // Convert to matrix
-    if (!centroids.empty()) {
-        subcluster_centers_ = MatrixXd(centroids.size(), centroids[0].size());
-        for (int i = 0; i < centroids.size(); ++i) {
-            subcluster_centers_.row(i) = centroids[i];
-        }
-    } else {
-        subcluster_centers_ = MatrixXd(0, 0);
-    }
-}
-
-double Birch::distance_to_centroid(const VectorXd& point, const CFNode& node) const {
-    if (node.n_samples == 0) return std::numeric_limits<double>::max();
-    VectorXd centroid = node.linear_sum / node.n_samples;
-    return (point - centroid).norm();
 }
 
 Params Birch::get_params() const {

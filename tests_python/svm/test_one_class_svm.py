@@ -111,9 +111,8 @@ def test_one_class_svm_score_samples():
     scores = clf.score_samples(X)
     decision_scores = clf.decision_function(X)
 
-    # For OneClassSVM, score_samples should be the same as decision_function
     assert len(scores) == len(decision_scores)
-    np.testing.assert_allclose(scores, decision_scores, rtol=1e-10)
+    np.testing.assert_allclose(scores, decision_scores + clf.get_threshold(), rtol=1e-10)
 
 
 def test_one_class_svm_linear_kernel():

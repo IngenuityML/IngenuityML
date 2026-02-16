@@ -1,4 +1,5 @@
 #include "ingenuityml/naive_bayes.hpp"
+#include <algorithm>
 #include <cmath>
 #include <limits>
 
@@ -20,6 +21,18 @@ Estimator& GaussianNB::fit(const MatrixXd& X, const VectorXd& y) {
     class_prior_.clear();
     theta_.clear();
     sigma_.clear();
+
+    VectorXd column_mean = X.colwise().mean();
+    double max_variance = 0.0;
+    for (int feature = 0; feature < n_features; ++feature) {
+        double sum_of_squares = 0.0;
+        for (int row = 0; row < n_samples; ++row) {
+            double delta = X(row, feature) - column_mean(feature);
+            sum_of_squares += delta * delta;
+        }
+        max_variance = std::max(max_variance, sum_of_squares / static_cast<double>(n_samples));
+    }
+    const double epsilon = var_smoothing_ * max_variance;
 
     for (int c : classes_) {
         // indices for class c
@@ -45,9 +58,7 @@ Estimator& GaussianNB::fit(const MatrixXd& X, const VectorXd& y) {
                     double d = X(i, j) - mean(j);
                     ss += d * d;
                 }
-                var(j) = ss / static_cast<double>(idx.size());
-                // smoothing
-                var(j) = std::max(var(j), var_smoothing_);
+                var(j) = ss / static_cast<double>(idx.size()) + epsilon;
             }
         }
 

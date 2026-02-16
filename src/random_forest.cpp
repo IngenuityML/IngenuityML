@@ -1,11 +1,81 @@
 #include "ingenuityml/random_forest.hpp"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <random>
+#include <set>
 #include <unordered_map>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
 
-namespace ingenuityml {
-namespace ensemble {
+namespace {
+
+constexpr uint32_t kRandMax = 2147483647u;
+
+class NumpyStream {
+public:
+    explicit NumpyStream(uint32_t seed) {
+        uint32_t state = seed;
+        for (int index = 0; index < 624; ++index) {
+            key_[static_cast<size_t>(index)] = state;
+            state = 1812433253u * (state ^ (state >> 30)) + static_cast<uint32_t>(index) + 1u;
+        }
+    }
+
+    uint32_t randint(uint32_t high) {
+        if (high <= 1) {
+            return 0;
+        }
+        const uint32_t maximum = high - 1;
+        uint32_t mask = maximum;
+        mask |= mask >> 1;
+        mask |= mask >> 2;
+        mask |= mask >> 4;
+        mask |= mask >> 8;
+        mask |= mask >> 16;
+        uint32_t draw = 0;
+        do {
+            draw = next() & mask;
+        } while (draw > maximum);
+        return draw;
+    }
+
+private:
+    std::array<uint32_t, 624> key_{};
+    int position_ = 624;
+
+    void twist() {
+        for (int index = 0; index < 227; ++index) {
+            const uint32_t mixed = (key_[static_cast<size_t>(index)] & 0x80000000u) |
+                                   (key_[static_cast<size_t>(index + 1)] & 0x7fffffffu);
+            key_[static_cast<size_t>(index)] =
+                key_[static_cast<size_t>(index + 397)] ^ (mixed >> 1) ^ (mixed & 1u ? 0x9908b0dfu : 0u);
+        }
+        for (int index = 227; index < 623; ++index) {
+            const uint32_t mixed = (key_[static_cast<size_t>(index)] & 0x80000000u) |
+                                   (key_[static_cast<size_t>(index + 1)] & 0x7fffffffu);
+            key_[static_cast<size_t>(index)] =
+                key_[static_cast<size_t>(index - 227)] ^ (mixed >> 1) ^ (mixed & 1u ? 0x9908b0dfu : 0u);
+        }
+        const uint32_t mixed = (key_[623] & 0x80000000u) | (key_[0] & 0x7fffffffu);
+        key_[623] = key_[396] ^ (mixed >> 1) ^ (mixed & 1u ? 0x9908b0dfu : 0u);
+        position_ = 0;
+    }
+
+    uint32_t next() {
+        if (position_ == 624) {
+            twist();
+        }
+        uint32_t value = key_[static_cast<size_t>(position_++)];
+        value ^= value >> 11;
+        value ^= (value << 7) & 0x9d2c5680u;
+        value ^= (value << 15) & 0xefc60000u;
+        value ^= value >> 18;
+        return value;
+    }
+};
 
 static std::vector<int> bootstrap_indices(int n, std::mt19937& rng) {
     std::uniform_int_distribution<int> uni(0, n - 1);
@@ -14,19 +84,40 @@ static std::vector<int> bootstrap_indices(int n, std::mt19937& rng) {
     return idx;
 }
 
+}  // namespace
+
+namespace ingenuityml {
+namespace ensemble {
+
 Estimator& RandomForestClassifier::fit(const MatrixXd& X, const VectorXd& y) {
     validation::check_X_y(X, y);
-    n_features_ = X.cols();
-    trees_.clear(); trees_.reserve(n_estimators_);
-    std::mt19937 rng(static_cast<unsigned>(random_state_ == -1 ? std::random_device{}() : random_state_));
-    for (int t = 0; t < n_estimators_; ++t) {
-        auto idx = bootstrap_indices(X.rows(), rng);
-        MatrixXd Xb(idx.size(), X.cols());
-        VectorXd yb(idx.size());
-        for (size_t i = 0; i < idx.size(); ++i) { Xb.row(i) = X.row(idx[i]); yb(i) = y(idx[i]); }
-        tree::DecisionTreeClassifier dt("gini", max_depth_);
-        dt.fit(Xb, yb);
-        trees_.push_back(std::move(dt));
+    n_features_ = static_cast<int>(X.cols());
+    std::set<int> labels;
+    for (Eigen::Index row = 0; row < y.size(); ++row) {
+        labels.insert(static_cast<int>(y(row)));
+    }
+    classes_.assign(labels.begin(), labels.end());
+    const int feature_limit = max_features_ > 0
+                                  ? max_features_
+                                  : std::max(1, static_cast<int>(std::sqrt(static_cast<double>(n_features_))));
+    const uint32_t forest_seed = random_state_ >= 0 ? static_cast<uint32_t>(random_state_) : std::random_device{}();
+    NumpyStream forest(forest_seed);
+    trees_.clear();
+    trees_.reserve(static_cast<size_t>(n_estimators_));
+    const int n_samples = static_cast<int>(X.rows());
+    for (int tree_index = 0; tree_index < n_estimators_; ++tree_index) {
+        const int tree_seed = static_cast<int>(forest.randint(kRandMax));
+        NumpyStream bootstrap(static_cast<uint32_t>(tree_seed));
+        MatrixXd sampled(n_samples, X.cols());
+        VectorXd sampled_target(n_samples);
+        for (int row = 0; row < n_samples; ++row) {
+            const Eigen::Index source = static_cast<Eigen::Index>(bootstrap.randint(static_cast<uint32_t>(n_samples)));
+            sampled.row(row) = X.row(source);
+            sampled_target(row) = y(source);
+        }
+        tree::DecisionTreeClassifier tree("gini", max_depth_, 2, 1, 0.0, tree_seed, feature_limit);
+        tree.fit(sampled, sampled_target);
+        trees_.push_back(std::move(tree));
     }
     fitted_ = true;
     return *this;
@@ -39,32 +130,33 @@ VectorXi RandomForestClassifier::predict_classes(const MatrixXd& X) const {
                          std::to_string(n_features_) + ", got: " + std::to_string(X.cols());
         throw std::runtime_error(msg);
     }
-    VectorXi pred(X.rows());
-    
-    #pragma omp parallel for if(X.rows() > 16)
-    for (int i = 0; i < X.rows(); ++i) {
-        std::unordered_map<int,int> votes;
-        for (const auto& dt : trees_) {
-            MatrixXd single_row = X.row(i);
-            int c = dt.predict_classes(single_row)(0); // single row, get first element
-            votes[c]++;
-        }
-        int best_c = 0, best_v = -1;
-        for (auto& kv : votes) if (kv.second > best_v) { best_v = kv.second; best_c = kv.first; }
-        pred(i) = best_c;
+    const MatrixXd probabilities = predict_proba(X);
+    VectorXi predictions(X.rows());
+    for (Eigen::Index row = 0; row < probabilities.rows(); ++row) {
+        Eigen::Index best = 0;
+        probabilities.row(row).maxCoeff(&best);
+        predictions(row) = classes_[static_cast<size_t>(best)];
     }
-    return pred;
+    return predictions;
 }
 
 MatrixXd RandomForestClassifier::predict_proba(const MatrixXd& X) const {
     if (!fitted_) throw std::runtime_error("RandomForestClassifier not fitted");
-    // naive: average probabilities from trees that support predict_proba
-    // For simplicity, convert votes to probabilities
-    VectorXi cls = predict_classes(X);
-    int max_label = cls.maxCoeff();
-    MatrixXd P = MatrixXd::Zero(X.rows(), max_label + 1);
-    for (int i = 0; i < X.rows(); ++i) P(i, cls(i)) = 1.0;
-    return P;
+    MatrixXd probabilities = MatrixXd::Zero(X.rows(), static_cast<Eigen::Index>(classes_.size()));
+    for (const auto& tree : trees_) {
+        const MatrixXd tree_probabilities = tree.predict_proba(X);
+        const std::vector<int>& tree_classes = tree.classes();
+        for (int column = 0; column < static_cast<int>(tree_classes.size()); ++column) {
+            const auto found = std::find(classes_.begin(), classes_.end(), tree_classes[static_cast<size_t>(column)]);
+            if (found == classes_.end()) {
+                continue;
+            }
+            const Eigen::Index destination = static_cast<Eigen::Index>(std::distance(classes_.begin(), found));
+            probabilities.col(destination) += tree_probabilities.col(column);
+        }
+    }
+    probabilities /= static_cast<double>(trees_.size());
+    return probabilities;
 }
 
 VectorXd RandomForestClassifier::decision_function(const MatrixXd& X) const {
@@ -87,17 +179,24 @@ Estimator& RandomForestClassifier::set_params(const Params& params) {
 
 Estimator& RandomForestRegressor::fit(const MatrixXd& X, const VectorXd& y) {
     validation::check_X_y(X, y);
-    n_features_ = X.cols();
-    trees_.clear(); trees_.reserve(n_estimators_);
-    std::mt19937 rng(static_cast<unsigned>(random_state_ == -1 ? std::random_device{}() : random_state_));
-    for (int t = 0; t < n_estimators_; ++t) {
-        auto idx = bootstrap_indices(X.rows(), rng);
-        MatrixXd Xb(idx.size(), X.cols());
-        VectorXd yb(idx.size());
-        for (size_t i = 0; i < idx.size(); ++i) { Xb.row(i) = X.row(idx[i]); yb(i) = y(idx[i]); }
-        tree::DecisionTreeRegressor dt("mse", max_depth_);
-        dt.fit(Xb, yb);
-        trees_.push_back(std::move(dt));
+    n_features_ = static_cast<int>(X.cols());
+    const int feature_limit = max_features_ > 0 ? max_features_ : n_features_;
+    const uint32_t forest_seed = random_state_ >= 0 ? static_cast<uint32_t>(random_state_) : std::random_device{}();
+    NumpyStream forest(forest_seed);
+    trees_.clear();
+    trees_.reserve(static_cast<size_t>(n_estimators_));
+    const int n_samples = static_cast<int>(X.rows());
+    for (int tree_index = 0; tree_index < n_estimators_; ++tree_index) {
+        const int tree_seed = static_cast<int>(forest.randint(kRandMax));
+        NumpyStream bootstrap(static_cast<uint32_t>(tree_seed));
+        VectorXd weights = VectorXd::Zero(n_samples);
+        for (int row = 0; row < n_samples; ++row) {
+            const Eigen::Index source = static_cast<Eigen::Index>(bootstrap.randint(static_cast<uint32_t>(n_samples)));
+            weights(source) += 1.0;
+        }
+        tree::DecisionTreeRegressor tree("mse", max_depth_, 2, 1, 0.0, tree_seed, feature_limit);
+        tree.fit(X, y, weights);
+        trees_.push_back(std::move(tree));
     }
     fitted_ = true;
     return *this;

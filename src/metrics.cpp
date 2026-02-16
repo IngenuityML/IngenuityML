@@ -298,6 +298,55 @@ double r2_score(const VectorXd& y_true, const VectorXd& y_pred) {
     return 1.0 - (ss_res / ss_tot);
 }
 
+double score_predictions(const std::string& scoring, const VectorXd& y_true, const VectorXd& y_pred) {
+    if (scoring == "accuracy" || scoring == "precision" || scoring == "recall" || scoring == "f1") {
+        VectorXi y_true_int = y_true.cast<int>();
+        VectorXi y_pred_int = y_pred.cast<int>();
+        if (scoring == "accuracy") {
+            return accuracy_score(y_true_int, y_pred_int);
+        }
+        if (scoring == "precision") {
+            return precision_score(y_true_int, y_pred_int);
+        }
+        if (scoring == "recall") {
+            return recall_score(y_true_int, y_pred_int);
+        }
+        return f1_score(y_true_int, y_pred_int);
+    }
+    if (scoring == "r2") {
+        return r2_score(y_true, y_pred);
+    }
+    if (scoring == "mean_squared_error") {
+        return mean_squared_error(y_true, y_pred);
+    }
+    if (scoring == "mse" || scoring == "neg_mean_squared_error") {
+        return -mean_squared_error(y_true, y_pred);
+    }
+    if (scoring == "mean_absolute_error") {
+        return mean_absolute_error(y_true, y_pred);
+    }
+    if (scoring == "mae" || scoring == "neg_mean_absolute_error") {
+        return -mean_absolute_error(y_true, y_pred);
+    }
+    throw std::invalid_argument("Unsupported scoring metric: " + scoring);
+}
+
+Scorer::Scorer(std::string name, bool greater_is_better)
+    : name_(std::move(name)), greater_is_better_(greater_is_better) {}
+
+double Scorer::score(const Estimator& estimator, const MatrixXd& X, const VectorXd& y) const {
+    const auto* predictor = dynamic_cast<const Predictor*>(&estimator);
+    if (predictor == nullptr) {
+        throw std::runtime_error("Scorer requires an estimator with predict");
+    }
+    double value = score_predictions(name_, y, predictor->predict(X));
+    return greater_is_better_ ? value : -value;
+}
+
+Scorer make_scorer(const std::string& name, bool greater_is_better) {
+    return Scorer(name, greater_is_better);
+}
+
 double explained_variance_score(const VectorXd& y_true, const VectorXd& y_pred) {
     if (y_true.size() != y_pred.size()) {
         throw std::invalid_argument("y_true and y_pred must have the same size");
@@ -1334,6 +1383,221 @@ std::vector<int> unique_values(const VectorXi& vec) {
     
     std::sort(unique_vals.begin(), unique_vals.end());
     return unique_vals;
+}
+
+namespace {
+
+struct ThresholdCounts {
+    std::vector<double> fps;
+    std::vector<double> tps;
+    std::vector<double> thresholds;
+};
+
+ThresholdCounts counts_at_thresholds(const VectorXi& y_true, const VectorXd& y_score, int pos_label) {
+    if (y_true.size() != y_score.size() || y_true.size() == 0) {
+        throw std::invalid_argument("y_true and y_score must be non-empty and the same length");
+    }
+    const int n = static_cast<int>(y_true.size());
+    std::vector<int> order(static_cast<size_t>(n));
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        return y_score(a) > y_score(b);
+    });
+
+    std::vector<double> binary(static_cast<size_t>(n));
+    std::vector<double> scores(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        binary[static_cast<size_t>(i)] = y_true(order[static_cast<size_t>(i)]) == pos_label ? 1.0 : 0.0;
+        scores[static_cast<size_t>(i)] = y_score(order[static_cast<size_t>(i)]);
+    }
+
+    std::vector<int> threshold_idxs;
+    for (int i = 0; i < n - 1; ++i) {
+        if (scores[static_cast<size_t>(i)] != scores[static_cast<size_t>(i + 1)]) {
+            threshold_idxs.push_back(i);
+        }
+    }
+    threshold_idxs.push_back(n - 1);
+
+    std::vector<double> cum(static_cast<size_t>(n));
+    double running = 0.0;
+    for (int i = 0; i < n; ++i) {
+        running += binary[static_cast<size_t>(i)];
+        cum[static_cast<size_t>(i)] = running;
+    }
+
+    ThresholdCounts counts;
+    counts.fps.reserve(threshold_idxs.size());
+    counts.tps.reserve(threshold_idxs.size());
+    counts.thresholds.reserve(threshold_idxs.size());
+    for (int idx : threshold_idxs) {
+        double tps = cum[static_cast<size_t>(idx)];
+        counts.tps.push_back(tps);
+        counts.fps.push_back(static_cast<double>(idx + 1) - tps);
+        counts.thresholds.push_back(scores[static_cast<size_t>(idx)]);
+    }
+    return counts;
+}
+
+std::vector<int> drop_collinear(const std::vector<double>& fps, const std::vector<double>& tps) {
+    const int n = static_cast<int>(fps.size());
+    std::vector<int> keep;
+    keep.push_back(0);
+    for (int j = 1; j < n - 1; ++j) {
+        double df = fps[static_cast<size_t>(j + 1)] - 2.0 * fps[static_cast<size_t>(j)] + fps[static_cast<size_t>(j - 1)];
+        double dt = tps[static_cast<size_t>(j + 1)] - 2.0 * tps[static_cast<size_t>(j)] + tps[static_cast<size_t>(j - 1)];
+        if (df != 0.0 || dt != 0.0) {
+            keep.push_back(j);
+        }
+    }
+    if (n > 1) {
+        keep.push_back(n - 1);
+    }
+    return keep;
+}
+
+VectorXd from_selected(const std::vector<double>& values, const std::vector<int>& index) {
+    VectorXd out(static_cast<int>(index.size()));
+    for (int i = 0; i < static_cast<int>(index.size()); ++i) {
+        out(i) = values[static_cast<size_t>(index[static_cast<size_t>(i)])];
+    }
+    return out;
+}
+
+} // namespace
+
+std::tuple<VectorXd, VectorXd, VectorXd> roc_curve(const VectorXi& y_true, const VectorXd& y_score,
+                                                    int pos_label, bool drop_intermediate) {
+    ThresholdCounts counts = counts_at_thresholds(y_true, y_score, pos_label);
+    std::vector<int> index(counts.fps.size());
+    std::iota(index.begin(), index.end(), 0);
+    if (drop_intermediate && counts.fps.size() > 2) {
+        index = drop_collinear(counts.fps, counts.tps);
+    }
+    VectorXd fps = from_selected(counts.fps, index);
+    VectorXd tps = from_selected(counts.tps, index);
+    VectorXd thresholds = from_selected(counts.thresholds, index);
+
+    VectorXd fpr(fps.size() + 1);
+    VectorXd tpr(tps.size() + 1);
+    VectorXd out_thresholds(thresholds.size() + 1);
+    fpr(0) = 0.0;
+    tpr(0) = 0.0;
+    out_thresholds(0) = std::numeric_limits<double>::infinity();
+    fpr.tail(fps.size()) = fps;
+    tpr.tail(tps.size()) = tps;
+    out_thresholds.tail(thresholds.size()) = thresholds;
+
+    double fps_total = fpr(fpr.size() - 1);
+    double tps_total = tpr(tpr.size() - 1);
+    if (fps_total > 0.0) {
+        fpr /= fps_total;
+    } else {
+        fpr.setConstant(std::numeric_limits<double>::quiet_NaN());
+    }
+    if (tps_total > 0.0) {
+        tpr /= tps_total;
+    } else {
+        tpr.setConstant(std::numeric_limits<double>::quiet_NaN());
+    }
+    return {fpr, tpr, out_thresholds};
+}
+
+std::tuple<VectorXd, VectorXd, VectorXd> precision_recall_curve(const VectorXi& y_true, const VectorXd& y_score,
+                                                                 int pos_label, bool drop_intermediate) {
+    ThresholdCounts counts = counts_at_thresholds(y_true, y_score, pos_label);
+    std::vector<int> index(counts.fps.size());
+    std::iota(index.begin(), index.end(), 0);
+    if (drop_intermediate && counts.tps.size() > 2) {
+        const int n = static_cast<int>(counts.tps.size());
+        std::vector<int> keep{0};
+        for (int j = 1; j < n - 1; ++j) {
+            double left = counts.tps[static_cast<size_t>(j)] - counts.tps[static_cast<size_t>(j - 1)];
+            double right = counts.tps[static_cast<size_t>(j + 1)] - counts.tps[static_cast<size_t>(j)];
+            if (left != 0.0 || right != 0.0) {
+                keep.push_back(j);
+            }
+        }
+        keep.push_back(n - 1);
+        index = keep;
+    }
+    VectorXd fps = from_selected(counts.fps, index);
+    VectorXd tps = from_selected(counts.tps, index);
+    VectorXd thresholds = from_selected(counts.thresholds, index);
+
+    const int n = static_cast<int>(tps.size());
+    VectorXd precision(n + 1);
+    VectorXd recall(n + 1);
+    VectorXd out_thresholds(n);
+    double total_tp = tps(n - 1);
+    for (int i = 0; i < n; ++i) {
+        int src = n - 1 - i;
+        double predicted = tps(src) + fps(src);
+        precision(i) = predicted != 0.0 ? tps(src) / predicted : 0.0;
+        recall(i) = total_tp == 0.0 ? 1.0 : tps(src) / total_tp;
+        out_thresholds(i) = thresholds(src);
+    }
+    precision(n) = 1.0;
+    recall(n) = 0.0;
+    return {precision, recall, out_thresholds};
+}
+
+double auc(const VectorXd& x, const VectorXd& y) {
+    if (x.size() != y.size() || x.size() < 2) {
+        throw std::invalid_argument("auc requires at least two paired points");
+    }
+    bool any_negative = false;
+    bool all_non_positive = true;
+    for (int i = 0; i + 1 < x.size(); ++i) {
+        double dx = x(i + 1) - x(i);
+        if (dx < 0.0) {
+            any_negative = true;
+        }
+        if (dx > 0.0) {
+            all_non_positive = false;
+        }
+    }
+    if (any_negative && !all_non_positive) {
+        throw std::invalid_argument("x must be monotonic to compute auc");
+    }
+    double direction = (any_negative && all_non_positive) ? -1.0 : 1.0;
+    double area = 0.0;
+    for (int i = 0; i + 1 < x.size(); ++i) {
+        area += (x(i + 1) - x(i)) * (y(i) + y(i + 1)) * 0.5;
+    }
+    return direction * area;
+}
+
+MatrixXd euclidean_distances(const MatrixXd& X, const MatrixXd& Y) {
+    validation::check_X(X);
+    validation::check_X(Y);
+    if (X.cols() != Y.cols()) {
+        throw std::invalid_argument("X and Y must have the same number of features");
+    }
+    MatrixXd distances(X.rows(), Y.rows());
+    for (int i = 0; i < X.rows(); ++i) {
+        for (int j = 0; j < Y.rows(); ++j) {
+            distances(i, j) = (X.row(i) - Y.row(j)).norm();
+        }
+    }
+    return distances;
+}
+
+MatrixXd cosine_similarity(const MatrixXd& X, const MatrixXd& Y) {
+    validation::check_X(X);
+    validation::check_X(Y);
+    if (X.cols() != Y.cols()) {
+        throw std::invalid_argument("X and Y must have the same number of features");
+    }
+    MatrixXd similarity(X.rows(), Y.rows());
+    for (int i = 0; i < X.rows(); ++i) {
+        double x_norm = X.row(i).norm();
+        for (int j = 0; j < Y.rows(); ++j) {
+            double y_norm = Y.row(j).norm();
+            similarity(i, j) = (x_norm > 0.0 && y_norm > 0.0) ? X.row(i).dot(Y.row(j)) / (x_norm * y_norm) : 0.0;
+        }
+    }
+    return similarity;
 }
 
 } // namespace metrics

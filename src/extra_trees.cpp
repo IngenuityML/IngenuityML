@@ -1,21 +1,99 @@
 #include "ingenuityml/extra_trees.hpp"
 #include "ingenuityml/base.hpp"
 #include <algorithm>
+#include <array>
+#include <cstdint>
 #include <numeric>
 #include <random>
 #include <set>
 
+namespace {
+
+constexpr uint32_t kRandMax = 2147483647u;
+
+class NumpyStream {
+public:
+    explicit NumpyStream(uint32_t seed) {
+        uint32_t state = seed;
+        for (int index = 0; index < 624; ++index) {
+            key_[static_cast<size_t>(index)] = state;
+            state = 1812433253u * (state ^ (state >> 30)) + static_cast<uint32_t>(index) + 1u;
+        }
+    }
+
+    uint32_t randint(uint32_t high) {
+        if (high <= 1) {
+            return 0;
+        }
+        const uint32_t maximum = high - 1;
+        uint32_t mask = maximum;
+        mask |= mask >> 1;
+        mask |= mask >> 2;
+        mask |= mask >> 4;
+        mask |= mask >> 8;
+        mask |= mask >> 16;
+        uint32_t draw = 0;
+        do {
+            draw = next() & mask;
+        } while (draw > maximum);
+        return draw;
+    }
+
+private:
+    std::array<uint32_t, 624> key_{};
+    int position_ = 624;
+
+    void twist() {
+        for (int index = 0; index < 227; ++index) {
+            const uint32_t mixed = (key_[static_cast<size_t>(index)] & 0x80000000u) |
+                                   (key_[static_cast<size_t>(index + 1)] & 0x7fffffffu);
+            key_[static_cast<size_t>(index)] =
+                key_[static_cast<size_t>(index + 397)] ^ (mixed >> 1) ^ (mixed & 1u ? 0x9908b0dfu : 0u);
+        }
+        for (int index = 227; index < 623; ++index) {
+            const uint32_t mixed = (key_[static_cast<size_t>(index)] & 0x80000000u) |
+                                   (key_[static_cast<size_t>(index + 1)] & 0x7fffffffu);
+            key_[static_cast<size_t>(index)] =
+                key_[static_cast<size_t>(index - 227)] ^ (mixed >> 1) ^ (mixed & 1u ? 0x9908b0dfu : 0u);
+        }
+        const uint32_t mixed = (key_[623] & 0x80000000u) | (key_[0] & 0x7fffffffu);
+        key_[623] = key_[396] ^ (mixed >> 1) ^ (mixed & 1u ? 0x9908b0dfu : 0u);
+        position_ = 0;
+    }
+
+    uint32_t next() {
+        if (position_ == 624) {
+            twist();
+        }
+        uint32_t value = key_[static_cast<size_t>(position_++)];
+        value ^= value >> 11;
+        value ^= (value << 7) & 0x9d2c5680u;
+        value ^= (value << 15) & 0xefc60000u;
+        value ^= value >> 18;
+        return value;
+    }
+};
+
+NumpyStream forest_stream(int random_state) {
+    if (random_state >= 0) {
+        return NumpyStream(static_cast<uint32_t>(random_state));
+    }
+    return NumpyStream(std::random_device{}());
+}
+
+ingenuityml::VectorXd bootstrap_weights(int n_samples, int tree_seed) {
+    NumpyStream stream(static_cast<uint32_t>(tree_seed));
+    ingenuityml::VectorXd weights = ingenuityml::VectorXd::Zero(n_samples);
+    for (int index = 0; index < n_samples; ++index) {
+        weights(static_cast<Eigen::Index>(stream.randint(static_cast<uint32_t>(n_samples)))) += 1.0;
+    }
+    return weights;
+}
+
+}  // namespace
+
 namespace ingenuityml {
 namespace ensemble {
-
-static std::vector<int> bootstrap_indices(int n, std::mt19937& rng) {
-    std::uniform_int_distribution<int> uni(0, n - 1);
-    std::vector<int> idx(n);
-    for (int i = 0; i < n; ++i) {
-        idx[i] = uni(rng);
-    }
-    return idx;
-}
 
 Estimator& ExtraTreesClassifier::fit(const MatrixXd& X, const VectorXd& y) {
     validation::check_X_y(X, y);
@@ -33,27 +111,14 @@ Estimator& ExtraTreesClassifier::fit(const MatrixXd& X, const VectorXd& y) {
 
     trees_.clear();
     trees_.reserve(n_estimators_);
-    std::mt19937 rng(random_state_ >= 0 ? random_state_ : std::random_device{}());
-
-    const int n_samples = X.rows();
-    std::vector<int> all_indices;
-    if (!bootstrap_) {
-        all_indices.resize(n_samples);
-        std::iota(all_indices.begin(), all_indices.end(), 0);
-    }
+    NumpyStream rng = forest_stream(random_state_);
+    const int n_samples = static_cast<int>(X.rows());
 
     for (int t = 0; t < n_estimators_; ++t) {
-        tree::ExtraTreeClassifier tree(max_depth_, min_samples_split_, min_samples_leaf_,
-                                       max_features_, static_cast<int>(rng()));
+        const int tree_seed = static_cast<int>(rng.randint(kRandMax));
+        tree::ExtraTreeClassifier tree(max_depth_, min_samples_split_, min_samples_leaf_, max_features_, tree_seed);
         if (bootstrap_) {
-            std::vector<int> idx = bootstrap_indices(n_samples, rng);
-            MatrixXd Xb(idx.size(), X.cols());
-            VectorXd yb(idx.size());
-            for (size_t i = 0; i < idx.size(); ++i) {
-                Xb.row(i) = X.row(idx[i]);
-                yb(i) = y(idx[i]);
-            }
-            tree.fit(Xb, yb);
+            tree.fit(X, y, bootstrap_weights(n_samples, tree_seed));
         } else {
             tree.fit(X, y);
         }
@@ -73,24 +138,12 @@ VectorXi ExtraTreesClassifier::predict_classes(const MatrixXd& X) const {
                          std::to_string(n_features_) + ", got: " + std::to_string(X.cols());
         throw std::runtime_error(msg);
     }
+    const MatrixXd proba = predict_proba(X);
     VectorXi pred(X.rows());
-
-    #pragma omp parallel for if(X.rows() > 16)
-    for (int i = 0; i < X.rows(); ++i) {
-        VectorXi counts = VectorXi::Zero(classes_.size());
-        for (const auto& tree : trees_) {
-            MatrixXd single_row = X.row(i);
-            int cls = tree.predict_classes(single_row)(0);
-            for (int c = 0; c < classes_.size(); ++c) {
-                if (classes_(c) == cls) {
-                    counts(c)++;
-                    break;
-                }
-            }
-        }
-        Eigen::Index max_idx = 0;
-        counts.maxCoeff(&max_idx);
-        pred(i) = classes_(max_idx);
+    for (Eigen::Index row = 0; row < X.rows(); ++row) {
+        Eigen::Index best = 0;
+        proba.row(row).maxCoeff(&best);
+        pred(row) = classes_(best);
     }
     return pred;
 }
@@ -109,21 +162,10 @@ MatrixXd ExtraTreesClassifier::predict_proba(const MatrixXd& X) const {
     if (trees_.empty()) {
         return proba;
     }
-
-    for (int i = 0; i < X.rows(); ++i) {
-        VectorXd counts = VectorXd::Zero(classes_.size());
-        for (const auto& tree : trees_) {
-            MatrixXd single_row = X.row(i);
-            int cls = tree.predict_classes(single_row)(0);
-            for (int c = 0; c < classes_.size(); ++c) {
-                if (classes_(c) == cls) {
-                    counts(c) += 1.0;
-                    break;
-                }
-            }
-        }
-        proba.row(i) = (counts / static_cast<double>(trees_.size())).transpose();
+    for (const auto& tree : trees_) {
+        proba += tree.predict_proba(X);
     }
+    proba /= static_cast<double>(trees_.size());
     return proba;
 }
 
@@ -164,27 +206,14 @@ Estimator& ExtraTreesRegressor::fit(const MatrixXd& X, const VectorXd& y) {
 
     trees_.clear();
     trees_.reserve(n_estimators_);
-    std::mt19937 rng(random_state_ >= 0 ? random_state_ : std::random_device{}());
-
-    const int n_samples = X.rows();
-    std::vector<int> all_indices;
-    if (!bootstrap_) {
-        all_indices.resize(n_samples);
-        std::iota(all_indices.begin(), all_indices.end(), 0);
-    }
+    NumpyStream rng = forest_stream(random_state_);
+    const int n_samples = static_cast<int>(X.rows());
 
     for (int t = 0; t < n_estimators_; ++t) {
-        tree::ExtraTreeRegressor tree(max_depth_, min_samples_split_, min_samples_leaf_,
-                                      max_features_, static_cast<int>(rng()));
+        const int tree_seed = static_cast<int>(rng.randint(kRandMax));
+        tree::ExtraTreeRegressor tree(max_depth_, min_samples_split_, min_samples_leaf_, max_features_, tree_seed);
         if (bootstrap_) {
-            std::vector<int> idx = bootstrap_indices(n_samples, rng);
-            MatrixXd Xb(idx.size(), X.cols());
-            VectorXd yb(idx.size());
-            for (size_t i = 0; i < idx.size(); ++i) {
-                Xb.row(i) = X.row(idx[i]);
-                yb(i) = y(idx[i]);
-            }
-            tree.fit(Xb, yb);
+            tree.fit(X, y, bootstrap_weights(n_samples, tree_seed));
         } else {
             tree.fit(X, y);
         }

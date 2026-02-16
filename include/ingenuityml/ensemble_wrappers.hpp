@@ -9,6 +9,9 @@
 namespace ingenuityml {
 namespace ensemble {
 
+using ClassifierFactory = std::function<std::shared_ptr<Classifier>()>;
+using RegressorFactory = std::function<std::shared_ptr<Regressor>()>;
+
 /**
  * BaggingClassifier - Bagging ensemble for classification
  * 
@@ -17,22 +20,25 @@ namespace ensemble {
  */
 class BaggingClassifier : public Estimator, public Classifier {
 private:
-    std::shared_ptr<Classifier> base_estimator_;
+    ClassifierFactory base_estimator_;
     int n_estimators_;
     int max_samples_;
     int max_features_;
     int random_state_;
+    bool bootstrap_;
     bool fitted_;
     std::vector<std::shared_ptr<Classifier>> estimators_;
+    std::vector<std::vector<int>> estimator_features_;
     VectorXi classes_;
 
 public:
     BaggingClassifier(
-        std::shared_ptr<Classifier> base_estimator,
+        ClassifierFactory base_estimator,
         int n_estimators = 10,
         int max_samples = -1,
         int max_features = -1,
-        int random_state = -1
+        int random_state = -1,
+        bool bootstrap = true
     );
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
@@ -50,21 +56,24 @@ public:
  */
 class BaggingRegressor : public Estimator, public Regressor {
 private:
-    std::shared_ptr<Regressor> base_estimator_;
+    RegressorFactory base_estimator_;
     int n_estimators_;
     int max_samples_;
     int max_features_;
     int random_state_;
+    bool bootstrap_;
     bool fitted_;
     std::vector<std::shared_ptr<Regressor>> estimators_;
+    std::vector<std::vector<int>> estimator_features_;
 
 public:
     BaggingRegressor(
-        std::shared_ptr<Regressor> base_estimator,
+        RegressorFactory base_estimator,
         int n_estimators = 10,
         int max_samples = -1,
         int max_features = -1,
-        int random_state = -1
+        int random_state = -1,
+        bool bootstrap = true
     );
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;

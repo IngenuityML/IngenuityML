@@ -18,7 +18,7 @@ private:
     VectorXi labels_;
 
 public:
-    AgglomerativeClustering(int n_clusters = 2, const std::string& linkage = "single", const std::string& affinity = "euclidean")
+    AgglomerativeClustering(int n_clusters = 2, const std::string& linkage = "ward", const std::string& affinity = "euclidean")
         : n_clusters_(n_clusters), linkage_(linkage), affinity_(affinity) {}
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y = VectorXd()) override;

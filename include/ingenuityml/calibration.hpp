@@ -1,6 +1,8 @@
 #pragma once
 
 #include "base.hpp"
+#include "isotonic.hpp"
+#include <functional>
 #include <memory>
 
 namespace ingenuityml {
@@ -13,13 +15,29 @@ namespace calibration {
  * probabilities using cross-validation.
  */
 class CalibratedClassifierCV : public Estimator, public Classifier {
+public:
+    using ClassifierFactory = std::function<std::shared_ptr<Classifier>()>;
+
 private:
+    struct FoldModel {
+        std::shared_ptr<Classifier> estimator;
+        std::vector<double> slope;
+        std::vector<double> offset;
+        std::vector<isotonic::IsotonicRegression> isotonic;
+    };
+
     std::shared_ptr<Classifier> base_estimator_;
     std::string method_;
     int cv_;
+    bool ensemble_;
+    ClassifierFactory clone_;
     bool fitted_;
-    std::vector<std::shared_ptr<Classifier>> calibrated_estimators_;
     VectorXi classes_;
+    std::vector<double> slope_;
+    std::vector<double> offset_;
+    std::vector<isotonic::IsotonicRegression> isotonic_;
+    std::vector<FoldModel> folds_;
+    bool binary_scores_ = true;
 
 public:
     /**
@@ -31,7 +49,9 @@ public:
     CalibratedClassifierCV(
         std::shared_ptr<Classifier> base_estimator,
         const std::string& method = "sigmoid",
-        int cv = 3
+        int cv = 3,
+        bool ensemble = false,
+        ClassifierFactory clone = nullptr
     );
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;

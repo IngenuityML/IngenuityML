@@ -2,11 +2,122 @@
 #include "ingenuityml/base.hpp"
 #include "ingenuityml/tree.hpp"
 #include <Eigen/Dense>
+#include <array>
+#include <cstdint>
 #include <vector>
 #include <random>
 #include <set>
 #include <algorithm>
 #include <cmath>
+#include <numeric>
+
+namespace {
+
+constexpr uint32_t kRandMax = 2147483647u;
+constexpr double kWeightEpsilon = 2.2204460492503131e-16;
+
+class NumpyStream {
+public:
+    explicit NumpyStream(uint32_t seed) {
+        uint32_t state = seed;
+        for (int index = 0; index < 624; ++index) {
+            key_[static_cast<size_t>(index)] = state;
+            state = 1812433253u * (state ^ (state >> 30)) + static_cast<uint32_t>(index) + 1u;
+        }
+    }
+
+    uint32_t randint(uint32_t high) {
+        if (high <= 1) {
+            return 0;
+        }
+        const uint32_t maximum = high - 1;
+        uint32_t mask = maximum;
+        mask |= mask >> 1;
+        mask |= mask >> 2;
+        mask |= mask >> 4;
+        mask |= mask >> 8;
+        mask |= mask >> 16;
+        uint32_t draw = 0;
+        do {
+            draw = next() & mask;
+        } while (draw > maximum);
+        return draw;
+    }
+
+    double random() {
+        const uint32_t upper = next() >> 5;
+        const uint32_t lower = next() >> 6;
+        return (static_cast<double>(upper) * 67108864.0 + static_cast<double>(lower)) / 9007199254740992.0;
+    }
+
+private:
+    std::array<uint32_t, 624> key_{};
+    int position_ = 624;
+
+    void twist() {
+        for (int index = 0; index < 227; ++index) {
+            const uint32_t mixed = (key_[static_cast<size_t>(index)] & 0x80000000u) |
+                                   (key_[static_cast<size_t>(index + 1)] & 0x7fffffffu);
+            key_[static_cast<size_t>(index)] =
+                key_[static_cast<size_t>(index + 397)] ^ (mixed >> 1) ^ (mixed & 1u ? 0x9908b0dfu : 0u);
+        }
+        for (int index = 227; index < 623; ++index) {
+            const uint32_t mixed = (key_[static_cast<size_t>(index)] & 0x80000000u) |
+                                   (key_[static_cast<size_t>(index + 1)] & 0x7fffffffu);
+            key_[static_cast<size_t>(index)] =
+                key_[static_cast<size_t>(index - 227)] ^ (mixed >> 1) ^ (mixed & 1u ? 0x9908b0dfu : 0u);
+        }
+        const uint32_t mixed = (key_[623] & 0x80000000u) | (key_[0] & 0x7fffffffu);
+        key_[623] = key_[396] ^ (mixed >> 1) ^ (mixed & 1u ? 0x9908b0dfu : 0u);
+        position_ = 0;
+    }
+
+    uint32_t next() {
+        if (position_ == 624) {
+            twist();
+        }
+        uint32_t value = key_[static_cast<size_t>(position_++)];
+        value ^= value >> 11;
+        value ^= (value << 7) & 0x9d2c5680u;
+        value ^= (value << 15) & 0xefc60000u;
+        value ^= value >> 18;
+        return value;
+    }
+};
+
+std::vector<int> weighted_choice(const ingenuityml::VectorXd& weights, int count, NumpyStream& stream) {
+    std::vector<double> cdf(static_cast<size_t>(weights.size()));
+    double running = 0.0;
+    for (Eigen::Index row = 0; row < weights.size(); ++row) {
+        running += weights(row);
+        cdf[static_cast<size_t>(row)] = running;
+    }
+    const double total = cdf.back();
+    for (double& value : cdf) {
+        value /= total;
+    }
+    std::vector<int> chosen(static_cast<size_t>(count));
+    for (int draw = 0; draw < count; ++draw) {
+        const double uniform = stream.random();
+        const auto found = std::upper_bound(cdf.begin(), cdf.end(), uniform);
+        int index = static_cast<int>(std::distance(cdf.begin(), found));
+        if (index >= static_cast<int>(cdf.size())) {
+            index = static_cast<int>(cdf.size()) - 1;
+        }
+        chosen[static_cast<size_t>(draw)] = index;
+    }
+    return chosen;
+}
+
+ingenuityml::VectorXd binary_decision(const ingenuityml::MatrixXd& scores) {
+    ingenuityml::VectorXd decision(scores.rows());
+    for (Eigen::Index row = 0; row < scores.rows(); ++row) {
+        decision(row) = -scores(row, 0) + scores(row, 1);
+    }
+    return decision;
+}
+
+}  // namespace
 
 namespace ingenuityml {
 namespace ensemble {
@@ -30,71 +141,78 @@ Estimator& AdaBoostClassifier::fit(const MatrixXd& X, const VectorXd& y) {
         throw std::invalid_argument("AdaBoostClassifier requires at least 2 classes");
     }
     
-    // Convert labels to {0, 1} for binary classification (or extend for multi-class)
-    VectorXd y_binary = VectorXd::Zero(n_samples);
-    int class0 = classes_[0];
-    for (int i = 0; i < n_samples; ++i) {
-        y_binary(i) = (static_cast<int>(y(i)) == class0) ? -1.0 : 1.0;
-    }
-    
-    // Initialize sample weights uniformly
-    VectorXd sample_weights = VectorXd::Constant(n_samples, 1.0 / n_samples);
-    
+    VectorXd sample_weights = VectorXd::Constant(n_samples, 1.0 / static_cast<double>(n_samples));
     estimators_.clear();
     estimator_weights_.clear();
-    estimators_.reserve(n_estimators_);
-    estimator_weights_.reserve(n_estimators_);
-    
-    std::mt19937 rng(random_state_ >= 0 ? random_state_ : std::random_device{}());
-    
-    for (int t = 0; t < n_estimators_; ++t) {
-        // Fit a weak learner (decision stump - depth 1 tree)
-        tree::DecisionTreeClassifier stump("gini", 1, 2, 1, 0.0);
-        stump.fit(X, y);
-        
-        // Predict with current stump
-        VectorXi predictions = stump.predict_classes(X);
-        VectorXd predictions_double = predictions.cast<double>();
-        
-        // Convert predictions to {-1, 1}
-        for (int i = 0; i < predictions_double.size(); ++i) {
-            predictions_double(i) = (predictions_double(i) == class0) ? -1.0 : 1.0;
+    estimators_.reserve(static_cast<size_t>(n_estimators_));
+    estimator_weights_.reserve(static_cast<size_t>(n_estimators_));
+    const uint32_t ensemble_seed = random_state_ >= 0 ? static_cast<uint32_t>(random_state_) : std::random_device{}();
+    NumpyStream rng(ensemble_seed);
+    const double random_guess = 1.0 - 1.0 / static_cast<double>(n_classes_);
+    for (int stage = 0; stage < n_estimators_; ++stage) {
+        for (int row = 0; row < n_samples; ++row) {
+            if (sample_weights(row) != 0.0 && sample_weights(row) < kWeightEpsilon) {
+                sample_weights(row) = kWeightEpsilon;
+            }
         }
-        
-        // Calculate weighted error
+        const int tree_seed = static_cast<int>(rng.randint(kRandMax));
+        tree::DecisionTreeClassifier stump("gini", 1, 2, 1, 0.0, tree_seed);
+        stump.fit(X, y, sample_weights);
+        const VectorXi predictions = stump.predict_classes(X);
         double weighted_error = 0.0;
-        for (int i = 0; i < n_samples; ++i) {
-            if (predictions_double(i) != y_binary(i)) {
-                weighted_error += sample_weights(i);
+        double weight_total = 0.0;
+        for (int row = 0; row < n_samples; ++row) {
+            weight_total += sample_weights(row);
+            if (predictions(row) != static_cast<int>(y(row))) {
+                weighted_error += sample_weights(row);
             }
         }
-        
-        // Avoid perfect classifier (would lead to infinite weight)
-        weighted_error = std::max(weighted_error, 1e-10);
-        weighted_error = std::min(weighted_error, 1.0 - 1e-10);
-        
-        // Calculate estimator weight
-        double alpha = learning_rate_ * 0.5 * std::log((1.0 - weighted_error) / weighted_error);
-        estimator_weights_.push_back(alpha);
-        
-        // Update sample weights
-        for (int i = 0; i < n_samples; ++i) {
-            if (predictions_double(i) != y_binary(i)) {
-                sample_weights(i) *= std::exp(alpha);
-            } else {
-                sample_weights(i) *= std::exp(-alpha);
-            }
+        weighted_error /= weight_total;
+        if (weighted_error <= 0.0) {
+            estimators_.push_back(std::move(stump));
+            estimator_weights_.push_back(1.0);
+            break;
         }
-        
-        // Normalize weights
-        double sum_weights = sample_weights.sum();
-        sample_weights /= sum_weights;
-        
+        if (weighted_error >= random_guess) {
+            if (estimators_.empty()) {
+                throw std::invalid_argument("AdaBoostClassifier base estimator is worse than random");
+            }
+            break;
+        }
+        const double alpha = learning_rate_ * (std::log((1.0 - weighted_error) / weighted_error) + std::log(static_cast<double>(n_classes_ - 1)));
         estimators_.push_back(std::move(stump));
+        estimator_weights_.push_back(alpha);
+        if (stage != n_estimators_ - 1) {
+            for (int row = 0; row < n_samples; ++row) {
+                if (sample_weights(row) > 0.0 && predictions(row) != static_cast<int>(y(row))) {
+                    sample_weights(row) = std::exp(std::log(sample_weights(row)) + alpha);
+                }
+            }
+        }
     }
     
     fitted_ = true;
     return static_cast<Estimator&>(*this);
+}
+
+MatrixXd AdaBoostClassifier::class_scores(const MatrixXd& X) const {
+    MatrixXd scores = MatrixXd::Zero(X.rows(), n_classes_);
+    double weight_sum = 0.0;
+    const double miss_scale = -1.0 / static_cast<double>(n_classes_ - 1);
+    for (size_t estimator = 0; estimator < estimators_.size(); ++estimator) {
+        const double weight = estimator_weights_[estimator];
+        weight_sum += weight;
+        const VectorXi predictions = estimators_[estimator].predict_classes(X);
+        for (Eigen::Index row = 0; row < predictions.size(); ++row) {
+            for (int cls = 0; cls < n_classes_; ++cls) {
+                scores(row, cls) += predictions(row) == classes_[static_cast<size_t>(cls)] ? weight : weight * miss_scale;
+            }
+        }
+    }
+    if (weight_sum != 0.0) {
+        scores /= weight_sum;
+    }
+    return scores;
 }
 
 VectorXi AdaBoostClassifier::predict_classes(const MatrixXd& X) const {
@@ -107,29 +225,20 @@ VectorXi AdaBoostClassifier::predict_classes(const MatrixXd& X) const {
         throw std::invalid_argument("X must have the same number of features as training data");
     }
     
-    int n_samples = X.rows();
-    VectorXd weighted_sum = VectorXd::Zero(n_samples);
-    int class0 = classes_[0];
-    int class1 = classes_[1];
-    
-    // Sum weighted predictions from all estimators
-    for (size_t t = 0; t < estimators_.size(); ++t) {
-        VectorXi predictions = estimators_[t].predict_classes(X);
-        VectorXd predictions_double = predictions.cast<double>();
-        
-        // Convert to {-1, 1} and weight
-        for (int i = 0; i < n_samples; ++i) {
-            double pred_val = (predictions_double(i) == class0) ? -1.0 : 1.0;
-            weighted_sum(i) += estimator_weights_[t] * pred_val;
+    const MatrixXd scores = class_scores(X);
+    VectorXi final_predictions(scores.rows());
+    if (n_classes_ == 2) {
+        const VectorXd decision = binary_decision(scores);
+        for (Eigen::Index row = 0; row < scores.rows(); ++row) {
+            final_predictions(row) = decision(row) > 0.0 ? classes_[1] : classes_[0];
         }
+        return final_predictions;
     }
-    
-    // Convert back to class labels
-    VectorXi final_predictions(n_samples);
-    for (int i = 0; i < n_samples; ++i) {
-        final_predictions(i) = (weighted_sum(i) >= 0.0) ? class1 : class0;
+    for (Eigen::Index row = 0; row < scores.rows(); ++row) {
+        Eigen::Index best = 0;
+        scores.row(row).maxCoeff(&best);
+        final_predictions(row) = classes_[static_cast<size_t>(best)];
     }
-    
     return final_predictions;
 }
 
@@ -138,17 +247,28 @@ MatrixXd AdaBoostClassifier::predict_proba(const MatrixXd& X) const {
         throw std::runtime_error("AdaBoostClassifier must be fitted before predict_proba");
     }
     
-    VectorXd decision = decision_function(X);
-    MatrixXd proba(X.rows(), n_classes_);
-    
-    // Convert decision function to probabilities using sigmoid
-    for (int i = 0; i < decision.size(); ++i) {
-        double prob_pos = 1.0 / (1.0 + std::exp(-2.0 * decision(i)));
-        proba(i, 0) = 1.0 - prob_pos;
-        proba(i, 1) = prob_pos;
+    MatrixXd scores = class_scores(X);
+    if (n_classes_ == 2) {
+        const VectorXd decision = binary_decision(scores);
+        scores.resize(decision.size(), 2);
+        for (Eigen::Index row = 0; row < decision.size(); ++row) {
+            scores(row, 0) = -decision(row) / 2.0;
+            scores(row, 1) = decision(row) / 2.0;
+        }
+    } else {
+        scores /= static_cast<double>(n_classes_ - 1);
     }
-    
-    return proba;
+    MatrixXd probabilities(scores.rows(), scores.cols());
+    for (Eigen::Index row = 0; row < scores.rows(); ++row) {
+        double maximum = scores.row(row).maxCoeff();
+        double sum = 0.0;
+        for (Eigen::Index column = 0; column < scores.cols(); ++column) {
+            probabilities(row, column) = std::exp(scores(row, column) - maximum);
+            sum += probabilities(row, column);
+        }
+        probabilities.row(row) /= sum;
+    }
+    return probabilities;
 }
 
 VectorXd AdaBoostClassifier::decision_function(const MatrixXd& X) const {
@@ -156,22 +276,15 @@ VectorXd AdaBoostClassifier::decision_function(const MatrixXd& X) const {
         throw std::runtime_error("AdaBoostClassifier must be fitted before decision_function");
     }
     
-    int n_samples = X.rows();
-    VectorXd weighted_sum = VectorXd::Zero(n_samples);
-    int class0 = classes_[0];
-    int class1 = classes_[1];
-    
-    for (size_t t = 0; t < estimators_.size(); ++t) {
-        VectorXi predictions = estimators_[t].predict_classes(X);
-        VectorXd predictions_double = predictions.cast<double>();
-        
-        for (int i = 0; i < n_samples; ++i) {
-            double pred_val = (predictions_double(i) == class0) ? -1.0 : 1.0;
-            weighted_sum(i) += estimator_weights_[t] * pred_val;
-        }
+    const MatrixXd scores = class_scores(X);
+    if (n_classes_ == 2) {
+        return binary_decision(scores);
     }
-    
-    return weighted_sum;
+    VectorXd strongest(scores.rows());
+    for (Eigen::Index row = 0; row < scores.rows(); ++row) {
+        strongest(row) = scores.row(row).maxCoeff();
+    }
+    return strongest;
 }
 
 Params AdaBoostClassifier::get_params() const {
@@ -192,88 +305,78 @@ Estimator& AdaBoostClassifier::set_params(const Params& params) {
 // AdaBoost Regressor Implementation (AdaBoost.R2 algorithm)
 Estimator& AdaBoostRegressor::fit(const MatrixXd& X, const VectorXd& y) {
     validation::check_X_y(X, y);
-    n_features_ = X.cols();
-    int n_samples = X.rows();
-
-    // Initialize sample weights uniformly
-    VectorXd sample_weights = VectorXd::Constant(n_samples, 1.0 / n_samples);
-
+    n_features_ = static_cast<int>(X.cols());
+    const int n_samples = static_cast<int>(X.rows());
+    VectorXd sample_weights = VectorXd::Constant(n_samples, 1.0 / static_cast<double>(n_samples));
     estimators_.clear();
     estimator_weights_.clear();
-    estimators_.reserve(n_estimators_);
-    estimator_weights_.reserve(n_estimators_);
-
-    // Initialize predictions to mean
-    double init = y.mean();
-    VectorXd predictions = VectorXd::Constant(n_samples, init);
-
-    std::mt19937 rng(random_state_ >= 0 ? random_state_ : std::random_device{}());
-
-    for (int t = 0; t < n_estimators_; ++t) {
-        // Fit a weak learner (decision stump - depth 1 tree) to weighted residuals
-        VectorXd residuals = y - predictions;
-        
-        tree::DecisionTreeRegressor stump("mse", 1, 2, 1, 0.0);
-        stump.fit(X, residuals);
-        
-        // Predict residuals
-        VectorXd stump_pred = stump.predict(X);
-        
-        // Calculate errors (absolute errors)
-        VectorXd errors = (residuals - stump_pred).cwiseAbs();
-        
-        // Calculate max error for normalization
-        double max_error = errors.maxCoeff();
-        if (max_error < 1e-10) {
-            max_error = 1.0;
+    estimators_.reserve(static_cast<size_t>(n_estimators_));
+    estimator_weights_.reserve(static_cast<size_t>(n_estimators_));
+    const uint32_t ensemble_seed = random_state_ >= 0 ? static_cast<uint32_t>(random_state_) : std::random_device{}();
+    NumpyStream rng(ensemble_seed);
+    for (int stage = 0; stage < n_estimators_; ++stage) {
+        for (int row = 0; row < n_samples; ++row) {
+            if (sample_weights(row) != 0.0 && sample_weights(row) < kWeightEpsilon) {
+                sample_weights(row) = kWeightEpsilon;
+            }
         }
-        
-        // Normalize errors to [0, 1]
-        VectorXd normalized_errors = errors / max_error;
-        
-        // Calculate loss-dependent errors
-        VectorXd loss_errors = normalized_errors;
-        if (loss_ == "square") {
-            loss_errors = normalized_errors.cwiseProduct(normalized_errors);
-        } else if (loss_ == "exponential") {
-            loss_errors = 1.0 - (-normalized_errors).array().exp();
+        const int tree_seed = static_cast<int>(rng.randint(kRandMax));
+        const std::vector<int> bootstrap = weighted_choice(sample_weights, n_samples, rng);
+        MatrixXd sampled(n_samples, X.cols());
+        VectorXd sampled_target(n_samples);
+        for (int row = 0; row < n_samples; ++row) {
+            sampled.row(row) = X.row(bootstrap[static_cast<size_t>(row)]);
+            sampled_target(row) = y(bootstrap[static_cast<size_t>(row)]);
         }
-        // "linear" is default
-        
-        // Calculate weighted error from loss
-        double weighted_loss_error = 0.0;
-        for (int i = 0; i < n_samples; ++i) {
-            weighted_loss_error += sample_weights(i) * loss_errors(i);
+        tree::DecisionTreeRegressor tree("mse", 3, 2, 1, 0.0, tree_seed);
+        tree.fit(sampled, sampled_target);
+        const VectorXd prediction = tree.predict(X);
+        std::vector<int> positive;
+        double max_error = 0.0;
+        for (int row = 0; row < n_samples; ++row) {
+            if (sample_weights(row) > 0.0) {
+                positive.push_back(row);
+                max_error = std::max(max_error, std::abs(prediction(row) - y(row)));
+            }
         }
-        
-        // Avoid perfect predictor (would lead to infinite weight)
-        weighted_loss_error = std::max(weighted_loss_error, 1e-10);
-        weighted_loss_error = std::min(weighted_loss_error, 1.0 - 1e-10);
-        
-        // Calculate estimator weight using AdaBoost.R2 formula
-        double beta = weighted_loss_error / (1.0 - weighted_loss_error);
-        double alpha = learning_rate_ * std::log(1.0 / beta);
+        VectorXd scaled_error = VectorXd::Zero(n_samples);
+        double estimator_error = 0.0;
+        for (int row : positive) {
+            double scaled = max_error == 0.0 ? 0.0 : std::abs(prediction(row) - y(row)) / max_error;
+            if (loss_ == "square") {
+                scaled *= scaled;
+            } else if (loss_ == "exponential") {
+                scaled = 1.0 - std::exp(-scaled);
+            }
+            scaled_error(row) = scaled;
+            estimator_error += sample_weights(row) * scaled;
+        }
+        if (estimator_error <= 0.0) {
+            estimators_.push_back(std::move(tree));
+            estimator_weights_.push_back(1.0);
+            break;
+        }
+        if (estimator_error >= 0.5) {
+            if (estimators_.empty()) {
+                estimators_.push_back(std::move(tree));
+            }
+            break;
+        }
+        const double beta = estimator_error / (1.0 - estimator_error);
+        const double alpha = learning_rate_ * std::log(1.0 / beta);
+        estimators_.push_back(std::move(tree));
         estimator_weights_.push_back(alpha);
-        
-        // Update sample weights
-        for (int i = 0; i < n_samples; ++i) {
-            sample_weights(i) *= std::pow(beta, 1.0 - loss_errors(i));
+        if (stage != n_estimators_ - 1) {
+            for (int row : positive) {
+                sample_weights(row) *= std::pow(beta, (1.0 - scaled_error(row)) * learning_rate_);
+            }
+            double weight_sum = sample_weights.sum();
+            if (!std::isfinite(weight_sum) || weight_sum <= 0.0) {
+                break;
+            }
+            sample_weights /= weight_sum;
         }
-        
-        // Normalize weights
-        double sum_weights = sample_weights.sum();
-        if (sum_weights > 1e-10) {
-            sample_weights /= sum_weights;
-        } else {
-            sample_weights.fill(1.0 / n_samples);
-        }
-        
-        // Update predictions
-        predictions += learning_rate_ * stump_pred;
-        
-        estimators_.push_back(std::move(stump));
     }
-
     fitted_ = true;
     return *this;
 }
@@ -288,15 +391,36 @@ VectorXd AdaBoostRegressor::predict(const MatrixXd& X) const {
         throw std::invalid_argument("X must have the same number of features as training data");
     }
     
-    int n_samples = X.rows();
-    VectorXd predictions = VectorXd::Zero(n_samples);
-    
-    // Sum weighted predictions from all estimators
-    for (size_t t = 0; t < estimators_.size(); ++t) {
-        VectorXd tree_pred = estimators_[t].predict(X);
-        predictions += estimator_weights_[t] * tree_pred;
+    const int n_samples = static_cast<int>(X.rows());
+    const int n_trees = static_cast<int>(estimators_.size());
+    MatrixXd all_predictions(n_samples, n_trees);
+    for (int tree = 0; tree < n_trees; ++tree) {
+        all_predictions.col(tree) = estimators_[static_cast<size_t>(tree)].predict(X);
     }
-    
+    VectorXd predictions(n_samples);
+    for (int row = 0; row < n_samples; ++row) {
+        std::vector<int> order(static_cast<size_t>(n_trees));
+        std::iota(order.begin(), order.end(), 0);
+        std::stable_sort(order.begin(), order.end(), [&](int left, int right) {
+            return all_predictions(row, left) < all_predictions(row, right);
+        });
+        double weight_total = 0.0;
+        for (double weight : estimator_weights_) {
+            weight_total += weight;
+        }
+        double cumulative = 0.0;
+        int chosen = order.front();
+        for (int index : order) {
+            if (index < static_cast<int>(estimator_weights_.size())) {
+                cumulative += estimator_weights_[static_cast<size_t>(index)];
+            }
+            if (cumulative >= 0.5 * weight_total) {
+                chosen = index;
+                break;
+            }
+        }
+        predictions(row) = all_predictions(row, chosen);
+    }
     return predictions;
 }
 

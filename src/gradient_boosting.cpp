@@ -1,4 +1,8 @@
 #include "ingenuityml/gradient_boosting.hpp"
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <random>
 #include "ingenuityml/base.hpp"
 #include "ingenuityml/tree.hpp"
 #include <Eigen/Dense>
@@ -7,88 +11,244 @@
 #include <set>
 #include <algorithm>
 
+namespace {
+
+constexpr uint32_t kRandMax = 2147483647u;
+constexpr double kProbabilityEpsilon = 2.2204460492503131e-16;
+
+double clip_probability(double value) {
+    return std::min(1.0 - kProbabilityEpsilon, std::max(kProbabilityEpsilon, value));
+}
+
+double binomial_gradient(double y_true, double raw) {
+    if (raw > -37.0) {
+        const double exp_tmp = std::exp(-raw);
+        return ((1.0 - y_true) - y_true * exp_tmp) / (1.0 + exp_tmp);
+    }
+    return std::exp(raw) - y_true;
+}
+
+double expit(double raw) {
+    if (raw >= 0.0) {
+        const double z = std::exp(-raw);
+        return 1.0 / (1.0 + z);
+    }
+    const double z = std::exp(raw);
+    return z / (1.0 + z);
+}
+
+double newton_leaf(const std::vector<int>& indices, const ingenuityml::VectorXd& negative_gradient,
+                   const ingenuityml::VectorXd& probability, double scale) {
+    double numerator = 0.0;
+    double denominator = 0.0;
+    for (int index : indices) {
+        numerator += negative_gradient(index);
+        const double hessian = probability(index) * (1.0 - probability(index));
+        denominator += hessian;
+    }
+    if (std::abs(denominator) < 1e-150) {
+        return 0.0;
+    }
+    return scale * numerator / denominator;
+}
+
+class NumpyStream {
+public:
+    explicit NumpyStream(uint32_t seed) {
+        uint32_t state = seed;
+        for (int index = 0; index < 624; ++index) {
+            key_[static_cast<size_t>(index)] = state;
+            state = 1812433253u * (state ^ (state >> 30)) + static_cast<uint32_t>(index) + 1u;
+        }
+    }
+
+    uint32_t randint(uint32_t high) {
+        if (high <= 1) {
+            return 0;
+        }
+        const uint32_t maximum = high - 1;
+        uint32_t mask = maximum;
+        mask |= mask >> 1;
+        mask |= mask >> 2;
+        mask |= mask >> 4;
+        mask |= mask >> 8;
+        mask |= mask >> 16;
+        uint32_t draw = 0;
+        do {
+            draw = next() & mask;
+        } while (draw > maximum);
+        return draw;
+    }
+
+private:
+    std::array<uint32_t, 624> key_{};
+    int position_ = 624;
+
+    void twist() {
+        for (int index = 0; index < 227; ++index) {
+            const uint32_t mixed = (key_[static_cast<size_t>(index)] & 0x80000000u) |
+                                   (key_[static_cast<size_t>(index + 1)] & 0x7fffffffu);
+            key_[static_cast<size_t>(index)] =
+                key_[static_cast<size_t>(index + 397)] ^ (mixed >> 1) ^ (mixed & 1u ? 0x9908b0dfu : 0u);
+        }
+        for (int index = 227; index < 623; ++index) {
+            const uint32_t mixed = (key_[static_cast<size_t>(index)] & 0x80000000u) |
+                                   (key_[static_cast<size_t>(index + 1)] & 0x7fffffffu);
+            key_[static_cast<size_t>(index)] =
+                key_[static_cast<size_t>(index - 227)] ^ (mixed >> 1) ^ (mixed & 1u ? 0x9908b0dfu : 0u);
+        }
+        const uint32_t mixed = (key_[623] & 0x80000000u) | (key_[0] & 0x7fffffffu);
+        key_[623] = key_[396] ^ (mixed >> 1) ^ (mixed & 1u ? 0x9908b0dfu : 0u);
+        position_ = 0;
+    }
+
+    uint32_t next() {
+        if (position_ == 624) {
+            twist();
+        }
+        uint32_t value = key_[static_cast<size_t>(position_++)];
+        value ^= value >> 11;
+        value ^= (value << 7) & 0x9d2c5680u;
+        value ^= (value << 15) & 0xefc60000u;
+        value ^= value >> 18;
+        return value;
+    }
+};
+
+}  // namespace
+
 namespace ingenuityml {
 namespace ensemble {
 
 // Gradient Boosting Classifier Implementation
 Estimator& GradientBoostingClassifier::fit(const MatrixXd& X, const VectorXd& y) {
     validation::check_X_y(X, y);
-    
-    n_features_ = X.cols();
-    int n_samples = X.rows();
-    
-    // Find unique classes
-    std::set<int> unique_classes_set;
-    for (int i = 0; i < y.size(); ++i) {
-        unique_classes_set.insert(static_cast<int>(y(i)));
+    n_features_ = static_cast<int>(X.cols());
+    const int n_samples = static_cast<int>(X.rows());
+    std::set<int> unique_classes;
+    for (Eigen::Index row = 0; row < y.size(); ++row) {
+        unique_classes.insert(static_cast<int>(y(row)));
     }
-    classes_.assign(unique_classes_set.begin(), unique_classes_set.end());
-    int n_classes = classes_.size();
-    
+    classes_.assign(unique_classes.begin(), unique_classes.end());
+    const int n_classes = static_cast<int>(classes_.size());
     if (n_classes < 2) {
         throw std::invalid_argument("GradientBoostingClassifier requires at least 2 classes");
     }
-    
-    // Initialize predictions to log-odds
-    init_prediction_ = VectorXd::Zero(n_classes);
+    const uint32_t ensemble_seed = random_state_ >= 0 ? static_cast<uint32_t>(random_state_) : std::random_device{}();
+    NumpyStream rng(ensemble_seed);
     estimators_.clear();
-    estimators_.reserve(n_estimators_ * n_classes);
-    
-    // Convert labels to one-hot encoding
-    MatrixXd y_onehot = MatrixXd::Zero(n_samples, n_classes);
-    for (int i = 0; i < n_samples; ++i) {
-        int class_idx = std::find(classes_.begin(), classes_.end(), static_cast<int>(y(i))) - classes_.begin();
-        y_onehot(i, class_idx) = 1.0;
-    }
-    
-    // Initialize predictions with class probabilities
-    VectorXd class_counts = y_onehot.colwise().sum();
-    VectorXd class_probs = class_counts / class_counts.sum();
-    
-    // Convert probabilities to log-odds
-    for (int k = 0; k < n_classes; ++k) {
-        init_prediction_(k) = std::log(class_probs(k) / (1.0 - class_probs(k) + 1e-15));
-    }
-    
-    // Initialize predictions matrix
-    MatrixXd predictions = MatrixXd::Constant(n_samples, n_classes, 0.0);
-    for (int i = 0; i < n_samples; ++i) {
-        predictions.row(i) = init_prediction_.transpose();
-    }
-    
-    // Gradient boosting iterations
-    std::mt19937 rng(random_state_ >= 0 ? random_state_ : std::random_device{}());
-    
-    for (int t = 0; t < n_estimators_; ++t) {
-        // Compute probabilities using softmax
-        MatrixXd probabilities = MatrixXd::Zero(n_samples, n_classes);
-        for (int i = 0; i < n_samples; ++i) {
-            VectorXd exp_preds = predictions.row(i).array().exp();
-            double sum_exp = exp_preds.sum();
-            probabilities.row(i) = exp_preds.transpose() / sum_exp;
+    if (n_classes == 2) {
+        VectorXd encoded(n_samples);
+        int positive = 0;
+        for (int row = 0; row < n_samples; ++row) {
+            encoded(row) = static_cast<int>(y(row)) == classes_[1] ? 1.0 : 0.0;
+            positive += static_cast<int>(encoded(row));
         }
-        
-        // Compute negative gradients (residuals)
-        MatrixXd gradients = y_onehot - probabilities;
-        
-        // Fit a tree for each class
-        for (int k = 0; k < n_classes; ++k) {
-            VectorXd gradient_k = gradients.col(k);
-            
-            tree::DecisionTreeRegressor tree("mse", max_depth_, min_samples_split_, 
-                                           min_samples_leaf_, min_impurity_decrease_);
-            tree.fit(X, gradient_k);
-            
-            // Update predictions
-            VectorXd tree_pred = tree.predict(X);
-            predictions.col(k) += learning_rate_ * tree_pred;
-            
+        const double prior = clip_probability(static_cast<double>(positive) / static_cast<double>(n_samples));
+        init_prediction_ = VectorXd::Constant(1, std::log(prior / (1.0 - prior)));
+        VectorXd raw = VectorXd::Constant(n_samples, init_prediction_(0));
+        estimators_.reserve(static_cast<size_t>(n_estimators_));
+        for (int stage = 0; stage < n_estimators_; ++stage) {
+            VectorXd negative(n_samples);
+            VectorXd probability(n_samples);
+            for (int row = 0; row < n_samples; ++row) {
+                const double gradient = binomial_gradient(encoded(row), raw(row));
+                negative(row) = -gradient;
+                probability(row) = encoded(row) - negative(row);
+            }
+            tree::DecisionTreeRegressor tree("mse", max_depth_, min_samples_split_, min_samples_leaf_, min_impurity_decrease_);
+            tree.set_splitter_seed(static_cast<int>(rng.randint(kRandMax)));
+            tree.fit(X, negative);
+            tree.replace_terminal_values(X, [&](const std::vector<int>& indices) {
+                return newton_leaf(indices, negative, probability, 1.0);
+            });
+            raw += learning_rate_ * tree.predict(X);
             estimators_.push_back(std::move(tree));
         }
+    } else {
+        std::vector<int> counts(static_cast<size_t>(n_classes), 0);
+        std::vector<int> coded(static_cast<size_t>(n_samples));
+        for (int row = 0; row < n_samples; ++row) {
+            const int code = static_cast<int>(std::find(classes_.begin(), classes_.end(), static_cast<int>(y(row))) - classes_.begin());
+            coded[static_cast<size_t>(row)] = code;
+            ++counts[static_cast<size_t>(code)];
+        }
+        init_prediction_ = VectorXd::Zero(n_classes);
+        double mean_log = 0.0;
+        for (int cls = 0; cls < n_classes; ++cls) {
+            const double prior = clip_probability(static_cast<double>(counts[static_cast<size_t>(cls)]) / static_cast<double>(n_samples));
+            init_prediction_(cls) = std::log(prior);
+            mean_log += init_prediction_(cls);
+        }
+        mean_log /= static_cast<double>(n_classes);
+        init_prediction_.array() -= mean_log;
+        MatrixXd raw(n_samples, n_classes);
+        for (int row = 0; row < n_samples; ++row) {
+            raw.row(row) = init_prediction_.transpose();
+        }
+        const double scale = static_cast<double>(n_classes - 1) / static_cast<double>(n_classes);
+        estimators_.reserve(static_cast<size_t>(n_estimators_ * n_classes));
+        for (int stage = 0; stage < n_estimators_; ++stage) {
+            MatrixXd probability(n_samples, n_classes);
+            for (int row = 0; row < n_samples; ++row) {
+                double maximum = raw(row, 0);
+                for (int cls = 1; cls < n_classes; ++cls) {
+                    maximum = std::max(maximum, raw(row, cls));
+                }
+                double sum = 0.0;
+                for (int cls = 0; cls < n_classes; ++cls) {
+                    probability(row, cls) = std::exp(raw(row, cls) - maximum);
+                    sum += probability(row, cls);
+                }
+                probability.row(row) /= sum;
+            }
+            for (int cls = 0; cls < n_classes; ++cls) {
+                VectorXd negative(n_samples);
+                VectorXd class_probability(n_samples);
+                for (int row = 0; row < n_samples; ++row) {
+                    const double indicator = coded[static_cast<size_t>(row)] == cls ? 1.0 : 0.0;
+                    class_probability(row) = probability(row, cls);
+                    negative(row) = indicator - class_probability(row);
+                }
+                tree::DecisionTreeRegressor tree("mse", max_depth_, min_samples_split_, min_samples_leaf_, min_impurity_decrease_);
+                tree.set_splitter_seed(static_cast<int>(rng.randint(kRandMax)));
+                tree.fit(X, negative);
+                tree.replace_terminal_values(X, [&](const std::vector<int>& indices) {
+                    return newton_leaf(indices, negative, class_probability, scale);
+                });
+                raw.col(cls) += learning_rate_ * tree.predict(X);
+                estimators_.push_back(std::move(tree));
+            }
+        }
     }
-    
     fitted_ = true;
     return static_cast<Estimator&>(*this);
+}
+
+MatrixXd GradientBoostingClassifier::raw_decision(const MatrixXd& X) const {
+    const int n_samples = static_cast<int>(X.rows());
+    const int n_classes = static_cast<int>(classes_.size());
+    if (n_classes == 2) {
+        VectorXd raw = VectorXd::Constant(n_samples, init_prediction_(0));
+        for (const auto& tree : estimators_) {
+            raw += learning_rate_ * tree.predict(X);
+        }
+        MatrixXd scores(n_samples, 1);
+        scores.col(0) = raw;
+        return scores;
+    }
+    MatrixXd raw(n_samples, n_classes);
+    for (int row = 0; row < n_samples; ++row) {
+        raw.row(row) = init_prediction_.transpose();
+    }
+    int estimator_index = 0;
+    for (int stage = 0; stage < n_estimators_; ++stage) {
+        for (int cls = 0; cls < n_classes; ++cls) {
+            raw.col(cls) += learning_rate_ * estimators_[static_cast<size_t>(estimator_index)].predict(X);
+            ++estimator_index;
+        }
+    }
+    return raw;
 }
 
 VectorXi GradientBoostingClassifier::predict_classes(const MatrixXd& X) const {
@@ -97,45 +257,20 @@ VectorXi GradientBoostingClassifier::predict_classes(const MatrixXd& X) const {
     if (X.cols() != n_features_) {
         throw std::invalid_argument("X must have the same number of features as training data");
     }
-    
-    int n_samples = X.rows();
-    int n_classes = classes_.size();
-    
-    // Initialize predictions
-    MatrixXd predictions = MatrixXd::Constant(n_samples, n_classes, 0.0);
-    for (int i = 0; i < n_samples; ++i) {
-        predictions.row(i) = init_prediction_.transpose();
-    }
-    
-    // Apply all estimators
-    int estimator_idx = 0;
-    for (int t = 0; t < n_estimators_; ++t) {
-        for (int k = 0; k < n_classes; ++k) {
-            VectorXd tree_pred = estimators_[estimator_idx].predict(X);
-            predictions.col(k) += learning_rate_ * tree_pred;
-            estimator_idx++;
+    const MatrixXd raw = raw_decision(X);
+    VectorXi predictions(raw.rows());
+    if (classes_.size() == 2) {
+        for (Eigen::Index row = 0; row < raw.rows(); ++row) {
+            predictions(row) = raw(row, 0) >= 0.0 ? classes_[1] : classes_[0];
         }
+        return predictions;
     }
-    
-    // Convert to probabilities and predict classes
-    VectorXi y_pred(n_samples);
-    for (int i = 0; i < n_samples; ++i) {
-        VectorXd exp_preds = predictions.row(i).array().exp();
-        double sum_exp = exp_preds.sum();
-        VectorXd probabilities = exp_preds / sum_exp;
-        
-        int best_class = 0;
-        double best_prob = probabilities(0);
-        for (int k = 1; k < n_classes; ++k) {
-            if (probabilities(k) > best_prob) {
-                best_prob = probabilities(k);
-                best_class = k;
-            }
-        }
-        y_pred(i) = classes_[best_class];
+    for (Eigen::Index row = 0; row < raw.rows(); ++row) {
+        Eigen::Index best = 0;
+        raw.row(row).maxCoeff(&best);
+        predictions(row) = classes_[static_cast<size_t>(best)];
     }
-    
-    return y_pred;
+    return predictions;
 }
 
 MatrixXd GradientBoostingClassifier::predict_proba(const MatrixXd& X) const {
@@ -144,34 +279,29 @@ MatrixXd GradientBoostingClassifier::predict_proba(const MatrixXd& X) const {
     if (X.cols() != n_features_) {
         throw std::invalid_argument("X must have the same number of features as training data");
     }
-    
-    int n_samples = X.rows();
-    int n_classes = classes_.size();
-    
-    // Initialize predictions
-    MatrixXd predictions = MatrixXd::Constant(n_samples, n_classes, 0.0);
-    for (int i = 0; i < n_samples; ++i) {
-        predictions.row(i) = init_prediction_.transpose();
-    }
-    
-    // Apply all estimators
-    int estimator_idx = 0;
-    for (int t = 0; t < n_estimators_; ++t) {
-        for (int k = 0; k < n_classes; ++k) {
-            VectorXd tree_pred = estimators_[estimator_idx].predict(X);
-            predictions.col(k) += learning_rate_ * tree_pred;
-            estimator_idx++;
+    const MatrixXd raw = raw_decision(X);
+    if (classes_.size() == 2) {
+        MatrixXd probabilities(raw.rows(), 2);
+        for (Eigen::Index row = 0; row < raw.rows(); ++row) {
+            const double positive = expit(raw(row, 0));
+            probabilities(row, 1) = positive;
+            probabilities(row, 0) = 1.0 - positive;
         }
+        return probabilities;
     }
-    
-    // Convert to probabilities
-    MatrixXd probabilities = MatrixXd::Zero(n_samples, n_classes);
-    for (int i = 0; i < n_samples; ++i) {
-        VectorXd exp_preds = predictions.row(i).array().exp();
-        double sum_exp = exp_preds.sum();
-        probabilities.row(i) = exp_preds.transpose() / sum_exp;
+    MatrixXd probabilities(raw.rows(), raw.cols());
+    for (Eigen::Index row = 0; row < raw.rows(); ++row) {
+        double maximum = raw(row, 0);
+        for (Eigen::Index column = 1; column < raw.cols(); ++column) {
+            maximum = std::max(maximum, raw(row, column));
+        }
+        double sum = 0.0;
+        for (Eigen::Index column = 0; column < raw.cols(); ++column) {
+            probabilities(row, column) = std::exp(raw(row, column) - maximum);
+            sum += probabilities(row, column);
+        }
+        probabilities.row(row) /= sum;
     }
-    
     return probabilities;
 }
 
@@ -181,37 +311,15 @@ VectorXd GradientBoostingClassifier::decision_function(const MatrixXd& X) const 
     if (X.cols() != n_features_) {
         throw std::invalid_argument("X must have the same number of features as training data");
     }
-    
-    int n_samples = X.rows();
-    int n_classes = classes_.size();
-    
-    // Initialize predictions
-    MatrixXd predictions = MatrixXd::Constant(n_samples, n_classes, 0.0);
-    for (int i = 0; i < n_samples; ++i) {
-        predictions.row(i) = init_prediction_.transpose();
+    const MatrixXd raw = raw_decision(X);
+    if (classes_.size() == 2) {
+        return raw.col(0);
     }
-    
-    // Apply all estimators
-    int estimator_idx = 0;
-    for (int t = 0; t < n_estimators_; ++t) {
-        for (int k = 0; k < n_classes; ++k) {
-            VectorXd tree_pred = estimators_[estimator_idx].predict(X);
-            predictions.col(k) += learning_rate_ * tree_pred;
-            estimator_idx++;
-        }
+    VectorXd strongest(raw.rows());
+    for (Eigen::Index row = 0; row < raw.rows(); ++row) {
+        strongest(row) = raw.row(row).maxCoeff();
     }
-    
-    // For binary classification, return the decision function for the positive class
-    if (n_classes == 2) {
-        return predictions.col(1) - predictions.col(0);
-    } else {
-        // For multiclass, return the maximum decision function
-        VectorXd max_decisions = VectorXd::Zero(n_samples);
-        for (int i = 0; i < n_samples; ++i) {
-            max_decisions(i) = predictions.row(i).maxCoeff();
-        }
-        return max_decisions;
-    }
+    return strongest;
 }
 
 Params GradientBoostingClassifier::get_params() const {
@@ -256,25 +364,27 @@ Estimator& GradientBoostingRegressor::fit(const MatrixXd& X, const VectorXd& y) 
     n_features_ = X.cols();
     int n_samples = X.rows();
     
-    // Initialize prediction with mean of target
-    init_prediction_ = y.mean();
+    double total = 0.0;
+    for (int row = 0; row < n_samples; ++row) {
+        total += y(row);
+    }
+    init_prediction_ = total / static_cast<double>(n_samples);
     
     estimators_.clear();
     estimators_.reserve(n_estimators_);
     
     // Initialize predictions
     VectorXd predictions = VectorXd::Constant(n_samples, init_prediction_);
-    
-    // Gradient boosting iterations
-    std::mt19937 rng(random_state_ >= 0 ? random_state_ : std::random_device{}());
+    const uint32_t ensemble_seed = random_state_ >= 0 ? static_cast<uint32_t>(random_state_) : std::random_device{}();
+    NumpyStream rng(ensemble_seed);
     
     for (int t = 0; t < n_estimators_; ++t) {
-        // Compute negative gradients (residuals)
+        // Negative gradient of half squared error is the residual.
         VectorXd gradients = y - predictions;
         
-        // Fit a tree to the gradients
         tree::DecisionTreeRegressor tree("mse", max_depth_, min_samples_split_, 
                                        min_samples_leaf_, min_impurity_decrease_);
+        tree.set_splitter_seed(static_cast<int>(rng.randint(kRandMax)));
         tree.fit(X, gradients);
         
         // Update predictions
@@ -520,106 +630,6 @@ void GradientBoostingRegressor::load(const std::string& filepath) {
         // Clean up temporary file
         std::remove(temp_file.c_str());
     }
-}
-
-// HistGradientBoostingClassifier wrapper implementation
-Estimator& HistGradientBoostingClassifier::fit(const MatrixXd& X, const VectorXd& y) {
-    impl_.fit(X, y);
-    return *this;
-}
-
-VectorXi HistGradientBoostingClassifier::predict_classes(const MatrixXd& X) const {
-    return impl_.predict_classes(X);
-}
-
-MatrixXd HistGradientBoostingClassifier::predict_proba(const MatrixXd& X) const {
-    return impl_.predict_proba(X);
-}
-
-VectorXd HistGradientBoostingClassifier::decision_function(const MatrixXd& X) const {
-    return impl_.decision_function(X);
-}
-
-Params HistGradientBoostingClassifier::get_params() const {
-    Params base_params = impl_.get_params();
-    Params mapped;
-    auto it = base_params.find("n_estimators");
-    if (it != base_params.end()) {
-        mapped["max_iter"] = it->second;
-    }
-    for (const auto& kv : base_params) {
-        if (kv.first == "n_estimators") {
-            continue;
-        }
-        mapped[kv.first] = kv.second;
-    }
-    return mapped;
-}
-
-Estimator& HistGradientBoostingClassifier::set_params(const Params& params) {
-    Params mapped;
-    auto max_iter_it = params.find("max_iter");
-    if (max_iter_it != params.end()) {
-        mapped["n_estimators"] = max_iter_it->second;
-    }
-    auto n_estimators_it = params.find("n_estimators");
-    if (n_estimators_it != params.end()) {
-        mapped["n_estimators"] = n_estimators_it->second;
-    }
-    for (const auto& kv : params) {
-        if (kv.first == "max_iter" || kv.first == "n_estimators") {
-            continue;
-        }
-        mapped[kv.first] = kv.second;
-    }
-    impl_.set_params(mapped);
-    return *this;
-}
-
-// HistGradientBoostingRegressor wrapper implementation
-Estimator& HistGradientBoostingRegressor::fit(const MatrixXd& X, const VectorXd& y) {
-    impl_.fit(X, y);
-    return *this;
-}
-
-VectorXd HistGradientBoostingRegressor::predict(const MatrixXd& X) const {
-    return impl_.predict(X);
-}
-
-Params HistGradientBoostingRegressor::get_params() const {
-    Params base_params = impl_.get_params();
-    Params mapped;
-    auto it = base_params.find("n_estimators");
-    if (it != base_params.end()) {
-        mapped["max_iter"] = it->second;
-    }
-    for (const auto& kv : base_params) {
-        if (kv.first == "n_estimators") {
-            continue;
-        }
-        mapped[kv.first] = kv.second;
-    }
-    return mapped;
-}
-
-Estimator& HistGradientBoostingRegressor::set_params(const Params& params) {
-    Params mapped;
-    auto max_iter_it = params.find("max_iter");
-    if (max_iter_it != params.end()) {
-        mapped["n_estimators"] = max_iter_it->second;
-    }
-    auto n_estimators_it = params.find("n_estimators");
-    if (n_estimators_it != params.end()) {
-        mapped["n_estimators"] = n_estimators_it->second;
-    }
-    for (const auto& kv : params) {
-        if (kv.first == "max_iter" || kv.first == "n_estimators") {
-            continue;
-        }
-        mapped[kv.first] = kv.second;
-    }
-    impl_.set_params(mapped);
-    return *this;
 }
 
 } // namespace ensemble

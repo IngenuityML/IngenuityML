@@ -12,7 +12,7 @@ import random
 import numpy as np
 
 # Add the build directory to Python path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'build'))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..', 'build'))
 
 class TestHistGradientBoostingClassifier(unittest.TestCase):
     """Test HistGradientBoostingClassifier algorithm - Positive and Negative Cases"""

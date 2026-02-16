@@ -2,6 +2,7 @@
 #include "ingenuityml/base.hpp"
 #include <Eigen/Dense>
 #include <algorithm>
+#include <numeric>
 #include <vector>
 #include <cmath>
 #include <map>
@@ -24,15 +25,16 @@ Estimator& StandardScaler::fit(const MatrixXd& X, const VectorXd& y) {
     mean_ = VectorXd::Zero(n_features);
     scale_ = VectorXd::Ones(n_features);
     
+    VectorXd center = X.colwise().mean();
     if (with_mean_) {
-        mean_ = X.colwise().mean();
+        mean_ = center;
     }
     
     if (with_std_) {
         VectorXd variance = VectorXd::Zero(n_features);
         for (int i = 0; i < X.rows(); ++i) {
             for (int j = 0; j < n_features; ++j) {
-                double diff = X(i, j) - mean_(j);
+                double diff = X(i, j) - center(j);
                 variance(j) += diff * diff;
             }
         }
@@ -633,26 +635,30 @@ MatrixXd Normalizer::transform(const MatrixXd& X) const {
     MatrixXd X_normalized = X;
     
     if (norm_ == "l2") {
-        // L2 normalization: each row divided by its L2 norm
         for (int i = 0; i < X.rows(); ++i) {
-            double norm = X.row(i).norm();
-            if (norm > 1e-8) {  // Avoid division by zero
-                X_normalized.row(i) /= norm;
+            double sum_of_squares = 0.0;
+            for (int j = 0; j < X.cols(); ++j) {
+                const double value = X(i, j);
+                sum_of_squares += value * value;
+            }
+            if (sum_of_squares != 0.0) {
+                const double norm = std::sqrt(sum_of_squares);
+                for (int j = 0; j < X.cols(); ++j) {
+                    X_normalized(i, j) = X(i, j) / norm;
+                }
             }
         }
     } else if (norm_ == "l1") {
-        // L1 normalization: each row divided by its L1 norm (sum of absolute values)
         for (int i = 0; i < X.rows(); ++i) {
-            double norm = X.row(i).cwiseAbs().sum();
-            if (norm > 1e-8) {
+            const double norm = X.row(i).cwiseAbs().sum();
+            if (norm != 0.0) {
                 X_normalized.row(i) /= norm;
             }
         }
     } else if (norm_ == "max") {
-        // Max normalization: each row divided by its maximum absolute value
         for (int i = 0; i < X.rows(); ++i) {
-            double max_val = X.row(i).cwiseAbs().maxCoeff();
-            if (max_val > 1e-8) {
+            const double max_val = X.row(i).cwiseAbs().maxCoeff();
+            if (max_val != 0.0) {
                 X_normalized.row(i) /= max_val;
             }
         }
@@ -693,107 +699,47 @@ PolynomialFeatures::PolynomialFeatures(int degree, bool interaction_only, bool i
     }
 }
 
+namespace {
+
+// sklearn order: bias, then combinations(_with_replacement) for degree 1..d.
+std::vector<std::vector<int>> polynomial_combinations(int n_features, int degree,
+                                                      bool interaction_only, bool include_bias) {
+    std::vector<std::vector<int>> combos;
+    if (include_bias) {
+        combos.emplace_back();
+    }
+    std::function<void(int, int, std::vector<int>&)> rec =
+        [&](int start, int left, std::vector<int>& current) {
+            if (left == 0) {
+                combos.push_back(current);
+                return;
+            }
+            for (int i = start; i < n_features; ++i) {
+                current.push_back(i);
+                rec(interaction_only ? i + 1 : i, left - 1, current);
+                current.pop_back();
+            }
+        };
+    for (int d = 1; d <= degree; ++d) {
+        if (interaction_only && d > n_features) {
+            break;
+        }
+        std::vector<int> current;
+        rec(0, d, current);
+    }
+    return combos;
+}
+
+} // namespace
+
 Estimator& PolynomialFeatures::fit(const MatrixXd& X, const VectorXd& y) {
     (void)y;
     validation::check_X(X);
     n_features_ = X.cols();
-    
-    // Calculate number of output features
-    if (include_bias_) {
-        n_output_features_ = 1;
-    } else {
-        n_output_features_ = 0;
-    }
-    
-    if (interaction_only_) {
-        // Only interaction terms (products of distinct features)
-        n_output_features_ += n_features_ * (n_features_ - 1) / 2;
-    } else {
-        // All combinations up to degree
-        // Simplified calculation: use multiset combinations formula
-        // For degree d and n features: C(n+d, d) - 1 (without bias)
-        // Approximation for simplicity
-        for (int d = 1; d <= degree_; ++d) {
-            if (d == 1) {
-                n_output_features_ += n_features_;
-            } else {
-                // Approximate: n_features^d / d! (simplified)
-                int count = 1;
-                for (int i = 0; i < d; ++i) {
-                    count *= (n_features_ + i);
-                    count /= (i + 1);
-                }
-                n_output_features_ += count;
-            }
-        }
-    }
-    
+    n_output_features_ = static_cast<int>(
+        polynomial_combinations(n_features_, degree_, interaction_only_, include_bias_).size());
     fitted_ = true;
     return *this;
-}
-
-// Helper function to generate polynomial features for a single sample
-static void generate_poly_features(const VectorXd& x, MatrixXd& result, int row_idx,
-                                    int degree, bool interaction_only, bool include_bias,
-                                    int n_features, int& col_idx) {
-    if (include_bias && row_idx == 0 && col_idx == 0) {
-        result(0, col_idx++) = 1.0;
-    }
-    
-    // Generate all combinations
-    std::function<void(int, int, double, int)> generate = [&](int start, int current_degree, double product, int idx) {
-        if (current_degree == 0) {
-            if (idx < result.cols()) {
-                result(row_idx, idx++) = product;
-            }
-            return;
-        }
-        
-        if (interaction_only && current_degree == degree) {
-            // Only interactions: product of distinct features
-            for (int i = start; i < n_features; ++i) {
-                for (int j = i + 1; j < n_features; ++j) {
-                    generate(j + 1, current_degree - 2, product * x(i) * x(j), idx++);
-                }
-            }
-        } else {
-            // All combinations
-            for (int i = start; i < n_features; ++i) {
-                generate(i, current_degree - 1, product * x(i), idx++);
-            }
-        }
-    };
-    
-    // Simplified: generate degree 1 and 2 features
-    if (degree >= 1) {
-        for (int i = 0; i < n_features; ++i) {
-            if (col_idx < result.cols()) {
-                result(row_idx, col_idx++) = x(i);
-            }
-        }
-    }
-    
-    if (degree >= 2 && !interaction_only) {
-        // Degree 2: all pairwise products
-        for (int i = 0; i < n_features; ++i) {
-            for (int j = i; j < n_features; ++j) {
-                if (col_idx < result.cols()) {
-                    result(row_idx, col_idx++) = x(i) * x(j);
-                }
-            }
-        }
-    }
-    
-    if (interaction_only && degree >= 2) {
-        // Only interactions
-        for (int i = 0; i < n_features; ++i) {
-            for (int j = i + 1; j < n_features; ++j) {
-                if (col_idx < result.cols()) {
-                    result(row_idx, col_idx++) = x(i) * x(j);
-                }
-            }
-        }
-    }
 }
 
 MatrixXd PolynomialFeatures::transform(const MatrixXd& X) const {
@@ -801,52 +747,23 @@ MatrixXd PolynomialFeatures::transform(const MatrixXd& X) const {
         throw std::runtime_error("PolynomialFeatures must be fitted before transform");
     }
     validation::check_X(X);
-    
     if (X.cols() != n_features_) {
         throw std::invalid_argument("Number of features in X must match number of features seen during fit");
     }
-    
-    // Simplified implementation: generate basic polynomial features
-    MatrixXd result = MatrixXd::Ones(X.rows(), n_output_features_);
-    int col_idx = 0;
-    
-    if (include_bias_) {
-        // Bias term (already initialized to 1.0)
-        col_idx = 1;
-    }
-    
-    // Degree 1 features
-    if (degree_ >= 1) {
-        for (int i = 0; i < n_features_; ++i) {
-            if (col_idx < n_output_features_) {
-                result.col(col_idx++) = X.col(i);
-            }
+
+    const auto combos = polynomial_combinations(n_features_, degree_, interaction_only_, include_bias_);
+    MatrixXd result(X.rows(), static_cast<int>(combos.size()));
+    for (int col = 0; col < static_cast<int>(combos.size()); ++col) {
+        const auto& combo = combos[static_cast<size_t>(col)];
+        if (combo.empty()) {
+            result.col(col).setOnes();
+            continue;
+        }
+        result.col(col) = X.col(combo[0]);
+        for (size_t k = 1; k < combo.size(); ++k) {
+            result.col(col) = result.col(col).cwiseProduct(X.col(combo[k]));
         }
     }
-    
-    // Degree 2 features
-    if (degree_ >= 2) {
-        if (interaction_only_) {
-            // Only interaction terms
-            for (int i = 0; i < n_features_; ++i) {
-                for (int j = i + 1; j < n_features_; ++j) {
-                    if (col_idx < n_output_features_) {
-                        result.col(col_idx++) = X.col(i).cwiseProduct(X.col(j));
-                    }
-                }
-            }
-        } else {
-            // All degree 2 combinations
-            for (int i = 0; i < n_features_; ++i) {
-                for (int j = i; j < n_features_; ++j) {
-                    if (col_idx < n_output_features_) {
-                        result.col(col_idx++) = X.col(i).cwiseProduct(X.col(j));
-                    }
-                }
-            }
-        }
-    }
-    
     return result;
 }
 
@@ -899,23 +816,34 @@ Estimator& SimpleImputer::fit(const MatrixXd& X, const VectorXd& y) {
     int n_features = X.cols();
     statistics_ = VectorXd(n_features);
     
-    // For now, assume no NaN values and compute statistics
-    // In a full implementation, we would handle NaN values
-    if (strategy_ == "mean") {
-        statistics_ = X.colwise().mean();
-    } else if (strategy_ == "median") {
+    if (strategy_ == "constant") {
+        statistics_.fill(fill_value_);
+    } else {
         for (int j = 0; j < n_features; ++j) {
-            VectorXd col = X.col(j);
-            std::sort(col.data(), col.data() + col.size());
-            int mid = col.size() / 2;
-            if (col.size() % 2 == 0) {
-                statistics_(j) = (col(mid - 1) + col(mid)) / 2.0;
+            std::vector<double> values;
+            values.reserve(static_cast<size_t>(X.rows()));
+            for (int i = 0; i < X.rows(); ++i) {
+                double val = X(i, j);
+                if (std::isfinite(val)) {
+                    values.push_back(val);
+                }
+            }
+            if (values.empty()) {
+                throw std::invalid_argument("SimpleImputer column has no finite values");
+            }
+            if (strategy_ == "mean") {
+                double sum = std::accumulate(values.begin(), values.end(), 0.0);
+                statistics_(j) = sum / static_cast<double>(values.size());
             } else {
-                statistics_(j) = col(mid);
+                std::sort(values.begin(), values.end());
+                size_t mid = values.size() / 2;
+                if (values.size() % 2 == 0) {
+                    statistics_(j) = (values[mid - 1] + values[mid]) / 2.0;
+                } else {
+                    statistics_(j) = values[mid];
+                }
             }
         }
-    } else if (strategy_ == "constant") {
-        statistics_.fill(fill_value_);
     }
     
     fitted_ = true;
@@ -934,8 +862,6 @@ MatrixXd SimpleImputer::transform(const MatrixXd& X) const {
     
     MatrixXd X_imputed = X;
     
-    // Replace NaN/inf values with statistics (for now, just copy)
-    // In a full implementation, we would check for NaN values
     for (int i = 0; i < X.rows(); ++i) {
         for (int j = 0; j < X.cols(); ++j) {
             double val = X(i, j);

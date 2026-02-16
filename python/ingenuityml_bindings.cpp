@@ -3,13 +3,31 @@
 #include <pybind11/stl.h>
 #include <pybind11/eigen.h>
 #include <pybind11/functional.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <limits>
+#include <sstream>
+#include <unordered_map>
 
 #include "ingenuityml/base.hpp"
+#include "ingenuityml/kernel_ridge.hpp"
+#include "ingenuityml/kernel_approximation.hpp"
+#include "ingenuityml/sparse_coder.hpp"
+#include "ingenuityml/datasets.hpp"
+#include "ingenuityml/hdbscan.hpp"
+#include "ingenuityml/text.hpp"
+#include "ingenuityml/image.hpp"
+#include "ingenuityml/target_encoder.hpp"
+#include "ingenuityml/meta_wrappers.hpp"
 #include "ingenuityml/random.hpp"
 #include "ingenuityml/linear_model.hpp"
+#include "ingenuityml/sgd_one_class.hpp"
 #include "ingenuityml/neighbors.hpp"
+#include "ingenuityml/nca.hpp"
 #include "ingenuityml/tree.hpp"
 #include "ingenuityml/metrics.hpp"
 #include "ingenuityml/preprocessing.hpp"
@@ -103,6 +121,101 @@ py::array_t<T> eigen_to_numpy(const Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dyna
     return result;
 }
 
+namespace {
+
+py::object newsgroup_token_pattern() {
+    return py::module_::import("re").attr("compile")("(?u)\\b\\w\\w+\\b");
+}
+
+void count_document_tokens(py::handle document, py::handle pattern, std::unordered_map<std::string, int>& vocabulary,
+                           bool fixed, std::vector<std::pair<int, int>>& row) {
+    const py::list tokens = pattern.attr("findall")(document.attr("lower")());
+    std::unordered_map<int, int> counts;
+    for (py::handle token : tokens) {
+        const std::string term = py::cast<std::string>(token);
+        int feature = -1;
+        const auto found = vocabulary.find(term);
+        if (found == vocabulary.end()) {
+            if (fixed) {
+                continue;
+            }
+            feature = static_cast<int>(vocabulary.size());
+            vocabulary.emplace(term, feature);
+        } else {
+            feature = found->second;
+        }
+        counts[feature] += 1;
+    }
+    row.reserve(counts.size());
+    for (const auto& entry : counts) {
+        row.emplace_back(entry.first, entry.second);
+    }
+}
+
+py::list decode_latin1(const std::vector<std::string>& documents) {
+    py::list decoded;
+    for (const std::string& bytes : documents) {
+        decoded.append(py::bytes(bytes).attr("decode")("latin1"));
+    }
+    return decoded;
+}
+
+py::object counts_to_csr(const std::vector<std::vector<std::pair<int, int>>>& rows, int n_features, bool normalize) {
+    int nnz = 0;
+    for (const auto& row : rows) {
+        nnz += static_cast<int>(row.size());
+    }
+    py::array_t<int> indices(static_cast<py::ssize_t>(nnz));
+    py::array_t<int> indptr(static_cast<py::ssize_t>(rows.size() + 1));
+    int* index_data = indices.mutable_data();
+    int* pointer_data = indptr.mutable_data();
+    pointer_data[0] = 0;
+    std::vector<int> counts(static_cast<size_t>(nnz));
+    int cursor = 0;
+    for (size_t row = 0; row < rows.size(); ++row) {
+        for (const auto& entry : rows[row]) {
+            index_data[cursor] = entry.first;
+            counts[static_cast<size_t>(cursor)] = entry.second;
+            ++cursor;
+        }
+        pointer_data[row + 1] = cursor;
+    }
+    py::object values;
+    if (normalize) {
+        py::array_t<double> data(static_cast<py::ssize_t>(nnz));
+        double* stored = data.mutable_data();
+        for (int index = 0; index < nnz; ++index) {
+            stored[index] = static_cast<double>(static_cast<std::int16_t>(counts[static_cast<size_t>(index)]));
+        }
+        for (size_t row = 0; row < rows.size(); ++row) {
+            double sum_of_squares = 0.0;
+            for (int index = pointer_data[row]; index < pointer_data[row + 1]; ++index) {
+                sum_of_squares += stored[index] * stored[index];
+            }
+            if (sum_of_squares == 0.0) {
+                continue;
+            }
+            const double norm = std::sqrt(sum_of_squares);
+            for (int index = pointer_data[row]; index < pointer_data[row + 1]; ++index) {
+                stored[index] /= norm;
+            }
+        }
+        values = std::move(data);
+    } else {
+        py::array_t<std::int16_t> data(static_cast<py::ssize_t>(nnz));
+        std::int16_t* stored = data.mutable_data();
+        for (int index = 0; index < nnz; ++index) {
+            stored[index] = static_cast<std::int16_t>(counts[static_cast<size_t>(index)]);
+        }
+        values = std::move(data);
+    }
+    py::module_ sparse = py::module_::import("scipy.sparse");
+    return sparse.attr("csr_matrix")(py::make_tuple(values, indices, indptr),
+                                     py::arg("shape") = py::make_tuple(rows.size(), n_features));
+}
+
+} // namespace
+
 PYBIND11_MODULE(ingenuityml, m) {
     m.doc() = "IngenuityML: High-performance C++ machine learning library";
     
@@ -125,6 +238,957 @@ PYBIND11_MODULE(ingenuityml, m) {
             p[key] = value;
         });
     
+    py::module_ datasets_module = m.def_submodule("datasets", "Bundled datasets and toy generators");
+    auto bind_table = [](auto loader) {
+        return [loader]() {
+            auto result = loader();
+            return py::make_tuple(result.first, result.second);
+        };
+    };
+    datasets_module.def("load_iris", bind_table(ingenuityml::datasets::load_iris));
+    datasets_module.def("load_wine", bind_table(ingenuityml::datasets::load_wine));
+    datasets_module.def("load_breast_cancer", bind_table(ingenuityml::datasets::load_breast_cancer));
+    datasets_module.def("load_diabetes", bind_table(ingenuityml::datasets::load_diabetes));
+    datasets_module.def("load_digits", bind_table(ingenuityml::datasets::load_digits));
+    datasets_module.def("load_linnerud", bind_table(ingenuityml::datasets::load_linnerud));
+    datasets_module.def("make_circles", [](int n_samples, double factor) {
+        auto result = ingenuityml::datasets::make_circles(n_samples, factor);
+        return py::make_tuple(result.first, result.second);
+    }, py::arg("n_samples") = 100, py::arg("factor") = 0.8);
+    datasets_module.def("make_moons", [](int n_samples) {
+        auto result = ingenuityml::datasets::make_moons(n_samples);
+        return py::make_tuple(result.first, result.second);
+    }, py::arg("n_samples") = 100);
+    datasets_module.def("make_blobs", [](int n_samples, int n_features, int centers, double cluster_std,
+                                         double center_min, double center_max, bool shuffle, int random_state) {
+        auto result = ingenuityml::datasets::make_blobs(n_samples, n_features, centers, cluster_std, center_min,
+                                                        center_max, shuffle, random_state);
+        return py::make_tuple(result.first, result.second);
+    }, py::arg("n_samples") = 100, py::arg("n_features") = 2, py::arg("centers") = 3, py::arg("cluster_std") = 1.0,
+       py::arg("center_min") = -10.0, py::arg("center_max") = 10.0, py::arg("shuffle") = true,
+       py::arg("random_state") = 0);
+    datasets_module.def("make_friedman1", [](int n_samples, int n_features, double noise, int random_state) {
+        auto result = ingenuityml::datasets::make_friedman1(n_samples, n_features, noise, random_state);
+        return py::make_tuple(result.first, result.second);
+    }, py::arg("n_samples") = 100, py::arg("n_features") = 10, py::arg("noise") = 0.0, py::arg("random_state") = 0);
+    datasets_module.def("make_friedman2", [](int n_samples, double noise, int random_state) {
+        auto result = ingenuityml::datasets::make_friedman2(n_samples, noise, random_state);
+        return py::make_tuple(result.first, result.second);
+    }, py::arg("n_samples") = 100, py::arg("noise") = 0.0, py::arg("random_state") = 0);
+    datasets_module.def("make_friedman3", [](int n_samples, double noise, int random_state) {
+        auto result = ingenuityml::datasets::make_friedman3(n_samples, noise, random_state);
+        return py::make_tuple(result.first, result.second);
+    }, py::arg("n_samples") = 100, py::arg("noise") = 0.0, py::arg("random_state") = 0);
+    datasets_module.def("make_hastie_10_2", [](int n_samples, int random_state) {
+        auto result = ingenuityml::datasets::make_hastie_10_2(n_samples, random_state);
+        return py::make_tuple(result.first, result.second);
+    }, py::arg("n_samples") = 12000, py::arg("random_state") = 0);
+    datasets_module.def("make_sparse_uncorrelated", [](int n_samples, int n_features, int random_state) {
+        auto result = ingenuityml::datasets::make_sparse_uncorrelated(n_samples, n_features, random_state);
+        return py::make_tuple(result.first, result.second);
+    }, py::arg("n_samples") = 100, py::arg("n_features") = 10, py::arg("random_state") = 0);
+    datasets_module.def("make_swiss_roll", [](int n_samples, double noise, int random_state) {
+        auto result = ingenuityml::datasets::make_swiss_roll(n_samples, noise, random_state);
+        return py::make_tuple(result.first, result.second);
+    }, py::arg("n_samples") = 100, py::arg("noise") = 0.0, py::arg("random_state") = 0);
+    datasets_module.def("make_s_curve", [](int n_samples, double noise, int random_state) {
+        auto result = ingenuityml::datasets::make_s_curve(n_samples, noise, random_state);
+        return py::make_tuple(result.first, result.second);
+    }, py::arg("n_samples") = 100, py::arg("noise") = 0.0, py::arg("random_state") = 0);
+    datasets_module.def("make_gaussian_quantiles", [](int n_samples, int n_features, int n_classes, double cov,
+                                                      bool shuffle, int random_state) {
+        auto result = ingenuityml::datasets::make_gaussian_quantiles(n_samples, n_features, n_classes, cov, shuffle,
+                                                                     random_state);
+        return py::make_tuple(result.first, result.second);
+    }, py::arg("n_samples") = 100, py::arg("n_features") = 2, py::arg("n_classes") = 3, py::arg("cov") = 1.0,
+       py::arg("shuffle") = true, py::arg("random_state") = 0);
+    datasets_module.def("make_regression", [](int n_samples, int n_features, int n_informative, int n_targets,
+                                              double bias, double noise, bool shuffle, int random_state) {
+        auto result = ingenuityml::datasets::make_regression(n_samples, n_features, n_informative, n_targets, bias,
+                                                             noise, shuffle, random_state);
+        py::object response = result.second.cols() == 1 ? py::cast(ingenuityml::VectorXd(result.second.col(0)))
+                                                        : py::cast(result.second);
+        return py::make_tuple(result.first, response);
+    }, py::arg("n_samples") = 100, py::arg("n_features") = 100, py::arg("n_informative") = 10,
+       py::arg("n_targets") = 1, py::arg("bias") = 0.0, py::arg("noise") = 0.0, py::arg("shuffle") = true,
+       py::arg("random_state") = 0);
+    datasets_module.def("make_low_rank_matrix", [](int n_samples, int n_features, int effective_rank, double tail_strength,
+                                                   int random_state) {
+        return ingenuityml::datasets::make_low_rank_matrix(n_samples, n_features, effective_rank, tail_strength,
+                                                           random_state);
+    }, py::arg("n_samples") = 100, py::arg("n_features") = 100, py::arg("effective_rank") = 10,
+       py::arg("tail_strength") = 0.5, py::arg("random_state") = 0);
+    datasets_module.def("make_classification", [](int n_samples, int n_features, int n_informative, int n_redundant,
+                                                  int n_repeated, int n_classes, int n_clusters_per_class, double flip_y,
+                                                  double class_sep, bool hypercube, double shift, double scale, bool shuffle,
+                                                  int random_state) {
+        auto result = ingenuityml::datasets::make_classification(
+            n_samples, n_features, n_informative, n_redundant, n_repeated, n_classes, n_clusters_per_class, flip_y,
+            class_sep, hypercube, shift, scale, shuffle, random_state);
+        return py::make_tuple(result.first, result.second);
+    }, py::arg("n_samples") = 100, py::arg("n_features") = 20, py::arg("n_informative") = 2,
+       py::arg("n_redundant") = 2, py::arg("n_repeated") = 0, py::arg("n_classes") = 2,
+       py::arg("n_clusters_per_class") = 2, py::arg("flip_y") = 0.01, py::arg("class_sep") = 1.0,
+       py::arg("hypercube") = true, py::arg("shift") = 0.0, py::arg("scale") = 1.0, py::arg("shuffle") = true,
+       py::arg("random_state") = 0);
+    datasets_module.def("make_biclusters", [](int n_rows, int n_cols, int n_clusters, double noise, double minval,
+                                              double maxval, bool shuffle, int random_state) {
+        auto result = ingenuityml::datasets::make_biclusters(n_rows, n_cols, n_clusters, noise, minval, maxval, shuffle,
+                                                             random_state);
+        return py::make_tuple(std::get<0>(result), std::get<1>(result), std::get<2>(result));
+    }, py::arg("n_rows"), py::arg("n_cols"), py::arg("n_clusters"), py::arg("noise") = 0.0, py::arg("minval") = 10.0,
+       py::arg("maxval") = 100.0, py::arg("shuffle") = true, py::arg("random_state") = 0);
+    datasets_module.def("make_checkerboard", [](int n_rows, int n_cols, int n_clusters, double noise, double minval,
+                                                double maxval, bool shuffle, int random_state) {
+        auto result = ingenuityml::datasets::make_checkerboard(n_rows, n_cols, n_clusters, noise, minval, maxval,
+                                                               shuffle, random_state);
+        return py::make_tuple(std::get<0>(result), std::get<1>(result), std::get<2>(result));
+    },        py::arg("n_rows"), py::arg("n_cols"), py::arg("n_clusters"), py::arg("noise") = 0.0, py::arg("minval") = 10.0,
+       py::arg("maxval") = 100.0, py::arg("shuffle") = true, py::arg("random_state") = 0);
+    datasets_module.def("make_multilabel_classification", [](int n_samples, int n_features, int n_classes, double n_labels,
+                                                             double length, bool allow_unlabeled, int random_state) {
+        auto result = ingenuityml::datasets::make_multilabel_classification(
+            n_samples, n_features, n_classes, n_labels, length, allow_unlabeled, random_state);
+        return py::make_tuple(result.first, result.second);
+    }, py::arg("n_samples") = 100, py::arg("n_features") = 20, py::arg("n_classes") = 5, py::arg("n_labels") = 2.0,
+       py::arg("length") = 50.0, py::arg("allow_unlabeled") = true, py::arg("random_state") = 0);
+    datasets_module.def("make_spd_matrix", [](int n_dim, int random_state) {
+        return ingenuityml::datasets::make_spd_matrix(n_dim, random_state);
+    }, py::arg("n_dim"), py::arg("random_state") = 0);
+    datasets_module.def("make_sparse_spd_matrix", [](int n_dim, double alpha, bool norm_diag, double smallest_coef,
+                                                     double largest_coef, int random_state) {
+        return ingenuityml::datasets::make_sparse_spd_matrix(n_dim, alpha, norm_diag, smallest_coef, largest_coef,
+                                                             random_state);
+    }, py::arg("n_dim") = 1, py::arg("alpha") = 0.95, py::arg("norm_diag") = false, py::arg("smallest_coef") = 0.1,
+       py::arg("largest_coef") = 0.9, py::arg("random_state") = 0);
+    auto zero_based_mode = [](const py::object& value) {
+        if (py::isinstance<py::bool_>(value)) {
+            return value.cast<bool>() ? std::string("true") : std::string("false");
+        }
+        return value.cast<std::string>();
+    };
+    auto pack_svmlight = [](const ingenuityml::datasets::SvmLightData& data) -> py::object {
+        py::object target = data.is_multilabel ? py::cast(data.multilabel) : py::cast(data.target);
+        if (data.has_query) {
+            return py::make_tuple(data.features, target, data.query);
+        }
+        return py::make_tuple(data.features, target);
+    };
+    datasets_module.def("load_svmlight_file", [=](const std::string& path, py::object n_features, bool multilabel,
+                                                  py::object zero_based, bool query_id, long long offset, long long length) {
+        const int width = n_features.is_none() ? -1 : n_features.cast<int>();
+        auto loaded = ingenuityml::datasets::load_svmlight_files({path}, width, multilabel, zero_based_mode(zero_based),
+                                                                  query_id, offset, length);
+        return pack_svmlight(loaded.front());
+    }, py::arg("f"), py::arg("n_features") = py::none(), py::arg("multilabel") = false,
+       py::arg("zero_based") = "auto", py::arg("query_id") = false, py::arg("offset") = 0, py::arg("length") = -1);
+    datasets_module.def("load_svmlight_files", [=](const std::vector<std::string>& paths, py::object n_features,
+                                                   bool multilabel, py::object zero_based, bool query_id, long long offset,
+                                                   long long length) {
+        const int width = n_features.is_none() ? -1 : n_features.cast<int>();
+        auto loaded = ingenuityml::datasets::load_svmlight_files(paths, width, multilabel, zero_based_mode(zero_based),
+                                                                  query_id, offset, length);
+        py::list result;
+        for (const auto& data : loaded) {
+            py::tuple packed = pack_svmlight(data);
+            for (py::handle item : packed) {
+                result.append(item);
+            }
+        }
+        return result;
+    }, py::arg("files"), py::arg("n_features") = py::none(), py::arg("multilabel") = false,
+       py::arg("zero_based") = "auto", py::arg("query_id") = false, py::arg("offset") = 0, py::arg("length") = -1);
+    datasets_module.def("dump_svmlight_file", [](const ingenuityml::MatrixXd& features, py::object target, const std::string& path,
+                                                 bool zero_based, const std::string& comment, py::object query,
+                                                 bool multilabel) {
+        ingenuityml::MatrixXd labels;
+        if (py::isinstance<py::array>(target) && target.cast<py::array>().ndim() == 1) {
+            labels = target.cast<ingenuityml::VectorXd>();
+        } else {
+            labels = target.cast<ingenuityml::MatrixXd>();
+        }
+        if (!query.is_none()) {
+            ingenuityml::VectorXd query_id = query.cast<ingenuityml::VectorXd>();
+            ingenuityml::datasets::dump_svmlight_file(features, labels, path, zero_based, comment, &query_id, multilabel);
+            return;
+        }
+        ingenuityml::datasets::dump_svmlight_file(features, labels, path, zero_based, comment, nullptr, multilabel);
+    }, py::arg("X"), py::arg("y"), py::arg("f"), py::arg("zero_based") = true, py::arg("comment") = "",
+       py::arg("query_id") = py::none(), py::arg("multilabel") = false);
+    datasets_module.def("get_data_home", [](py::object data_home) {
+        if (data_home.is_none()) {
+            return ingenuityml::datasets::get_data_home(nullptr);
+        }
+        const std::string path = data_home.cast<std::string>();
+        return ingenuityml::datasets::get_data_home(&path);
+    }, py::arg("data_home") = py::none());
+    datasets_module.def("fetch_file", [](const std::string& url, py::object folder, py::object local_filename, py::object sha256,
+                                         int n_retries, double delay) {
+        const std::string folder_text = folder.is_none() ? std::string() : folder.cast<std::string>();
+        const std::string filename_text = local_filename.is_none() ? std::string() : local_filename.cast<std::string>();
+        const std::string checksum_text = sha256.is_none() ? std::string() : sha256.cast<std::string>();
+        return ingenuityml::datasets::fetch_file(url, folder.is_none() ? nullptr : &folder_text,
+                                                 local_filename.is_none() ? nullptr : &filename_text,
+                                                 sha256.is_none() ? nullptr : &checksum_text, n_retries, delay);
+    }, py::arg("url"), py::arg("folder") = py::none(), py::arg("local_filename") = py::none(),
+       py::arg("sha256") = py::none(), py::arg("n_retries") = 3, py::arg("delay") = 1.0);
+    datasets_module.def("fetch_california_housing", [](py::object data_home, bool download_if_missing, bool return_X_y,
+                                                       int n_retries, double delay) -> py::object {
+        const std::string home = data_home.is_none() ? std::string() : data_home.cast<std::string>();
+        auto housing = ingenuityml::datasets::fetch_california_housing(data_home.is_none() ? nullptr : &home,
+                                                                       download_if_missing, n_retries, delay);
+        if (return_X_y) {
+            return py::make_tuple(housing.data, housing.target);
+        }
+        py::dict result;
+        result["data"] = housing.data;
+        result["target"] = housing.target;
+        result["feature_names"] = housing.feature_names;
+        result["target_names"] = housing.target_names;
+        return result;
+    }, py::arg("data_home") = py::none(), py::arg("download_if_missing") = true, py::arg("return_X_y") = false,
+       py::arg("n_retries") = 3, py::arg("delay") = 1.0);
+    datasets_module.def("fetch_olivetti_faces", [](py::object data_home, bool shuffle, int random_state,
+                                                   bool download_if_missing, bool return_X_y, int n_retries,
+                                                   double delay) -> py::object {
+        const std::string home = data_home.is_none() ? std::string() : data_home.cast<std::string>();
+        auto faces = ingenuityml::datasets::fetch_olivetti_faces(data_home.is_none() ? nullptr : &home, shuffle,
+                                                                 random_state, download_if_missing, n_retries, delay);
+        py::array_t<float> data({faces.n_samples, 4096});
+        py::array_t<float> images({faces.n_samples, 64, 64});
+        py::array_t<int> target(faces.n_samples);
+        std::copy(faces.data.begin(), faces.data.end(), data.mutable_data());
+        std::copy(faces.images.begin(), faces.images.end(), images.mutable_data());
+        std::copy(faces.target.begin(), faces.target.end(), target.mutable_data());
+        if (return_X_y) {
+            return py::make_tuple(data, target);
+        }
+        py::dict result;
+        result["data"] = data;
+        result["images"] = images;
+        result["target"] = target;
+        return result;
+    }, py::arg("data_home") = py::none(), py::arg("shuffle") = false, py::arg("random_state") = 0,
+       py::arg("download_if_missing") = true, py::arg("return_X_y") = false, py::arg("n_retries") = 3,
+       py::arg("delay") = 1.0);
+    datasets_module.def("fetch_20newsgroups", [](py::object data_home, const std::string& subset, py::object categories,
+                                                 bool shuffle, int random_state, py::object remove,
+                                                 bool download_if_missing, bool return_X_y, int n_retries,
+                                                 double delay) -> py::object {
+        const std::string home = data_home.is_none() ? std::string() : data_home.cast<std::string>();
+        const std::vector<std::string> category_list =
+            categories.is_none() ? std::vector<std::string>() : categories.cast<std::vector<std::string>>();
+        const std::vector<std::string> remove_list =
+            remove.is_none() ? std::vector<std::string>() : remove.cast<std::vector<std::string>>();
+        auto news = ingenuityml::datasets::fetch_20newsgroups(
+            data_home.is_none() ? nullptr : &home, subset, categories.is_none() ? nullptr : &category_list, shuffle,
+            random_state, remove_list, download_if_missing, n_retries, delay);
+        py::list data;
+        for (const std::string& bytes : news.data) {
+            data.append(py::bytes(bytes).attr("decode")("latin1"));
+        }
+        if (return_X_y) {
+            return py::make_tuple(data, news.target);
+        }
+        py::dict result;
+        result["data"] = data;
+        result["target"] = news.target;
+        result["filenames"] = news.filenames;
+        result["target_names"] = news.target_names;
+        result["DESCR"] = std::string("20 newsgroups by date, train and test.");
+        return result;
+    }, py::arg("data_home") = py::none(), py::arg("subset") = "train", py::arg("categories") = py::none(),
+       py::arg("shuffle") = true, py::arg("random_state") = 42, py::arg("remove") = py::tuple(),
+       py::arg("download_if_missing") = true, py::arg("return_X_y") = false, py::arg("n_retries") = 3,
+       py::arg("delay") = 1.0);
+    datasets_module.def(
+        "fetch_20newsgroups_vectorized",
+        [](const std::string& subset, py::object remove, py::object data_home, bool download_if_missing, bool return_X_y,
+           bool normalize, bool as_frame, int n_retries, double delay) -> py::object {
+            if (subset != "train" && subset != "test" && subset != "all") {
+                throw std::invalid_argument("subset must be 'train', 'test', or 'all'");
+            }
+            if (as_frame) {
+                throw std::invalid_argument("as_frame is not supported");
+            }
+            const std::string home = data_home.is_none() ? std::string() : data_home.cast<std::string>();
+            const std::vector<std::string> remove_list =
+                remove.is_none() ? std::vector<std::string>() : remove.cast<std::vector<std::string>>();
+            const auto load_split = [&](const char* split) {
+                return ingenuityml::datasets::fetch_20newsgroups(data_home.is_none() ? nullptr : &home, split, nullptr,
+                                                                 true, 12, remove_list, download_if_missing, n_retries,
+                                                                 delay);
+            };
+            const auto train_news = load_split("train");
+            const auto test_news = load_split("test");
+            const py::list train_documents = decode_latin1(train_news.data);
+            const py::list test_documents = decode_latin1(test_news.data);
+            const py::object pattern = newsgroup_token_pattern();
+            std::unordered_map<std::string, int> insertion_order;
+            std::vector<std::vector<std::pair<int, int>>> train_rows(static_cast<size_t>(py::len(train_documents)));
+            for (py::ssize_t index = 0; index < py::len(train_documents); ++index) {
+                count_document_tokens(train_documents[index], pattern, insertion_order, false, train_rows[static_cast<size_t>(index)]);
+            }
+            if (insertion_order.empty()) {
+                throw std::invalid_argument("empty vocabulary; perhaps the documents only contain stop words");
+            }
+            std::vector<std::pair<std::string, int>> ordered(insertion_order.begin(), insertion_order.end());
+            std::sort(ordered.begin(), ordered.end(),
+                      [](const std::pair<std::string, int>& left, const std::pair<std::string, int>& right) {
+                          return left.first < right.first;
+                      });
+            std::vector<int> remap(ordered.size());
+            std::unordered_map<std::string, int> vocabulary;
+            std::vector<std::string> feature_names;
+            feature_names.reserve(ordered.size());
+            vocabulary.reserve(ordered.size());
+            for (size_t index = 0; index < ordered.size(); ++index) {
+                remap[static_cast<size_t>(ordered[index].second)] = static_cast<int>(index);
+                feature_names.push_back(ordered[index].first);
+                vocabulary.emplace(ordered[index].first, static_cast<int>(index));
+            }
+            for (auto& row : train_rows) {
+                for (auto& entry : row) {
+                    entry.first = remap[static_cast<size_t>(entry.first)];
+                }
+                std::sort(row.begin(), row.end());
+            }
+            std::vector<std::vector<std::pair<int, int>>> test_rows(static_cast<size_t>(py::len(test_documents)));
+            for (py::ssize_t index = 0; index < py::len(test_documents); ++index) {
+                count_document_tokens(test_documents[index], pattern, vocabulary, true, test_rows[static_cast<size_t>(index)]);
+                std::sort(test_rows[static_cast<size_t>(index)].begin(), test_rows[static_cast<size_t>(index)].end());
+            }
+            const int n_features = static_cast<int>(feature_names.size());
+            py::object data;
+            std::vector<int> target;
+            if (subset == "train") {
+                data = counts_to_csr(train_rows, n_features, normalize);
+                target = train_news.target;
+            } else if (subset == "test") {
+                data = counts_to_csr(test_rows, n_features, normalize);
+                target = test_news.target;
+            } else {
+                train_rows.insert(train_rows.end(), test_rows.begin(), test_rows.end());
+                data = counts_to_csr(train_rows, n_features, normalize);
+                target = train_news.target;
+                target.insert(target.end(), test_news.target.begin(), test_news.target.end());
+            }
+            py::array_t<int> labels(static_cast<py::ssize_t>(target.size()));
+            std::copy(target.begin(), target.end(), labels.mutable_data());
+            if (return_X_y) {
+                return py::make_tuple(data, labels);
+            }
+            py::dict result;
+            result["data"] = data;
+            result["target"] = labels;
+            result["target_names"] = train_news.target_names;
+            result["feature_names"] = feature_names;
+            result["frame"] = py::none();
+            result["DESCR"] = std::string("20 newsgroups vectorized with a word count vocabulary.");
+            return result;
+        },
+        py::arg("subset") = "train", py::arg("remove") = py::tuple(), py::arg("data_home") = py::none(),
+        py::arg("download_if_missing") = true, py::arg("return_X_y") = false, py::arg("normalize") = true,
+        py::arg("as_frame") = false, py::arg("n_retries") = 3, py::arg("delay") = 1.0);
+    datasets_module.def("fetch_covtype", [](py::object data_home, bool download_if_missing, bool shuffle, int random_state,
+                                            bool return_X_y, int n_retries, double delay) -> py::object {
+        const std::string home = data_home.is_none() ? std::string() : data_home.cast<std::string>();
+        auto cover = ingenuityml::datasets::fetch_covtype(data_home.is_none() ? nullptr : &home, download_if_missing,
+                                                          shuffle, random_state, n_retries, delay);
+        py::array_t<int> target(static_cast<py::ssize_t>(cover.target.size()));
+        std::copy(cover.target.begin(), cover.target.end(), target.mutable_data());
+        if (return_X_y) {
+            return py::make_tuple(cover.data, target);
+        }
+        py::dict result;
+        result["data"] = cover.data;
+        result["target"] = target;
+        result["feature_names"] = cover.feature_names;
+        result["target_names"] = cover.target_names;
+        return result;
+    }, py::arg("data_home") = py::none(), py::arg("download_if_missing") = true, py::arg("shuffle") = false,
+       py::arg("random_state") = 0, py::arg("return_X_y") = false, py::arg("n_retries") = 3, py::arg("delay") = 1.0);
+    datasets_module.def("fetch_species_distributions", [](py::object data_home, bool download_if_missing, int n_retries,
+                                                         double delay) {
+        const std::string home = data_home.is_none() ? std::string() : data_home.cast<std::string>();
+        auto species = ingenuityml::datasets::fetch_species_distributions(data_home.is_none() ? nullptr : &home,
+                                                                          download_if_missing, n_retries, delay);
+        const auto pack_species = [](const std::vector<ingenuityml::datasets::SpeciesPoint>& points) {
+            py::module_ numpy = py::module_::import("numpy");
+            py::array values = numpy.attr("zeros")(static_cast<py::ssize_t>(points.size()), py::dtype("S22"));
+            auto info = values.request();
+            auto* destination = static_cast<char*>(info.ptr);
+            for (size_t index = 0; index < points.size(); ++index) {
+                std::copy_n(points[index].species.begin(), 22, destination + index * 22);
+            }
+            return values;
+        };
+        const auto pack_axis = [](const std::vector<ingenuityml::datasets::SpeciesPoint>& points, bool latitude) {
+            py::array_t<float> values(static_cast<py::ssize_t>(points.size()));
+            float* data = values.mutable_data();
+            for (size_t index = 0; index < points.size(); ++index) {
+                data[index] = latitude ? points[index].latitude : points[index].longitude;
+            }
+            return values;
+        };
+        py::array_t<std::int16_t> coverages({species.n_coverages, species.ny, species.nx});
+        std::copy(species.coverages.begin(), species.coverages.end(), coverages.mutable_data());
+        py::dict result;
+        result["coverages"] = coverages;
+        result["train_species"] = pack_species(species.train);
+        result["train_longitude"] = pack_axis(species.train, false);
+        result["train_latitude"] = pack_axis(species.train, true);
+        result["test_species"] = pack_species(species.test);
+        result["test_longitude"] = pack_axis(species.test, false);
+        result["test_latitude"] = pack_axis(species.test, true);
+        result["Nx"] = species.nx;
+        result["Ny"] = species.ny;
+        result["x_left_lower_corner"] = species.x_left_lower_corner;
+        result["y_left_lower_corner"] = species.y_left_lower_corner;
+        result["grid_size"] = species.grid_size;
+        return result;
+    }, py::arg("data_home") = py::none(), py::arg("download_if_missing") = true, py::arg("n_retries") = 3,
+       py::arg("delay") = 1.0);
+    datasets_module.def(
+        "fetch_kddcup99",
+        [](py::object data_home, py::object subset, bool shuffle, int random_state, bool percent10, bool download_if_missing,
+           bool return_X_y, int n_retries, double delay) -> py::object {
+            const std::string home = data_home.is_none() ? std::string() : data_home.cast<std::string>();
+            const std::string subset_name = subset.is_none() ? std::string() : subset.cast<std::string>();
+            auto table = ingenuityml::datasets::fetch_kddcup99(data_home.is_none() ? nullptr : &home, subset_name, shuffle,
+                                                               random_state, percent10, download_if_missing, n_retries, delay);
+            py::module_ numpy = py::module_::import("numpy");
+            const auto as_column = [&numpy](const ingenuityml::datasets::KddColumn& column) {
+                if (column.kind == ingenuityml::datasets::KddKind::Integer) {
+                    py::array_t<std::int64_t> values(static_cast<py::ssize_t>(column.integers.size()));
+                    std::copy(column.integers.begin(), column.integers.end(), values.mutable_data());
+                    return py::reinterpret_steal<py::object>(values.release());
+                }
+                if (column.kind == ingenuityml::datasets::KddKind::Real) {
+                    py::array_t<double> values(static_cast<py::ssize_t>(column.reals.size()));
+                    std::copy(column.reals.begin(), column.reals.end(), values.mutable_data());
+                    return py::reinterpret_steal<py::object>(values.release());
+                }
+                py::list values;
+                for (const std::string& text : column.text) {
+                    values.append(py::bytes(text));
+                }
+                return py::reinterpret_steal<py::object>(numpy.attr("array")(values, py::dtype("object")).release());
+            };
+            const py::ssize_t rows = table.target.kind == ingenuityml::datasets::KddKind::Text
+                                         ? static_cast<py::ssize_t>(table.target.text.size())
+                                         : static_cast<py::ssize_t>(table.target.integers.size());
+            const py::ssize_t columns = static_cast<py::ssize_t>(table.features.size());
+            py::object data = numpy.attr("empty")(py::make_tuple(rows, columns), py::dtype("object"));
+            for (py::ssize_t column = 0; column < columns; ++column) {
+                data.attr("__setitem__")(py::make_tuple(py::ellipsis(), column), as_column(table.features[static_cast<size_t>(column)]));
+            }
+            py::object target = as_column(table.target);
+            if (return_X_y) {
+                return py::make_tuple(data, target);
+            }
+            std::vector<std::string> feature_names;
+            feature_names.reserve(table.features.size());
+            for (const auto& feature : table.features) {
+                feature_names.push_back(feature.name);
+            }
+            py::dict result;
+            result["data"] = data;
+            result["target"] = target;
+            result["feature_names"] = feature_names;
+            result["target_names"] = std::vector<std::string>{table.target.name};
+            return result;
+        },
+        py::arg("data_home") = py::none(), py::arg("subset") = py::none(), py::arg("shuffle") = false,
+        py::arg("random_state") = 0, py::arg("percent10") = true, py::arg("download_if_missing") = true,
+        py::arg("return_X_y") = false, py::arg("n_retries") = 3, py::arg("delay") = 1.0);
+    datasets_module.def(
+        "fetch_rcv1",
+        [](py::object data_home, const std::string& subset, bool shuffle, int random_state, bool download_if_missing,
+           bool return_X_y, int n_retries, double delay) -> py::object {
+            const std::string home = data_home.is_none() ? std::string() : data_home.cast<std::string>();
+            auto rcv1 = ingenuityml::datasets::fetch_rcv1(data_home.is_none() ? nullptr : &home, subset, shuffle,
+                                                          random_state, download_if_missing, n_retries, delay);
+            py::module_ sparse = py::module_::import("scipy.sparse");
+            const auto csr = [&sparse](py::object values, py::object column_index, py::object pointers, int rows, int columns) {
+                return sparse.attr("csr_matrix")(py::make_tuple(values, column_index, pointers),
+                                                 py::arg("shape") = py::make_tuple(rows, columns));
+            };
+            py::array_t<double> data(static_cast<py::ssize_t>(rcv1.data.size()));
+            py::array_t<int> indices(static_cast<py::ssize_t>(rcv1.indices.size()));
+            py::array_t<int> indptr(static_cast<py::ssize_t>(rcv1.indptr.size()));
+            std::copy(rcv1.data.begin(), rcv1.data.end(), data.mutable_data());
+            std::copy(rcv1.indices.begin(), rcv1.indices.end(), indices.mutable_data());
+            std::copy(rcv1.indptr.begin(), rcv1.indptr.end(), indptr.mutable_data());
+            py::array_t<std::uint8_t> target_data(static_cast<py::ssize_t>(rcv1.target_data.size()));
+            py::array_t<int> target_indices(static_cast<py::ssize_t>(rcv1.target_indices.size()));
+            py::array_t<int> target_indptr(static_cast<py::ssize_t>(rcv1.target_indptr.size()));
+            std::copy(rcv1.target_data.begin(), rcv1.target_data.end(), target_data.mutable_data());
+            std::copy(rcv1.target_indices.begin(), rcv1.target_indices.end(), target_indices.mutable_data());
+            std::copy(rcv1.target_indptr.begin(), rcv1.target_indptr.end(), target_indptr.mutable_data());
+            py::object features = csr(data, indices, indptr, rcv1.rows, rcv1.n_features);
+            py::object target = csr(target_data, target_indices, target_indptr, rcv1.rows, rcv1.n_categories);
+            py::array_t<std::uint32_t> sample_id(static_cast<py::ssize_t>(rcv1.sample_id.size()));
+            std::copy(rcv1.sample_id.begin(), rcv1.sample_id.end(), sample_id.mutable_data());
+            if (return_X_y) {
+                return py::make_tuple(features, target);
+            }
+            py::dict result;
+            result["data"] = features;
+            result["target"] = target;
+            result["sample_id"] = sample_id;
+            result["target_names"] = rcv1.target_names;
+            return result;
+        },
+        py::arg("data_home") = py::none(), py::arg("subset") = "all", py::arg("shuffle") = false, py::arg("random_state") = 0,
+        py::arg("download_if_missing") = true, py::arg("return_X_y") = false, py::arg("n_retries") = 3, py::arg("delay") = 1.0);
+    const auto load_lfw_images = [](const std::vector<std::string>& paths, py::object slice_spec, py::object resize,
+                                    bool color) {
+        int height_start = 70;
+        int height_stop = 195;
+        int width_start = 78;
+        int width_stop = 172;
+        int height_step = 1;
+        int width_step = 1;
+        if (!slice_spec.is_none()) {
+            const py::tuple parts = slice_spec.cast<py::tuple>();
+            const auto read_slice = [](py::handle part, int& start, int& stop, int& step) {
+                const py::object slice_start = part.attr("start");
+                const py::object slice_stop = part.attr("stop");
+                const py::object slice_step = part.attr("step");
+                if (!slice_start.is_none()) {
+                    start = slice_start.cast<int>();
+                }
+                if (!slice_stop.is_none()) {
+                    stop = slice_stop.cast<int>();
+                }
+                if (!slice_step.is_none()) {
+                    step = slice_step.cast<int>();
+                }
+            };
+            read_slice(parts[0], height_start, height_stop, height_step);
+            read_slice(parts[1], width_start, width_stop, width_step);
+        }
+        int height = (height_stop - height_start) / height_step;
+        int width = (width_stop - width_start) / width_step;
+        if (!resize.is_none()) {
+            const double scale = resize.cast<double>();
+            height = static_cast<int>(scale * static_cast<double>(height));
+            width = static_cast<int>(scale * static_cast<double>(width));
+        }
+        py::module_ image_module = py::module_::import("PIL.Image");
+        py::module_ numpy = py::module_::import("numpy");
+        py::object faces = color ? numpy.attr("zeros")(py::make_tuple(paths.size(), height, width, 3), py::dtype("float32"))
+                                 : numpy.attr("zeros")(py::make_tuple(paths.size(), height, width), py::dtype("float32"));
+        for (size_t index = 0; index < paths.size(); ++index) {
+            py::object opened = image_module.attr("open")(paths[index]);
+            py::object cropped = opened.attr("crop")(py::make_tuple(width_start, height_start, width_stop, height_stop));
+            opened.attr("close")();
+            py::object decoded = cropped;
+            if (!resize.is_none()) {
+                decoded = cropped.attr("resize")(py::make_tuple(width, height));
+            }
+            py::object face = numpy.attr("asarray")(decoded, py::arg("dtype") = numpy.attr("float32"));
+            face = face.attr("__itruediv__")(255.0);
+            if (!color) {
+                face = face.attr("mean")(py::arg("axis") = 2);
+            }
+            faces.attr("__setitem__")(index, face);
+        }
+        return faces;
+    };
+    datasets_module.def(
+        "fetch_lfw_people",
+        [load_lfw_images](py::object data_home, bool funneled, py::object resize, int min_faces_per_person, bool color,
+                         py::object slice_spec, bool download_if_missing, bool return_X_y, int n_retries,
+                         double delay) -> py::object {
+            const std::string home = data_home.is_none() ? std::string() : data_home.cast<std::string>();
+            auto people = ingenuityml::datasets::fetch_lfw_people(data_home.is_none() ? nullptr : &home, funneled,
+                                                                  min_faces_per_person, download_if_missing, n_retries, delay);
+            py::object images = load_lfw_images(people.paths, slice_spec, resize, color);
+            py::object data = images.attr("reshape")(py::make_tuple(people.paths.size(), -1));
+            py::array_t<int> target(static_cast<py::ssize_t>(people.target.size()));
+            std::copy(people.target.begin(), people.target.end(), target.mutable_data());
+            if (return_X_y) {
+                return py::make_tuple(data, target);
+            }
+            py::dict result;
+            result["data"] = data;
+            result["images"] = images;
+            result["target"] = target;
+            result["target_names"] = people.target_names;
+            return result;
+        },
+        py::arg("data_home") = py::none(), py::arg("funneled") = true, py::arg("resize") = 0.5,
+        py::arg("min_faces_per_person") = 0, py::arg("color") = false, py::arg("slice_") = py::none(),
+        py::arg("download_if_missing") = true, py::arg("return_X_y") = false, py::arg("n_retries") = 3,
+        py::arg("delay") = 1.0);
+    datasets_module.def(
+        "fetch_lfw_pairs",
+        [load_lfw_images](py::object data_home, const std::string& subset, bool funneled, py::object resize, bool color,
+                         py::object slice_spec, bool download_if_missing, int n_retries, double delay) {
+            const std::string home = data_home.is_none() ? std::string() : data_home.cast<std::string>();
+            auto pairs = ingenuityml::datasets::fetch_lfw_pairs(data_home.is_none() ? nullptr : &home, subset, funneled,
+                                                                download_if_missing, n_retries, delay);
+            py::object flat = load_lfw_images(pairs.paths, slice_spec, resize, color);
+            const py::ssize_t n_pairs = static_cast<py::ssize_t>(pairs.paths.size() / 2);
+            py::tuple shape = flat.attr("shape").cast<py::tuple>();
+            py::list pair_shape;
+            pair_shape.append(n_pairs);
+            pair_shape.append(2);
+            for (py::ssize_t axis = 1; axis < shape.size(); ++axis) {
+                pair_shape.append(shape[axis]);
+            }
+            py::object images = flat.attr("reshape")(py::tuple(pair_shape));
+            py::object data = images.attr("reshape")(py::make_tuple(n_pairs, -1));
+            py::array_t<int> target(static_cast<py::ssize_t>(pairs.target.size()));
+            std::copy(pairs.target.begin(), pairs.target.end(), target.mutable_data());
+            py::dict result;
+            result["data"] = data;
+            result["pairs"] = images;
+            result["target"] = target;
+            result["target_names"] = pairs.target_names;
+            return result;
+        },
+        py::arg("data_home") = py::none(), py::arg("subset") = "train", py::arg("funneled") = true, py::arg("resize") = 0.5,
+        py::arg("color") = false, py::arg("slice_") = py::none(), py::arg("download_if_missing") = true,
+        py::arg("n_retries") = 3, py::arg("delay") = 1.0);
+    datasets_module.def(
+        "fetch_openml",
+        [](py::object name, py::object version, py::object data_id, py::object data_home, py::object target_column, bool cache,
+           bool return_X_y, py::object as_frame, int n_retries, double delay, const std::string& parser,
+           py::object read_csv_kwargs) -> py::object {
+            (void)read_csv_kwargs;
+            if (py::isinstance<py::str>(as_frame)) {
+                if (as_frame.cast<std::string>() != "auto") {
+                    throw std::invalid_argument("as_frame must be a bool or 'auto'");
+                }
+            } else if (as_frame.cast<bool>()) {
+                throw std::invalid_argument("as_frame=True requires pandas. Use as_frame=False and parser='liac-arff'.");
+            }
+            if (parser == "pandas") {
+                throw std::invalid_argument("parser='pandas' requires pandas. Use parser='liac-arff'.");
+            }
+            if (parser != "auto" && parser != "liac-arff") {
+                throw std::invalid_argument("parser must be 'auto', 'pandas', or 'liac-arff'");
+            }
+            struct CacheGuard {
+                std::filesystem::path path;
+                bool active = false;
+                ~CacheGuard() {
+                    if (active) {
+                        std::error_code error;
+                        std::filesystem::remove_all(path, error);
+                    }
+                }
+            } guard;
+            std::string folder;
+            if (cache) {
+                const std::string home = data_home.is_none() ? ingenuityml::datasets::get_data_home(nullptr)
+                                                             : data_home.cast<std::string>();
+                folder = (std::filesystem::path(home) / "openml").string();
+            } else {
+                guard.path = std::filesystem::temp_directory_path() / "ingenuityml-openml-cache";
+                guard.active = true;
+                folder = guard.path.string();
+            }
+            const auto text_of = [](py::handle value) { return py::str(value).cast<std::string>(); };
+            const auto load_json = [&](const std::string& url, const std::string& filename) {
+                const std::string path =
+                    ingenuityml::datasets::fetch_file(url, &folder, &filename, nullptr, n_retries, delay);
+                std::ifstream input(path, std::ios::binary);
+                if (!input) {
+                    throw std::runtime_error("could not read " + path);
+                }
+                std::ostringstream buffer;
+                buffer << input.rdbuf();
+                std::string body = buffer.str();
+                if (body.size() >= 2 && static_cast<unsigned char>(body[0]) == 0x1f &&
+                    static_cast<unsigned char>(body[1]) == 0x8b) {
+                    body = py::module_::import("gzip").attr("decompress")(py::bytes(body)).cast<std::string>();
+                }
+                return py::module_::import("json").attr("loads")(body);
+            };
+            const auto read_body = [&](const std::string& url, const std::string& filename) {
+                const std::string path =
+                    ingenuityml::datasets::fetch_file(url, &folder, &filename, nullptr, n_retries, delay);
+                std::ifstream input(path, std::ios::binary);
+                if (!input) {
+                    throw std::runtime_error("could not read " + path);
+                }
+                std::ostringstream buffer;
+                buffer << input.rdbuf();
+                std::string body = buffer.str();
+                if (body.size() >= 2 && static_cast<unsigned char>(body[0]) == 0x1f &&
+                    static_cast<unsigned char>(body[1]) == 0x8b) {
+                    body = py::module_::import("gzip").attr("decompress")(py::bytes(body)).cast<std::string>();
+                }
+                return body;
+            };
+            int id = -1;
+            if (!name.is_none()) {
+                if (!data_id.is_none()) {
+                    throw std::invalid_argument("Dataset data_id and name were both passed, but only one may be specified");
+                }
+                const std::string dataset_name = py::str(name).attr("lower")().cast<std::string>();
+                const std::string version_text = text_of(version);
+                std::string url = "https://www.openml.org/api/v1/json/data/list/data_name/" + dataset_name + "/limit/2";
+                std::string filename = "list_" + dataset_name + "_" + version_text + ".json";
+                if (version_text == "active") {
+                    url += "/status/active/";
+                } else {
+                    url += "/data_version/" + version_text;
+                }
+                py::object payload;
+                try {
+                    payload = load_json(url, filename);
+                } catch (const std::runtime_error&) {
+                    if (version_text == "active") {
+                        throw;
+                    }
+                    payload = load_json(url + "/status/deactivated", filename + ".deactivated.json");
+                }
+                py::object datasets = payload["data"]["dataset"];
+                py::object first = py::isinstance<py::list>(datasets) ? datasets[py::int_(0)] : datasets;
+                id = std::stoi(text_of(first["did"]));
+            } else if (!data_id.is_none()) {
+                if (text_of(version) != "active") {
+                    throw std::invalid_argument("Dataset data_id and version were both passed, but only one may be specified");
+                }
+                id = data_id.cast<int>();
+            } else {
+                throw std::invalid_argument("Neither name nor data_id are provided. Please provide name or data_id.");
+            }
+            const py::object description =
+                load_json("https://www.openml.org/api/v1/json/data/" + std::to_string(id), "data_" + std::to_string(id) + ".json")["data_set_description"];
+            py::object feature_list =
+                load_json("https://www.openml.org/api/v1/json/data/features/" + std::to_string(id),
+                          "features_" + std::to_string(id) + ".json")["data_features"]["feature"];
+            if (!py::isinstance<py::list>(feature_list)) {
+                py::list single;
+                single.append(feature_list);
+                feature_list = std::move(single);
+            }
+            struct Column {
+                std::string name;
+                int index = 0;
+                std::string data_type;
+                bool is_target = false;
+                bool is_ignore = false;
+                bool is_row_identifier = false;
+                int missing = 0;
+            };
+            std::vector<Column> columns;
+            for (py::handle feature : feature_list) {
+                Column column;
+                column.name = text_of(feature["name"]);
+                column.index = std::stoi(text_of(feature["index"]));
+                column.data_type = text_of(feature["data_type"]);
+                column.is_target = text_of(feature["is_target"]) == "true";
+                column.is_ignore = text_of(feature["is_ignore"]) == "true";
+                column.is_row_identifier = text_of(feature["is_row_identifier"]) == "true";
+                column.missing = std::stoi(text_of(feature["number_of_missing_values"]));
+                columns.push_back(std::move(column));
+            }
+            std::vector<std::string> target_names;
+            if (target_column.is_none()) {
+                target_names.clear();
+            } else if (py::isinstance<py::str>(target_column) && text_of(target_column) == "default-target") {
+                for (const Column& column : columns) {
+                    if (column.is_target) {
+                        target_names.push_back(column.name);
+                    }
+                }
+            } else if (py::isinstance<py::str>(target_column)) {
+                target_names.push_back(text_of(target_column));
+            } else {
+                target_names = target_column.cast<std::vector<std::string>>();
+            }
+            std::vector<std::string> feature_names;
+            std::vector<int> feature_indices;
+            std::vector<int> target_indices;
+            for (const std::string& target_name : target_names) {
+                const auto found = std::find_if(columns.begin(), columns.end(), [&](const Column& column) {
+                    return column.name == target_name;
+                });
+                if (found == columns.end()) {
+                    throw std::invalid_argument("Could not find target_column='" + target_name + "'");
+                }
+                if (found->missing > 0) {
+                    throw std::invalid_argument("Target column '" + target_name + "' has " + std::to_string(found->missing) +
+                                                " missing values. Missing values are not supported for target columns.");
+                }
+                target_indices.push_back(found->index);
+            }
+            for (const Column& column : columns) {
+                if (std::find(target_names.begin(), target_names.end(), column.name) != target_names.end() || column.is_ignore ||
+                    column.is_row_identifier) {
+                    continue;
+                }
+                if (column.data_type == "string") {
+                    throw std::invalid_argument(
+                        "STRING attributes are not supported for array representation. Try as_frame=True");
+                }
+                feature_names.push_back(column.name);
+                feature_indices.push_back(column.index);
+            }
+            const std::string arff_url = text_of(description["url"]);
+            const std::string checksum = text_of(description["md5_checksum"]);
+            const std::string arff = read_body(arff_url, "dataset_" + std::to_string(id) + ".arff");
+            const std::string actual =
+                py::module_::import("hashlib").attr("md5")(py::bytes(arff)).attr("hexdigest")().cast<std::string>();
+            if (actual != checksum) {
+                throw std::invalid_argument("The md5 checksum of the OpenML file does not match the dataset description");
+            }
+            const auto parsed = ingenuityml::datasets::load_openml_arff(arff, feature_indices, target_indices, feature_names,
+                                                                         target_names);
+            py::object target = py::none();
+            if (parsed.n_targets > 0 && parsed.target_nominal) {
+                py::module_ numpy = py::module_::import("numpy");
+                if (parsed.n_targets == 1) {
+                    py::object labels = numpy.attr("empty")(static_cast<py::ssize_t>(parsed.target_labels.size()), py::dtype("O"));
+                    for (size_t index = 0; index < parsed.target_labels.size(); ++index) {
+                        labels.attr("__setitem__")(index, parsed.target_labels[index]);
+                    }
+                    target = std::move(labels);
+                } else {
+                    const py::ssize_t rows = static_cast<py::ssize_t>(parsed.target_labels.size() / parsed.n_targets);
+                    py::object labels = numpy.attr("empty")(py::make_tuple(rows, parsed.n_targets), py::dtype("O"));
+                    for (size_t index = 0; index < parsed.target_labels.size(); ++index) {
+                        const py::ssize_t row = static_cast<py::ssize_t>(index / parsed.n_targets);
+                        const py::ssize_t column = static_cast<py::ssize_t>(index % parsed.n_targets);
+                        labels.attr("__setitem__")(py::make_tuple(row, column), parsed.target_labels[index]);
+                    }
+                    target = std::move(labels);
+                }
+            } else if (parsed.n_targets == 1) {
+                Eigen::VectorXd values = parsed.target_numeric.col(0);
+                target = py::cast(values);
+            } else if (parsed.n_targets > 1) {
+                target = py::cast(parsed.target_numeric);
+            }
+            if (return_X_y) {
+                return py::make_tuple(parsed.data, target);
+            }
+            py::dict categories;
+            for (const auto& entry : parsed.categories) {
+                categories[py::str(entry.first)] = entry.second;
+            }
+            std::string summary;
+            if (description.contains("description")) {
+                summary = text_of(description["description"]);
+            }
+            py::dict result;
+            result["data"] = parsed.data;
+            result["target"] = target;
+            result["feature_names"] = parsed.feature_names;
+            result["target_names"] = parsed.target_names;
+            result["categories"] = categories;
+            result["details"] = description;
+            result["frame"] = py::none();
+            result["url"] = "https://www.openml.org/d/" + std::to_string(id);
+            result["DESCR"] = summary + "\n\nDownloaded from openml.org.";
+            return result;
+        },
+        py::arg("name") = py::none(), py::kw_only(), py::arg("version") = "active", py::arg("data_id") = py::none(),
+        py::arg("data_home") = py::none(), py::arg("target_column") = "default-target", py::arg("cache") = true,
+        py::arg("return_X_y") = false, py::arg("as_frame") = "auto", py::arg("n_retries") = 3, py::arg("delay") = 1.0,
+        py::arg("parser") = "auto", py::arg("read_csv_kwargs") = py::none());
+    datasets_module.def("clear_data_home", [](py::object data_home) {
+        if (data_home.is_none()) {
+            ingenuityml::datasets::clear_data_home(nullptr);
+            return;
+        }
+        const std::string path = data_home.cast<std::string>();
+        ingenuityml::datasets::clear_data_home(&path);
+    }, py::arg("data_home") = py::none());
+    datasets_module.def("load_files", [](const std::string& container_path, py::object description, py::object categories,
+                                         bool load_content, bool shuffle, py::object encoding, const std::string& decode_error,
+                                         int random_state, py::object allowed_extensions) {
+        const std::string description_text = description.is_none() ? std::string() : description.cast<std::string>();
+        const std::vector<std::string> category_list =
+            categories.is_none() ? std::vector<std::string>() : categories.cast<std::vector<std::string>>();
+        const std::vector<std::string> extensions = allowed_extensions.is_none()
+                                                        ? std::vector<std::string>()
+                                                        : allowed_extensions.cast<std::vector<std::string>>();
+        auto loaded = ingenuityml::datasets::load_files(
+            container_path, description.is_none() ? nullptr : &description_text,
+            categories.is_none() ? nullptr : &category_list, load_content, shuffle, random_state,
+            allowed_extensions.is_none() ? nullptr : &extensions);
+        py::dict result;
+        result["filenames"] = loaded.filenames;
+        result["target_names"] = loaded.target_names;
+        result["target"] = loaded.target;
+        result["DESCR"] = description.is_none() ? py::object(py::none()) : py::cast(loaded.description);
+        if (loaded.has_data) {
+            py::list data;
+            for (const std::string& bytes : loaded.data) {
+                py::bytes raw(bytes);
+                if (encoding.is_none()) {
+                    data.append(raw);
+                } else {
+                    data.append(raw.attr("decode")(encoding, decode_error));
+                }
+            }
+            result["data"] = data;
+        }
+        return result;
+    }, py::arg("container_path"), py::arg("description") = py::none(), py::arg("categories") = py::none(),
+       py::arg("load_content") = true, py::arg("shuffle") = true, py::arg("encoding") = py::none(),
+       py::arg("decode_error") = "strict", py::arg("random_state") = 0, py::arg("allowed_extensions") = py::none());
+    auto load_sample_bundle = []() {
+        const std::filesystem::path root = std::filesystem::path(INGENUITYML_SOURCE_DIR) / "data" / "images";
+        std::ifstream description_file(root / "README.txt");
+        std::stringstream description;
+        description << description_file.rdbuf();
+        std::vector<std::filesystem::path> paths;
+        for (const auto& entry : std::filesystem::directory_iterator(root)) {
+            if (entry.is_regular_file() && entry.path().extension() == ".jpg") {
+                paths.push_back(entry.path());
+            }
+        }
+        std::sort(paths.begin(), paths.end());
+        py::module_ pil = py::module_::import("PIL.Image");
+        py::module_ numpy = py::module_::import("numpy");
+        py::list images;
+        py::list filenames;
+        for (const std::filesystem::path& path : paths) {
+            py::object handle = pil.attr("open")(path.string());
+            images.append(numpy.attr("asarray")(handle));
+            handle.attr("close")();
+            filenames.append(path.string());
+        }
+        py::dict result;
+        result["images"] = images;
+        result["filenames"] = filenames;
+        result["DESCR"] = description.str();
+        return result;
+    };
+    datasets_module.def("load_sample_images", [=]() { return load_sample_bundle(); });
+    datasets_module.def("load_sample_image", [=](const std::string& image_name) {
+        if (image_name != "china.jpg" && image_name != "flower.jpg") {
+            throw py::value_error("image_name must be 'china.jpg' or 'flower.jpg'");
+        }
+        py::dict bundle = load_sample_bundle();
+        py::list filenames = bundle["filenames"];
+        py::list images = bundle["images"];
+        for (py::ssize_t index = 0; index < filenames.size(); ++index) {
+            const std::string filename = filenames[index].cast<std::string>();
+            if (filename.size() >= image_name.size() &&
+                filename.compare(filename.size() - image_name.size(), image_name.size(), image_name) == 0) {
+                return images[index].cast<py::object>();
+            }
+        }
+        throw py::attribute_error("Cannot find sample image: " + image_name);
+    }, py::arg("image_name"));
+    datasets_module.def("make_sparse_coded_signal", [](int n_samples, int n_components, int n_features,
+                                                       int n_nonzero_coefs, int random_state) {
+        auto result = ingenuityml::datasets::make_sparse_coded_signal(n_samples, n_components, n_features,
+                                                                      n_nonzero_coefs, random_state);
+        return py::make_tuple(std::get<0>(result), std::get<1>(result), std::get<2>(result));
+    }, py::arg("n_samples"), py::arg("n_components"), py::arg("n_features"), py::arg("n_nonzero_coefs"),
+       py::arg("random_state") = 0);
+
     // Random module
     py::module_ random_module = m.def_submodule("random", "Random number generation");
     
@@ -145,6 +1209,26 @@ PYBIND11_MODULE(ingenuityml, m) {
     // Linear models module
     py::module_ linear_module = m.def_submodule("linear_model", "Linear models");
     
+    py::class_<ingenuityml::linear_model::SGDOneClassSVM, ingenuityml::Estimator>(linear_module, "SGDOneClassSVM")
+        .def(py::init([](double nu, bool fit_intercept, int max_iter, py::object tol, bool shuffle, py::object random_state,
+                         const std::string& learning_rate, double eta0, double power_t) {
+                 bool use_tol = !tol.is_none();
+                 double tolerance = use_tol ? tol.cast<double>() : 0.0;
+                 int seed = random_state.is_none() ? -1 : random_state.cast<int>();
+                 return ingenuityml::linear_model::SGDOneClassSVM(nu, fit_intercept, max_iter, tolerance, use_tol, shuffle,
+                                                                  seed, learning_rate, eta0, power_t);
+             }),
+             py::arg("nu") = 0.5, py::arg("fit_intercept") = true, py::arg("max_iter") = 1000, py::arg("tol") = 1e-3,
+             py::arg("shuffle") = true, py::arg("random_state") = py::none(), py::arg("learning_rate") = "optimal",
+             py::arg("eta0") = 0.01, py::arg("power_t") = 0.5)
+        .def("fit", &ingenuityml::linear_model::SGDOneClassSVM::fit, py::arg("X"), py::arg("y") = ingenuityml::VectorXd())
+        .def("predict", &ingenuityml::linear_model::SGDOneClassSVM::predict)
+        .def("decision_function", &ingenuityml::linear_model::SGDOneClassSVM::decision_function)
+        .def("coef", &ingenuityml::linear_model::SGDOneClassSVM::coef)
+        .def("offset", &ingenuityml::linear_model::SGDOneClassSVM::offset)
+        .def("n_iter", &ingenuityml::linear_model::SGDOneClassSVM::n_iter)
+        .def("is_fitted", &ingenuityml::linear_model::SGDOneClassSVM::is_fitted);
+
     py::class_<ingenuityml::linear_model::LinearRegression, ingenuityml::Estimator, ingenuityml::Regressor>(linear_module, "LinearRegression")
         .def(py::init<bool, bool, int>(), py::arg("fit_intercept") = true, py::arg("copy_X") = true, py::arg("n_jobs") = 1)
         .def("fit", &ingenuityml::linear_model::LinearRegression::fit)
@@ -170,7 +1254,9 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("load_from_file", &ingenuityml::linear_model::Ridge::load_from_file);
     
     py::class_<ingenuityml::linear_model::Lasso, ingenuityml::Estimator, ingenuityml::Regressor>(linear_module, "Lasso")
-        .def(py::init<double, bool, bool, int>(), py::arg("alpha") = 1.0, py::arg("fit_intercept") = true, py::arg("copy_X") = true, py::arg("n_jobs") = 1)
+        .def(py::init<double, bool, bool, int, int, double>(),
+             py::arg("alpha") = 1.0, py::arg("fit_intercept") = true, py::arg("copy_X") = true,
+             py::arg("n_jobs") = 1, py::arg("max_iter") = 1000, py::arg("tol") = 1e-4)
         .def("fit", &ingenuityml::linear_model::Lasso::fit)
         .def("predict", &ingenuityml::linear_model::Lasso::predict)
         .def("get_params", &ingenuityml::linear_model::Lasso::get_params)
@@ -579,38 +1665,38 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def(py::init<double, bool, int, double>(),
              py::arg("alpha") = 1.0, py::arg("fit_intercept") = true,
              py::arg("max_iter") = 1000, py::arg("tol") = 1e-4)
-        .def("fit", &ingenuityml::linear_model::MultiTaskLasso::fit)
-        .def("predict", &ingenuityml::linear_model::MultiTaskLasso::predict)
+        .def("fit", &ingenuityml::linear_model::MultiTaskLasso::fit_tasks)
+        .def("predict", &ingenuityml::linear_model::MultiTaskLasso::predict_tasks)
         .def("get_params", &ingenuityml::linear_model::MultiTaskLasso::get_params)
         .def("set_params", &ingenuityml::linear_model::MultiTaskLasso::set_params)
         .def("is_fitted", &ingenuityml::linear_model::MultiTaskLasso::is_fitted)
-        .def("coef", &ingenuityml::linear_model::MultiTaskLasso::coef)
-        .def("intercept", &ingenuityml::linear_model::MultiTaskLasso::intercept);
+        .def("coef", [](const ingenuityml::linear_model::MultiTaskLasso& self) { return self.coef(); })
+        .def("intercept", [](const ingenuityml::linear_model::MultiTaskLasso& self) { return self.intercept(); });
 
     py::class_<ingenuityml::linear_model::MultiTaskLassoCV, ingenuityml::Estimator, ingenuityml::Regressor>(linear_module, "MultiTaskLassoCV")
         .def(py::init<const std::vector<double>&, int, bool, int, double>(),
              py::arg("alphas") = std::vector<double>{0.1, 1.0, 10.0}, py::arg("cv") = 5,
              py::arg("fit_intercept") = true, py::arg("max_iter") = 1000, py::arg("tol") = 1e-4)
-        .def("fit", &ingenuityml::linear_model::MultiTaskLassoCV::fit)
-        .def("predict", &ingenuityml::linear_model::MultiTaskLassoCV::predict)
+        .def("fit", &ingenuityml::linear_model::MultiTaskLassoCV::fit_tasks)
+        .def("predict", &ingenuityml::linear_model::MultiTaskLassoCV::predict_tasks)
         .def("get_params", &ingenuityml::linear_model::MultiTaskLassoCV::get_params)
         .def("set_params", &ingenuityml::linear_model::MultiTaskLassoCV::set_params)
         .def("is_fitted", &ingenuityml::linear_model::MultiTaskLassoCV::is_fitted)
         .def("best_alpha", &ingenuityml::linear_model::MultiTaskLassoCV::best_alpha)
-        .def("coef", &ingenuityml::linear_model::MultiTaskLassoCV::coef)
-        .def("intercept", &ingenuityml::linear_model::MultiTaskLassoCV::intercept);
+        .def("coef", [](const ingenuityml::linear_model::MultiTaskLassoCV& self) { return self.coef(); })
+        .def("intercept", [](const ingenuityml::linear_model::MultiTaskLassoCV& self) { return self.intercept(); });
 
     py::class_<ingenuityml::linear_model::MultiTaskElasticNet, ingenuityml::Estimator, ingenuityml::Regressor>(linear_module, "MultiTaskElasticNet")
         .def(py::init<double, double, bool, int, double>(),
              py::arg("alpha") = 1.0, py::arg("l1_ratio") = 0.5, py::arg("fit_intercept") = true,
              py::arg("max_iter") = 1000, py::arg("tol") = 1e-4)
-        .def("fit", &ingenuityml::linear_model::MultiTaskElasticNet::fit)
-        .def("predict", &ingenuityml::linear_model::MultiTaskElasticNet::predict)
+        .def("fit", &ingenuityml::linear_model::MultiTaskElasticNet::fit_tasks)
+        .def("predict", &ingenuityml::linear_model::MultiTaskElasticNet::predict_tasks)
         .def("get_params", &ingenuityml::linear_model::MultiTaskElasticNet::get_params)
         .def("set_params", &ingenuityml::linear_model::MultiTaskElasticNet::set_params)
         .def("is_fitted", &ingenuityml::linear_model::MultiTaskElasticNet::is_fitted)
-        .def("coef", &ingenuityml::linear_model::MultiTaskElasticNet::coef)
-        .def("intercept", &ingenuityml::linear_model::MultiTaskElasticNet::intercept);
+        .def("coef", [](const ingenuityml::linear_model::MultiTaskElasticNet& self) { return self.coef(); })
+        .def("intercept", [](const ingenuityml::linear_model::MultiTaskElasticNet& self) { return self.intercept(); });
 
     py::class_<ingenuityml::linear_model::MultiTaskElasticNetCV, ingenuityml::Estimator, ingenuityml::Regressor>(linear_module, "MultiTaskElasticNetCV")
         .def(py::init<const std::vector<double>&, const std::vector<double>&, int, bool, int, double>(),
@@ -618,15 +1704,15 @@ PYBIND11_MODULE(ingenuityml, m) {
              py::arg("l1_ratios") = std::vector<double>{0.1, 0.5, 0.9},
              py::arg("cv") = 5, py::arg("fit_intercept") = true,
              py::arg("max_iter") = 1000, py::arg("tol") = 1e-4)
-        .def("fit", &ingenuityml::linear_model::MultiTaskElasticNetCV::fit)
-        .def("predict", &ingenuityml::linear_model::MultiTaskElasticNetCV::predict)
+        .def("fit", &ingenuityml::linear_model::MultiTaskElasticNetCV::fit_tasks)
+        .def("predict", &ingenuityml::linear_model::MultiTaskElasticNetCV::predict_tasks)
         .def("get_params", &ingenuityml::linear_model::MultiTaskElasticNetCV::get_params)
         .def("set_params", &ingenuityml::linear_model::MultiTaskElasticNetCV::set_params)
         .def("is_fitted", &ingenuityml::linear_model::MultiTaskElasticNetCV::is_fitted)
         .def("best_alpha", &ingenuityml::linear_model::MultiTaskElasticNetCV::best_alpha)
         .def("best_l1_ratio", &ingenuityml::linear_model::MultiTaskElasticNetCV::best_l1_ratio)
-        .def("coef", &ingenuityml::linear_model::MultiTaskElasticNetCV::coef)
-        .def("intercept", &ingenuityml::linear_model::MultiTaskElasticNetCV::intercept);
+        .def("coef", [](const ingenuityml::linear_model::MultiTaskElasticNetCV& self) { return self.coef(); })
+        .def("intercept", [](const ingenuityml::linear_model::MultiTaskElasticNetCV& self) { return self.intercept(); });
     
     // Neighbors module
     py::module_ neighbors_module = m.def_submodule("neighbors", "Nearest neighbors");
@@ -645,6 +1731,21 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("save", &ingenuityml::neighbors::KNeighborsClassifier::save)
         .def("load", &ingenuityml::neighbors::KNeighborsClassifier::load);
     
+    py::class_<ingenuityml::neighbors::NeighborhoodComponentsAnalysis, ingenuityml::Estimator, ingenuityml::Transformer>(
+        neighbors_module, "NeighborhoodComponentsAnalysis")
+        .def(py::init([](py::object n_components, const std::string& init, int max_iter, double tol) {
+                 int components = n_components.is_none() ? -1 : n_components.cast<int>();
+                 return ingenuityml::neighbors::NeighborhoodComponentsAnalysis(components, init, max_iter, tol);
+             }),
+             py::arg("n_components") = py::none(), py::arg("init") = "auto", py::arg("max_iter") = 50,
+             py::arg("tol") = 1e-5)
+        .def("fit", &ingenuityml::neighbors::NeighborhoodComponentsAnalysis::fit, py::arg("X"), py::arg("y"))
+        .def("transform", &ingenuityml::neighbors::NeighborhoodComponentsAnalysis::transform)
+        .def("fit_transform", &ingenuityml::neighbors::NeighborhoodComponentsAnalysis::fit_transform, py::arg("X"), py::arg("y"))
+        .def("components", &ingenuityml::neighbors::NeighborhoodComponentsAnalysis::components)
+        .def("n_iter", &ingenuityml::neighbors::NeighborhoodComponentsAnalysis::n_iter)
+        .def("is_fitted", &ingenuityml::neighbors::NeighborhoodComponentsAnalysis::is_fitted);
+
     py::class_<ingenuityml::neighbors::KNeighborsRegressor, ingenuityml::Estimator, ingenuityml::Regressor>(neighbors_module, "KNeighborsRegressor")
         .def(py::init<int, std::string, std::string, std::string, double, int>(),
              py::arg("n_neighbors") = 5, py::arg("weights") = "uniform", py::arg("algorithm") = "auto",
@@ -771,10 +1872,11 @@ PYBIND11_MODULE(ingenuityml, m) {
     py::module_ tree_module = m.def_submodule("tree", "Decision trees");
     
     py::class_<ingenuityml::tree::DecisionTreeClassifier, ingenuityml::Estimator, ingenuityml::Classifier>(tree_module, "DecisionTreeClassifier")
-        .def(py::init<std::string, int, int, int, double>(),
+        .def(py::init<std::string, int, int, int, double, int, int>(),
              py::arg("criterion") = "gini", py::arg("max_depth") = -1, py::arg("min_samples_split") = 2,
-             py::arg("min_samples_leaf") = 1, py::arg("min_impurity_decrease") = 0.0)
-        .def("fit", &ingenuityml::tree::DecisionTreeClassifier::fit)
+             py::arg("min_samples_leaf") = 1, py::arg("min_impurity_decrease") = 0.0,
+             py::arg("random_state") = -1, py::arg("max_features") = -1)
+        .def("fit", static_cast<ingenuityml::Estimator& (ingenuityml::tree::DecisionTreeClassifier::*)(const ingenuityml::MatrixXd&, const ingenuityml::VectorXd&)>(&ingenuityml::tree::DecisionTreeClassifier::fit))
         .def("predict", &ingenuityml::tree::DecisionTreeClassifier::predict_classes)
         .def("predict_proba", &ingenuityml::tree::DecisionTreeClassifier::predict_proba)
         .def("decision_function", &ingenuityml::tree::DecisionTreeClassifier::decision_function)
@@ -785,10 +1887,11 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("load", &ingenuityml::tree::DecisionTreeClassifier::load);
     
     py::class_<ingenuityml::tree::DecisionTreeRegressor, ingenuityml::Estimator, ingenuityml::Regressor>(tree_module, "DecisionTreeRegressor")
-        .def(py::init<std::string, int, int, int, double>(),
+        .def(py::init<std::string, int, int, int, double, int, int>(),
              py::arg("criterion") = "mse", py::arg("max_depth") = -1, py::arg("min_samples_split") = 2,
-             py::arg("min_samples_leaf") = 1, py::arg("min_impurity_decrease") = 0.0)
-        .def("fit", &ingenuityml::tree::DecisionTreeRegressor::fit)
+             py::arg("min_samples_leaf") = 1, py::arg("min_impurity_decrease") = 0.0,
+             py::arg("random_state") = -1, py::arg("max_features") = -1)
+        .def("fit", static_cast<ingenuityml::Estimator& (ingenuityml::tree::DecisionTreeRegressor::*)(const ingenuityml::MatrixXd&, const ingenuityml::VectorXd&)>(&ingenuityml::tree::DecisionTreeRegressor::fit))
         .def("predict", &ingenuityml::tree::DecisionTreeRegressor::predict)
         .def("get_params", &ingenuityml::tree::DecisionTreeRegressor::get_params)
         .def("set_params", &ingenuityml::tree::DecisionTreeRegressor::set_params)
@@ -853,7 +1956,158 @@ PYBIND11_MODULE(ingenuityml, m) {
     metrics_module.def("completeness_score", &ingenuityml::metrics::completeness_score);
     metrics_module.def("v_measure_score", &ingenuityml::metrics::v_measure_score);
     metrics_module.def("fowlkes_mallows_score", &ingenuityml::metrics::fowlkes_mallows_score);
+    metrics_module.def("roc_curve", &ingenuityml::metrics::roc_curve,
+                       py::arg("y_true"), py::arg("y_score"), py::arg("pos_label") = 1,
+                       py::arg("drop_intermediate") = true);
+    metrics_module.def("precision_recall_curve", &ingenuityml::metrics::precision_recall_curve,
+                       py::arg("y_true"), py::arg("y_score"), py::arg("pos_label") = 1,
+                       py::arg("drop_intermediate") = false);
+    metrics_module.def("auc", &ingenuityml::metrics::auc);
+    py::class_<ingenuityml::metrics::Scorer>(metrics_module, "Scorer")
+        .def("score", &ingenuityml::metrics::Scorer::score)
+        .def("__call__", &ingenuityml::metrics::Scorer::score)
+        .def_property_readonly("greater_is_better", &ingenuityml::metrics::Scorer::greater_is_better);
+    metrics_module.def("make_scorer", &ingenuityml::metrics::make_scorer,
+                       py::arg("name"), py::arg("greater_is_better") = true);
+    metrics_module.def("euclidean_distances", &ingenuityml::metrics::euclidean_distances);
+    metrics_module.def("cosine_similarity", &ingenuityml::metrics::cosine_similarity);
     
+    py::module_ text_module = m.def_submodule("feature_extraction", "Text and dict feature extraction");
+    text_module.def("murmurhash3_32", &ingenuityml::feature_extraction::murmurhash3_bytes_s32,
+                    py::arg("key"), py::arg("seed") = 0);
+
+    py::class_<ingenuityml::feature_extraction::CountVectorizer, ingenuityml::Estimator, ingenuityml::Transformer>(text_module, "CountVectorizer")
+        .def(py::init<bool, bool, int, int>(), py::arg("lowercase") = true, py::arg("binary") = false,
+             py::arg("min_n") = 1, py::arg("max_n") = 1)
+        .def("fit", [](ingenuityml::feature_extraction::CountVectorizer& self, const std::vector<std::string>& documents) {
+            return self.fit_documents(documents);
+        })
+        .def("transform", &ingenuityml::feature_extraction::CountVectorizer::transform_documents)
+        .def("fit_transform", &ingenuityml::feature_extraction::CountVectorizer::fit_transform_documents)
+        .def("vocabulary", &ingenuityml::feature_extraction::CountVectorizer::vocabulary)
+        .def("is_fitted", &ingenuityml::feature_extraction::CountVectorizer::is_fitted);
+
+    py::class_<ingenuityml::feature_extraction::TfidfTransformer, ingenuityml::Estimator, ingenuityml::Transformer>(text_module, "TfidfTransformer")
+        .def(py::init<bool, bool, bool, bool>(), py::arg("norm_l2") = true, py::arg("use_idf") = true,
+             py::arg("smooth_idf") = true, py::arg("sublinear_tf") = false)
+        .def("fit", &ingenuityml::feature_extraction::TfidfTransformer::fit)
+        .def("transform", &ingenuityml::feature_extraction::TfidfTransformer::transform)
+        .def("fit_transform", &ingenuityml::feature_extraction::TfidfTransformer::fit_transform)
+        .def("idf", &ingenuityml::feature_extraction::TfidfTransformer::idf)
+        .def("is_fitted", &ingenuityml::feature_extraction::TfidfTransformer::is_fitted);
+
+    py::class_<ingenuityml::feature_extraction::TfidfVectorizer, ingenuityml::Estimator, ingenuityml::Transformer>(text_module, "TfidfVectorizer")
+        .def(py::init<bool, bool, int, int, bool, bool, bool, bool>(), py::arg("lowercase") = true, py::arg("binary") = false,
+             py::arg("min_n") = 1, py::arg("max_n") = 1, py::arg("norm_l2") = true, py::arg("use_idf") = true,
+             py::arg("smooth_idf") = true, py::arg("sublinear_tf") = false)
+        .def("fit", [](ingenuityml::feature_extraction::TfidfVectorizer& self, const std::vector<std::string>& documents) {
+            return self.fit_documents(documents);
+        })
+        .def("transform", &ingenuityml::feature_extraction::TfidfVectorizer::transform_documents)
+        .def("fit_transform", &ingenuityml::feature_extraction::TfidfVectorizer::fit_transform_documents)
+        .def("vocabulary", &ingenuityml::feature_extraction::TfidfVectorizer::vocabulary)
+        .def("idf", &ingenuityml::feature_extraction::TfidfVectorizer::idf)
+        .def("is_fitted", &ingenuityml::feature_extraction::TfidfVectorizer::is_fitted);
+
+    py::class_<ingenuityml::feature_extraction::HashingVectorizer, ingenuityml::Estimator, ingenuityml::Transformer>(text_module, "HashingVectorizer")
+        .def(py::init<int, bool, bool, bool, bool, int, int>(), py::arg("n_features") = 1048576, py::arg("lowercase") = true,
+             py::arg("binary") = false, py::arg("alternate_sign") = true, py::arg("norm_l2") = true,
+             py::arg("min_n") = 1, py::arg("max_n") = 1)
+        .def("fit_transform", &ingenuityml::feature_extraction::HashingVectorizer::fit_transform_documents)
+        .def("transform", &ingenuityml::feature_extraction::HashingVectorizer::transform_documents);
+
+    py::class_<ingenuityml::feature_extraction::DictVectorizer, ingenuityml::Estimator, ingenuityml::Transformer>(text_module, "DictVectorizer")
+        .def(py::init<bool>(), py::arg("sort") = true)
+        .def("fit", [](ingenuityml::feature_extraction::DictVectorizer& self, const std::vector<std::map<std::string, double>>& rows) {
+            return self.fit_rows(rows);
+        })
+        .def("transform", &ingenuityml::feature_extraction::DictVectorizer::transform_rows)
+        .def("fit_transform", &ingenuityml::feature_extraction::DictVectorizer::fit_transform_rows)
+        .def("feature_names", &ingenuityml::feature_extraction::DictVectorizer::feature_names);
+
+    py::class_<ingenuityml::feature_extraction::FeatureHasher, ingenuityml::Estimator, ingenuityml::Transformer>(text_module, "FeatureHasher")
+        .def(py::init<int, bool>(), py::arg("n_features") = 1048576, py::arg("alternate_sign") = true)
+        .def("transform", &ingenuityml::feature_extraction::FeatureHasher::transform_rows)
+        .def("fit_transform", [](ingenuityml::feature_extraction::FeatureHasher& self, const std::vector<std::map<std::string, double>>& rows) {
+            self.fit(ingenuityml::MatrixXd(), ingenuityml::VectorXd());
+            return self.transform_rows(rows);
+        });
+
+    py::class_<ingenuityml::feature_extraction::PatchExtractor, ingenuityml::Estimator, ingenuityml::Transformer>(text_module, "PatchExtractor")
+        .def(py::init([](py::object patch_size, py::object max_patches, py::object random_state) {
+                 int patch_height = -1;
+                 int patch_width = -1;
+                 if (!patch_size.is_none()) {
+                     auto size = patch_size.cast<std::vector<int>>();
+                     if (size.size() != 2) {
+                         throw std::invalid_argument("patch_size must be a pair of integers");
+                     }
+                     patch_height = size[0];
+                     patch_width = size[1];
+                 }
+                 bool limit = false;
+                 bool proportion = false;
+                 int maximum = 0;
+                 double fraction = 0.0;
+                 if (!max_patches.is_none()) {
+                     limit = true;
+                     proportion = !py::isinstance<py::int_>(max_patches);
+                     if (proportion) {
+                         fraction = max_patches.cast<double>();
+                     } else {
+                         maximum = max_patches.cast<int>();
+                     }
+                 }
+                 int seed = random_state.is_none() ? -1 : random_state.cast<int>();
+                 return ingenuityml::feature_extraction::PatchExtractor(patch_height, patch_width, limit, proportion,
+                                                                        maximum, fraction, seed);
+             }),
+             py::arg("patch_size") = py::none(), py::arg("max_patches") = py::none(),
+             py::arg("random_state") = py::none())
+        .def("fit", [](ingenuityml::feature_extraction::PatchExtractor& self, py::object, py::object) {
+            self.mark_fitted();
+            return self;
+        })
+        .def("transform", [](ingenuityml::feature_extraction::PatchExtractor& self, py::array_t<double, py::array::c_style | py::array::forcecast> images) {
+            py::buffer_info info = images.request();
+            if (info.ndim != 3 && info.ndim != 4) {
+                throw std::invalid_argument("PatchExtractor expects images of shape (n, height, width) or (n, height, width, channels)");
+            }
+            int channels = info.ndim == 4 ? static_cast<int>(info.shape[3]) : 1;
+            auto batch = self.extract(static_cast<double*>(info.ptr), static_cast<int>(info.shape[0]),
+                                      static_cast<int>(info.shape[1]), static_cast<int>(info.shape[2]), channels);
+            std::vector<py::ssize_t> shape;
+            shape.reserve(batch.shape.size());
+            for (int axis : batch.shape) {
+                shape.push_back(static_cast<py::ssize_t>(axis));
+            }
+            py::array_t<double> result(shape);
+            if (!batch.values.empty()) {
+                std::copy(batch.values.begin(), batch.values.end(), result.mutable_data());
+            }
+            return result;
+        })
+        .def("fit_transform", [](ingenuityml::feature_extraction::PatchExtractor& self, py::array_t<double, py::array::c_style | py::array::forcecast> images) {
+            self.mark_fitted();
+            py::buffer_info info = images.request();
+            if (info.ndim != 3 && info.ndim != 4) {
+                throw std::invalid_argument("PatchExtractor expects images of shape (n, height, width) or (n, height, width, channels)");
+            }
+            int channels = info.ndim == 4 ? static_cast<int>(info.shape[3]) : 1;
+            auto batch = self.extract(static_cast<double*>(info.ptr), static_cast<int>(info.shape[0]),
+                                      static_cast<int>(info.shape[1]), static_cast<int>(info.shape[2]), channels);
+            std::vector<py::ssize_t> shape;
+            for (int axis : batch.shape) {
+                shape.push_back(static_cast<py::ssize_t>(axis));
+            }
+            py::array_t<double> result(shape);
+            if (!batch.values.empty()) {
+                std::copy(batch.values.begin(), batch.values.end(), result.mutable_data());
+            }
+            return result;
+        })
+        .def("is_fitted", &ingenuityml::feature_extraction::PatchExtractor::is_fitted);
+
     // Preprocessing module
     py::module_ preprocessing_module = m.def_submodule("preprocessing", "Data preprocessing");
     
@@ -896,6 +2150,17 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("data_max", &ingenuityml::preprocessing::MinMaxScaler::data_max)
         .def("scale", &ingenuityml::preprocessing::MinMaxScaler::scale)
         .def("min", &ingenuityml::preprocessing::MinMaxScaler::min);
+
+    py::class_<ingenuityml::preprocessing::TargetEncoder, ingenuityml::Estimator, ingenuityml::Transformer>(preprocessing_module, "TargetEncoder")
+        .def(py::init<double, int, bool, bool, int>(), py::arg("smooth") = 1.0, py::arg("cv") = 5,
+             py::arg("auto_smooth") = false, py::arg("shuffle") = false, py::arg("random_state") = -1)
+        .def("fit", &ingenuityml::preprocessing::TargetEncoder::fit)
+        .def("transform", &ingenuityml::preprocessing::TargetEncoder::transform)
+        .def("fit_transform", &ingenuityml::preprocessing::TargetEncoder::fit_transform)
+        .def("target_mean", &ingenuityml::preprocessing::TargetEncoder::target_mean)
+        .def("encodings", &ingenuityml::preprocessing::TargetEncoder::encodings)
+        .def("categories", &ingenuityml::preprocessing::TargetEncoder::categories)
+        .def("is_fitted", &ingenuityml::preprocessing::TargetEncoder::is_fitted);
 
     py::class_<ingenuityml::preprocessing::RobustScaler, ingenuityml::Estimator, ingenuityml::Transformer>(preprocessing_module, "RobustScaler")
         .def(py::init<bool, bool>(), py::arg("with_centering") = true, py::arg("with_scaling") = true)
@@ -1046,6 +2311,32 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("get_params", &ingenuityml::model_selection::GroupKFold::get_params)
         .def("set_params", &ingenuityml::model_selection::GroupKFold::set_params);
 
+    py::class_<ingenuityml::model_selection::StratifiedGroupKFold>(model_selection_module, "StratifiedGroupKFold")
+        .def(py::init<int, bool, int>(), py::arg("n_splits") = 5, py::arg("shuffle") = false, py::arg("random_state") = -1)
+        .def("split", [](const ingenuityml::model_selection::StratifiedGroupKFold& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, const ingenuityml::VectorXd& groups) {
+            return self.split(X, y, groups);
+        })
+        .def("get_n_splits", &ingenuityml::model_selection::StratifiedGroupKFold::get_n_splits)
+        .def("get_params", &ingenuityml::model_selection::StratifiedGroupKFold::get_params)
+        .def("set_params", &ingenuityml::model_selection::StratifiedGroupKFold::set_params);
+
+    py::class_<ingenuityml::model_selection::LeaveOneGroupOut>(model_selection_module, "LeaveOneGroupOut")
+        .def(py::init<>())
+        .def("split", [](const ingenuityml::model_selection::LeaveOneGroupOut& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, const ingenuityml::VectorXd& groups) {
+            return self.split(X, y, groups);
+        })
+        .def("get_n_splits", py::overload_cast<>(&ingenuityml::model_selection::LeaveOneGroupOut::get_n_splits, py::const_))
+        .def("get_n_splits", py::overload_cast<const ingenuityml::VectorXd&>(&ingenuityml::model_selection::LeaveOneGroupOut::get_n_splits, py::const_));
+
+    py::class_<ingenuityml::model_selection::LeavePGroupsOut>(model_selection_module, "LeavePGroupsOut")
+        .def(py::init<int>(), py::arg("n_groups") = 2)
+        .def("split", [](const ingenuityml::model_selection::LeavePGroupsOut& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, const ingenuityml::VectorXd& groups) {
+            return self.split(X, y, groups);
+        })
+        .def("get_n_splits", py::overload_cast<>(&ingenuityml::model_selection::LeavePGroupsOut::get_n_splits, py::const_))
+        .def("get_n_splits", py::overload_cast<const ingenuityml::VectorXd&>(&ingenuityml::model_selection::LeavePGroupsOut::get_n_splits, py::const_))
+        .def("get_params", &ingenuityml::model_selection::LeavePGroupsOut::get_params);
+
     py::class_<ingenuityml::model_selection::RepeatedKFold, ingenuityml::model_selection::BaseCrossValidator>(model_selection_module, "RepeatedKFold")
         .def(py::init<int, int, int>(), py::arg("n_splits") = 5, py::arg("n_repeats") = 10, py::arg("random_state") = -1)
         .def("split", [](const ingenuityml::model_selection::RepeatedKFold& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y) {
@@ -1146,6 +2437,47 @@ PYBIND11_MODULE(ingenuityml, m) {
     model_selection_module.def("cross_val_score", cross_val_score_wrapper,
         py::arg("estimator"), py::arg("X"), py::arg("y"), py::arg("cv"), py::arg("scoring") = "accuracy");
 
+    model_selection_module.def("cross_validate",
+        [](ingenuityml::Estimator& estimator, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y,
+           const ingenuityml::model_selection::BaseCrossValidator& cv, const std::string& scoring, bool return_train_score) {
+            auto result = ingenuityml::model_selection::cross_validate(estimator, X, y, cv, scoring, return_train_score);
+            py::dict out;
+            out["test_score"] = py::cast(result.test_score);
+            out["fit_time"] = py::cast(result.fit_time);
+            out["score_time"] = py::cast(result.score_time);
+            if (return_train_score) {
+                out["train_score"] = py::cast(result.train_score);
+            }
+            return out;
+        },
+        py::arg("estimator"), py::arg("X"), py::arg("y"), py::arg("cv"),
+        py::arg("scoring") = "r2", py::arg("return_train_score") = false);
+
+    model_selection_module.def("cross_val_predict", &ingenuityml::model_selection::cross_val_predict,
+        py::arg("estimator"), py::arg("X"), py::arg("y"), py::arg("cv"));
+
+    model_selection_module.def("learning_curve",
+        [](ingenuityml::Estimator& estimator, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y,
+           const ingenuityml::model_selection::BaseCrossValidator& cv, const ingenuityml::VectorXd& train_sizes,
+           const std::string& scoring, bool fractions) {
+            auto result = ingenuityml::model_selection::learning_curve(
+                estimator, X, y, cv, train_sizes, scoring, fractions);
+            return py::make_tuple(result.train_sizes, result.train_scores, result.test_scores);
+        },
+        py::arg("estimator"), py::arg("X"), py::arg("y"), py::arg("cv"), py::arg("train_sizes"),
+        py::arg("scoring") = "r2", py::arg("fractions") = true);
+
+    model_selection_module.def("validation_curve",
+        [](ingenuityml::Estimator& estimator, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y,
+           const std::string& param_name, const ingenuityml::VectorXd& param_range,
+           const ingenuityml::model_selection::BaseCrossValidator& cv, const std::string& scoring) {
+            auto result = ingenuityml::model_selection::validation_curve(
+                estimator, X, y, param_name, param_range, cv, scoring);
+            return py::make_tuple(result.train_scores, result.test_scores);
+        },
+        py::arg("estimator"), py::arg("X"), py::arg("y"), py::arg("param_name"), py::arg("param_range"),
+        py::arg("cv"), py::arg("scoring") = "r2");
+
     model_selection_module.attr("LogisticRegressionCV") = linear_module.attr("LogisticRegressionCV");
     
     // Naive Bayes submodule
@@ -1178,6 +2510,16 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("set_params", &ingenuityml::cluster::KMeans::set_params)
         .def("is_fitted", &ingenuityml::cluster::KMeans::is_fitted);
 
+    py::class_<ingenuityml::cluster::HDBSCAN, ingenuityml::Estimator>(cluster_module, "HDBSCAN")
+        .def(py::init<int, int, double>(), py::arg("min_cluster_size") = 5, py::arg("min_samples") = -1,
+             py::arg("alpha") = 1.0)
+        .def("fit", &ingenuityml::cluster::HDBSCAN::fit, py::arg("X"), py::arg("y") = ingenuityml::VectorXd())
+        .def("get_params", &ingenuityml::cluster::HDBSCAN::get_params)
+        .def("set_params", &ingenuityml::cluster::HDBSCAN::set_params)
+        .def("is_fitted", &ingenuityml::cluster::HDBSCAN::is_fitted)
+        .def("labels", &ingenuityml::cluster::HDBSCAN::labels)
+        .def("probabilities", &ingenuityml::cluster::HDBSCAN::probabilities);
+
     py::class_<ingenuityml::cluster::DBSCAN, ingenuityml::Estimator>(cluster_module, "DBSCAN")
         .def(py::init<double,int>(), py::arg("eps")=0.5, py::arg("min_samples")=5)
         .def("fit", &ingenuityml::cluster::DBSCAN::fit)
@@ -1188,7 +2530,7 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("labels", &ingenuityml::cluster::DBSCAN::labels);
 
     py::class_<ingenuityml::cluster::AgglomerativeClustering, ingenuityml::Estimator>(cluster_module, "AgglomerativeClustering")
-        .def(py::init<int,const std::string&,const std::string&>(), py::arg("n_clusters")=2, py::arg("linkage")="single", py::arg("affinity")="euclidean")
+        .def(py::init<int,const std::string&,const std::string&>(), py::arg("n_clusters")=2, py::arg("linkage")="ward", py::arg("affinity")="euclidean")
         .def("fit", &ingenuityml::cluster::AgglomerativeClustering::fit)
         .def("get_params", &ingenuityml::cluster::AgglomerativeClustering::get_params)
         .def("set_params", &ingenuityml::cluster::AgglomerativeClustering::set_params)
@@ -1196,6 +2538,67 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("labels", &ingenuityml::cluster::AgglomerativeClustering::labels);
 
     // Decomposition
+    py::module_ kernel_ridge_module = m.def_submodule("kernel_ridge", "Kernel ridge regression");
+    py::class_<ingenuityml::kernel_ridge::KernelRidge, ingenuityml::Estimator, ingenuityml::Regressor>(kernel_ridge_module, "KernelRidge")
+        .def(py::init<double, std::string, double, double, double>(),
+             py::arg("alpha") = 1.0, py::arg("kernel") = "linear", py::arg("gamma") = -1.0,
+             py::arg("degree") = 3.0, py::arg("coef0") = 1.0)
+        .def("fit", &ingenuityml::kernel_ridge::KernelRidge::fit)
+        .def("predict", &ingenuityml::kernel_ridge::KernelRidge::predict)
+        .def("get_params", &ingenuityml::kernel_ridge::KernelRidge::get_params)
+        .def("set_params", &ingenuityml::kernel_ridge::KernelRidge::set_params)
+        .def("is_fitted", &ingenuityml::kernel_ridge::KernelRidge::is_fitted)
+        .def("dual_coef", &ingenuityml::kernel_ridge::KernelRidge::dual_coef);
+
+    py::class_<ingenuityml::kernel_ridge::KernelCenterer, ingenuityml::Estimator, ingenuityml::Transformer>(preprocessing_module, "KernelCenterer")
+        .def(py::init<>())
+        .def("fit", &ingenuityml::kernel_ridge::KernelCenterer::fit)
+        .def("transform", &ingenuityml::kernel_ridge::KernelCenterer::transform)
+        .def("fit_transform", &ingenuityml::kernel_ridge::KernelCenterer::fit_transform)
+        .def("is_fitted", &ingenuityml::kernel_ridge::KernelCenterer::is_fitted);
+
+    py::module_ kernel_approx_module = m.def_submodule("kernel_approximation", "Kernel approximation feature maps");
+    py::class_<ingenuityml::kernel_approximation::AdditiveChi2Sampler, ingenuityml::Estimator, ingenuityml::Transformer>(kernel_approx_module, "AdditiveChi2Sampler")
+        .def(py::init<int, double>(), py::arg("sample_steps") = 2, py::arg("sample_interval") = -1.0)
+        .def("fit", &ingenuityml::kernel_approximation::AdditiveChi2Sampler::fit)
+        .def("transform", &ingenuityml::kernel_approximation::AdditiveChi2Sampler::transform)
+        .def("fit_transform", &ingenuityml::kernel_approximation::AdditiveChi2Sampler::fit_transform)
+        .def("is_fitted", &ingenuityml::kernel_approximation::AdditiveChi2Sampler::is_fitted);
+    py::class_<ingenuityml::kernel_approximation::RBFSampler, ingenuityml::Estimator, ingenuityml::Transformer>(kernel_approx_module, "RBFSampler")
+        .def(py::init<double, int, int>(), py::arg("gamma") = 1.0, py::arg("n_components") = 100, py::arg("random_state") = 0)
+        .def("fit", &ingenuityml::kernel_approximation::RBFSampler::fit)
+        .def("transform", &ingenuityml::kernel_approximation::RBFSampler::transform)
+        .def("fit_transform", &ingenuityml::kernel_approximation::RBFSampler::fit_transform)
+        .def("set_fourier", &ingenuityml::kernel_approximation::RBFSampler::set_fourier)
+        .def("gamma_used", &ingenuityml::kernel_approximation::RBFSampler::gamma_used)
+        .def("random_weights", &ingenuityml::kernel_approximation::RBFSampler::random_weights)
+        .def("random_offset", &ingenuityml::kernel_approximation::RBFSampler::random_offset)
+        .def("is_fitted", &ingenuityml::kernel_approximation::RBFSampler::is_fitted);
+    py::class_<ingenuityml::kernel_approximation::SkewedChi2Sampler, ingenuityml::Estimator, ingenuityml::Transformer>(kernel_approx_module, "SkewedChi2Sampler")
+        .def(py::init<double, int, int>(), py::arg("skewedness") = 1.0, py::arg("n_components") = 100, py::arg("random_state") = 0)
+        .def("fit", &ingenuityml::kernel_approximation::SkewedChi2Sampler::fit)
+        .def("transform", &ingenuityml::kernel_approximation::SkewedChi2Sampler::transform)
+        .def("fit_transform", &ingenuityml::kernel_approximation::SkewedChi2Sampler::fit_transform)
+        .def("set_fourier", &ingenuityml::kernel_approximation::SkewedChi2Sampler::set_fourier)
+        .def("is_fitted", &ingenuityml::kernel_approximation::SkewedChi2Sampler::is_fitted);
+    py::class_<ingenuityml::kernel_approximation::PolynomialCountSketch, ingenuityml::Estimator, ingenuityml::Transformer>(kernel_approx_module, "PolynomialCountSketch")
+        .def(py::init<double, int, double, int, int>(),
+             py::arg("gamma") = 1.0, py::arg("degree") = 2, py::arg("coef0") = 0.0,
+             py::arg("n_components") = 100, py::arg("random_state") = 0)
+        .def("fit", &ingenuityml::kernel_approximation::PolynomialCountSketch::fit)
+        .def("transform", &ingenuityml::kernel_approximation::PolynomialCountSketch::transform)
+        .def("fit_transform", &ingenuityml::kernel_approximation::PolynomialCountSketch::fit_transform)
+        .def("set_hashes", &ingenuityml::kernel_approximation::PolynomialCountSketch::set_hashes)
+        .def("is_fitted", &ingenuityml::kernel_approximation::PolynomialCountSketch::is_fitted);
+    py::class_<ingenuityml::kernel_approximation::Nystroem, ingenuityml::Estimator, ingenuityml::Transformer>(kernel_approx_module, "Nystroem")
+        .def(py::init<std::string, double, double, double, int, int>(),
+             py::arg("kernel") = "rbf", py::arg("gamma") = -1.0, py::arg("coef0") = 1.0,
+             py::arg("degree") = 3.0, py::arg("n_components") = 100, py::arg("random_state") = -1)
+        .def("fit", &ingenuityml::kernel_approximation::Nystroem::fit)
+        .def("transform", &ingenuityml::kernel_approximation::Nystroem::transform)
+        .def("fit_transform", &ingenuityml::kernel_approximation::Nystroem::fit_transform)
+        .def("is_fitted", &ingenuityml::kernel_approximation::Nystroem::is_fitted);
+
     py::module_ decomp_module = m.def_submodule("decomposition", "Decomposition algorithms");
     py::class_<ingenuityml::decomposition::PCA, ingenuityml::Estimator, ingenuityml::Transformer>(decomp_module, "PCA")
         .def(py::init<int,bool>(), py::arg("n_components")=-1, py::arg("whiten")=false)
@@ -1223,10 +2626,11 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::decomposition::KernelPCA::is_fitted);
 
     py::class_<ingenuityml::decomposition::TSNE, ingenuityml::Estimator, ingenuityml::Transformer>(decomp_module, "TSNE")
-        .def(py::init<int, double, double, double, int, int>(),
+        .def(py::init<int, double, double, double, int, int, const std::string&, double>(),
              py::arg("n_components") = 2, py::arg("perplexity") = 30.0,
              py::arg("early_exaggeration") = 12.0, py::arg("learning_rate") = 200.0,
-             py::arg("max_iter") = 1000, py::arg("random_state") = -1)
+             py::arg("max_iter") = 1000, py::arg("random_state") = -1,
+             py::arg("method") = "barnes_hut", py::arg("angle") = 0.5)
         .def("fit", &ingenuityml::decomposition::TSNE::fit)
         .def("transform", &ingenuityml::decomposition::TSNE::transform)
         .def("inverse_transform", &ingenuityml::decomposition::TSNE::inverse_transform)
@@ -1345,6 +2749,17 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("set_params", &ingenuityml::decomposition::MiniBatchNMF::set_params)
         .def("is_fitted", &ingenuityml::decomposition::MiniBatchNMF::is_fitted)
         .def("components", &ingenuityml::decomposition::MiniBatchNMF::components);
+
+    py::class_<ingenuityml::decomposition::SparseCoder, ingenuityml::Estimator, ingenuityml::Transformer>(decomp_module, "SparseCoder")
+        .def(py::init<ingenuityml::MatrixXd, std::string, int, double, bool>(),
+             py::arg("dictionary"), py::arg("algorithm") = "omp", py::arg("n_nonzero") = -1,
+             py::arg("alpha") = 1.0, py::arg("split_sign") = false)
+        .def("fit", &ingenuityml::decomposition::SparseCoder::fit)
+        .def("transform", &ingenuityml::decomposition::SparseCoder::transform)
+        .def("inverse_transform", &ingenuityml::decomposition::SparseCoder::inverse_transform)
+        .def("fit_transform", &ingenuityml::decomposition::SparseCoder::fit_transform)
+        .def("is_fitted", &ingenuityml::decomposition::SparseCoder::is_fitted)
+        .def("dictionary", &ingenuityml::decomposition::SparseCoder::dictionary);
 
     py::class_<ingenuityml::decomposition::DictionaryLearning, ingenuityml::Estimator, ingenuityml::Transformer>(decomp_module, "DictionaryLearning")
         .def(py::init<int, double, int, double, int>(),
@@ -1659,14 +3074,89 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("set_params", &ingenuityml::covariance::EllipticEnvelope::set_params)
         .def("is_fitted", &ingenuityml::covariance::EllipticEnvelope::is_fitted);
 
+    auto glasso_fit = [](ingenuityml::covariance::GraphicalLasso& self, const ingenuityml::MatrixXd& X, py::object y_py = py::none())
+        -> ingenuityml::covariance::GraphicalLasso& {
+        ingenuityml::VectorXd y = y_py.is_none() ? ingenuityml::VectorXd::Zero(X.rows()) : py::cast<ingenuityml::VectorXd>(y_py);
+        self.fit(X, y);
+        return self;
+    };
+    auto glasso_cv_fit = [](ingenuityml::covariance::GraphicalLassoCV& self, const ingenuityml::MatrixXd& X, py::object y_py = py::none())
+        -> ingenuityml::covariance::GraphicalLassoCV& {
+        ingenuityml::VectorXd y = y_py.is_none() ? ingenuityml::VectorXd::Zero(X.rows()) : py::cast<ingenuityml::VectorXd>(y_py);
+        self.fit(X, y);
+        return self;
+    };
+    py::class_<ingenuityml::covariance::GraphicalLasso, ingenuityml::Estimator>(covariance_module, "GraphicalLasso")
+        .def(py::init<double, double, double, int, bool>(),
+             py::arg("alpha") = 0.01, py::arg("tol") = 1e-4, py::arg("enet_tol") = 1e-4,
+             py::arg("max_iter") = 100, py::arg("assume_centered") = false)
+        .def("fit", glasso_fit, py::arg("X"), py::arg("y") = py::none())
+        .def("covariance", &ingenuityml::covariance::GraphicalLasso::covariance)
+        .def("precision", &ingenuityml::covariance::GraphicalLasso::precision)
+        .def("location", &ingenuityml::covariance::GraphicalLasso::location)
+        .def("n_iter", &ingenuityml::covariance::GraphicalLasso::n_iter)
+        .def("is_fitted", &ingenuityml::covariance::GraphicalLasso::is_fitted);
+    py::class_<ingenuityml::covariance::GraphicalLassoCV, ingenuityml::Estimator>(covariance_module, "GraphicalLassoCV")
+        .def(py::init<std::vector<double>, int, int, int, double, double, int, bool>(),
+             py::arg("alphas") = std::vector<double>{}, py::arg("n_alphas") = 4, py::arg("n_refinements") = 4,
+             py::arg("cv") = 5, py::arg("tol") = 1e-4, py::arg("enet_tol") = 1e-4,
+             py::arg("max_iter") = 100, py::arg("assume_centered") = false)
+        .def("fit", glasso_cv_fit, py::arg("X"), py::arg("y") = py::none())
+        .def("alpha", &ingenuityml::covariance::GraphicalLassoCV::alpha)
+        .def("covariance", &ingenuityml::covariance::GraphicalLassoCV::covariance)
+        .def("precision", &ingenuityml::covariance::GraphicalLassoCV::precision)
+        .def("location", &ingenuityml::covariance::GraphicalLassoCV::location)
+        .def("n_iter", &ingenuityml::covariance::GraphicalLassoCV::n_iter)
+        .def("is_fitted", &ingenuityml::covariance::GraphicalLassoCV::is_fitted);
+
     // SVM
     py::module_ svm_module = m.def_submodule("svm", "Support Vector Machines");
+    auto linear_svc_init = [](double C, int max_iter, double lr, int random_state, double tol, bool fit_intercept,
+                               const std::string& loss, const std::string& dual, const std::string& penalty,
+                               const std::string& multi_class, double intercept_scaling, py::object class_weight) {
+        std::string mode = "none";
+        std::vector<int> labels;
+        std::vector<double> values;
+        if (class_weight.is_none()) {
+            mode = "none";
+        } else if (py::isinstance<py::str>(class_weight)) {
+            mode = class_weight.cast<std::string>();
+            if (mode != "none" && mode != "balanced") {
+                throw std::invalid_argument("class_weight must be None, 'balanced', or a dict");
+            }
+        } else if (py::isinstance<py::dict>(class_weight)) {
+            mode = "dict";
+            for (const auto& item : class_weight.cast<py::dict>()) {
+                labels.push_back(item.first.cast<int>());
+                values.push_back(item.second.cast<double>());
+            }
+        } else {
+            throw std::invalid_argument("class_weight must be None, 'balanced', or a dict");
+        }
+        return ingenuityml::svm::LinearSVC(
+            C, max_iter, lr, random_state, tol, fit_intercept, loss, dual, penalty, multi_class, intercept_scaling,
+            mode, labels, values);
+    };
     py::class_<ingenuityml::svm::LinearSVC, ingenuityml::Estimator, ingenuityml::Classifier>(svm_module, "LinearSVC")
-        .def(py::init<double,int,double,int>(), py::arg("C")=1.0, py::arg("max_iter")=1000, py::arg("lr")=0.01, py::arg("random_state")=-1)
-        .def("fit", &ingenuityml::svm::LinearSVC::fit)
+        .def(py::init(linear_svc_init),
+             py::arg("C")=1.0, py::arg("max_iter")=1000, py::arg("lr")=0.01, py::arg("random_state")=-1,
+             py::arg("tol")=1e-4, py::arg("fit_intercept")=true, py::arg("loss")="squared_hinge",
+             py::arg("dual")="auto", py::arg("penalty")="l2", py::arg("multi_class")="ovr",
+             py::arg("intercept_scaling")=1.0, py::arg("class_weight")=py::none())
+        .def("fit", [](ingenuityml::svm::LinearSVC& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, py::object sample_weight) -> ingenuityml::svm::LinearSVC& {
+                 if (sample_weight.is_none()) {
+                     self.fit(X, y);
+                 } else {
+                     self.fit(X, y, sample_weight.cast<ingenuityml::VectorXd>());
+                 }
+                 return self;
+             }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none())
         .def("predict", &ingenuityml::svm::LinearSVC::predict_classes)
         .def("predict_proba", &ingenuityml::svm::LinearSVC::predict_proba)
         .def("decision_function", &ingenuityml::svm::LinearSVC::decision_function)
+        .def("coef", [](const ingenuityml::svm::LinearSVC& self) { return self.coef(); })
+        .def("intercept", [](const ingenuityml::svm::LinearSVC& self) { return self.intercept(); })
+        .def("classes", &ingenuityml::svm::LinearSVC::classes)
         .def("get_params", &ingenuityml::svm::LinearSVC::get_params)
         .def("set_params", &ingenuityml::svm::LinearSVC::set_params)
         .def("is_fitted", &ingenuityml::svm::LinearSVC::is_fitted)
@@ -1674,10 +3164,11 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("load", &ingenuityml::svm::LinearSVC::load);
 
     py::class_<ingenuityml::svm::SVR, ingenuityml::Estimator, ingenuityml::Regressor>(svm_module, "SVR")
-        .def(py::init<double,double,int,double,int,const std::string&,double,double,double>(), 
-             py::arg("C")=1.0, py::arg("epsilon")=0.1, py::arg("max_iter")=1000, 
+        .def(py::init<double,double,int,double,int,const std::string&,double,double,double,double>(),
+             py::arg("C")=1.0, py::arg("epsilon")=0.1, py::arg("max_iter")=1000,
              py::arg("lr")=0.01, py::arg("random_state")=-1,
-             py::arg("kernel")="linear", py::arg("gamma")=1.0, py::arg("degree")=3.0, py::arg("coef0")=0.0)
+             py::arg("kernel")="linear", py::arg("gamma")=0.0, py::arg("degree")=3.0, py::arg("coef0")=0.0,
+             py::arg("tol")=1e-3)
         .def("fit", &ingenuityml::svm::SVR::fit)
         .def("predict", &ingenuityml::svm::SVR::predict)
         .def("get_params", &ingenuityml::svm::SVR::get_params)
@@ -1687,9 +3178,11 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("intercept", &ingenuityml::svm::SVR::intercept);
 
     py::class_<ingenuityml::svm::LinearSVR, ingenuityml::Estimator, ingenuityml::Regressor>(svm_module, "LinearSVR")
-        .def(py::init<double,double,int,double,int>(), 
-             py::arg("C")=1.0, py::arg("epsilon")=0.1, py::arg("max_iter")=1000, 
-             py::arg("lr")=0.01, py::arg("random_state")=-1)
+        .def(py::init<double,double,int,double,int,double,bool,const std::string&,const std::string&,double>(),
+             py::arg("C")=1.0, py::arg("epsilon")=0.1, py::arg("max_iter")=1000,
+             py::arg("lr")=0.01, py::arg("random_state")=-1, py::arg("tol")=1e-4,
+             py::arg("fit_intercept")=true, py::arg("loss")="epsilon_insensitive",
+             py::arg("dual")="auto", py::arg("intercept_scaling")=1.0)
         .def("fit", &ingenuityml::svm::LinearSVR::fit)
         .def("predict", &ingenuityml::svm::LinearSVR::predict)
         .def("get_params", &ingenuityml::svm::LinearSVR::get_params)
@@ -1699,9 +3192,11 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("intercept", &ingenuityml::svm::LinearSVR::intercept);
 
     py::class_<ingenuityml::svm::NuSVC, ingenuityml::Estimator, ingenuityml::Classifier>(svm_module, "NuSVC")
-        .def(py::init<double,int,double,int>(), 
-             py::arg("nu")=0.5, py::arg("max_iter")=1000, 
-             py::arg("lr")=0.01, py::arg("random_state")=-1)
+        .def(py::init<double,int,double,int,const std::string&,double,double,double,double,bool>(),
+             py::arg("nu")=0.5, py::arg("max_iter")=1000,
+             py::arg("lr")=0.01, py::arg("random_state")=-1,
+             py::arg("kernel")="rbf", py::arg("gamma")=0.0, py::arg("degree")=3.0,
+             py::arg("coef0")=0.0, py::arg("tol")=1e-3, py::arg("probability")=false)
         .def("fit", &ingenuityml::svm::NuSVC::fit)
         .def("predict", &ingenuityml::svm::NuSVC::predict_classes)
         .def("predict_proba", &ingenuityml::svm::NuSVC::predict_proba)
@@ -1712,9 +3207,11 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("classes", &ingenuityml::svm::NuSVC::classes);
 
     py::class_<ingenuityml::svm::NuSVR, ingenuityml::Estimator, ingenuityml::Regressor>(svm_module, "NuSVR")
-        .def(py::init<double,double,int,double,int>(), 
-             py::arg("nu")=0.5, py::arg("C")=1.0, py::arg("max_iter")=1000, 
-             py::arg("lr")=0.01, py::arg("random_state")=-1)
+        .def(py::init<double,double,int,double,int,const std::string&,double,double,double,double>(),
+             py::arg("nu")=0.5, py::arg("C")=1.0, py::arg("max_iter")=1000,
+             py::arg("lr")=0.01, py::arg("random_state")=-1,
+             py::arg("kernel")="linear", py::arg("gamma")=0.0, py::arg("degree")=3.0,
+             py::arg("coef0")=0.0, py::arg("tol")=1e-3)
         .def("fit", &ingenuityml::svm::NuSVR::fit)
         .def("predict", &ingenuityml::svm::NuSVR::predict)
         .def("get_params", &ingenuityml::svm::NuSVR::get_params)
@@ -1724,9 +3221,10 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("intercept", &ingenuityml::svm::NuSVR::intercept);
 
     py::class_<ingenuityml::svm::OneClassSVM, ingenuityml::Estimator>(svm_module, "OneClassSVM")
-        .def(py::init<double,double,const std::string&,int,double,int>(), 
-             py::arg("nu")=0.5, py::arg("gamma")=1.0, py::arg("kernel")="rbf", 
-             py::arg("max_iter")=1000, py::arg("lr")=0.01, py::arg("random_state")=-1)
+        .def(py::init<double,double,const std::string&,int,double,int,double>(),
+             py::arg("nu")=0.5, py::arg("gamma")=0.0, py::arg("kernel")="rbf",
+             py::arg("max_iter")=1000, py::arg("lr")=0.01, py::arg("random_state")=-1,
+             py::arg("tol")=1e-3)
         .def("fit", &ingenuityml::svm::OneClassSVM::fit, py::arg("X"), py::arg("y")=ingenuityml::VectorXd())
         .def("predict", &ingenuityml::svm::OneClassSVM::predict)
         .def("decision_function", &ingenuityml::svm::OneClassSVM::decision_function)
@@ -1737,10 +3235,11 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("get_threshold", &ingenuityml::svm::OneClassSVM::get_threshold);
 
     py::class_<ingenuityml::svm::SVC, ingenuityml::Estimator, ingenuityml::Classifier>(svm_module, "SVC")
-        .def(py::init<const std::string&, double, int, double, int, double, double, double>(),
+        .def(py::init<const std::string&, double, int, double, int, double, double, double, double, bool>(),
              py::arg("kernel") = "rbf", py::arg("C") = 1.0, py::arg("max_iter") = 1000,
              py::arg("lr") = 0.01, py::arg("random_state") = -1,
-             py::arg("gamma") = 1.0, py::arg("degree") = 3.0, py::arg("coef0") = 0.0)
+             py::arg("gamma") = 0.0, py::arg("degree") = 3.0, py::arg("coef0") = 0.0,
+             py::arg("tol") = 1e-3, py::arg("probability") = false)
         .def("fit", &ingenuityml::svm::SVC::fit)
         .def("predict", &ingenuityml::svm::SVC::predict_classes)
         .def("predict_proba", &ingenuityml::svm::SVC::predict_proba)
@@ -1800,8 +3299,8 @@ PYBIND11_MODULE(ingenuityml, m) {
 
     py::class_<ingenuityml::ensemble::RandomTreesEmbedding, ingenuityml::Estimator, ingenuityml::Transformer>(rf_module, "RandomTreesEmbedding")
         .def(py::init<int,int,int,int,int,bool,int>(),
-             py::arg("n_estimators")=100, py::arg("max_depth")=-1, py::arg("min_samples_split")=2,
-             py::arg("min_samples_leaf")=1, py::arg("max_features")=-1,
+             py::arg("n_estimators")=100, py::arg("max_depth")=5, py::arg("min_samples_split")=2,
+             py::arg("min_samples_leaf")=1, py::arg("max_features")=1,
              py::arg("bootstrap")=false, py::arg("random_state")=-1)
         .def("fit", &ingenuityml::ensemble::RandomTreesEmbedding::fit)
         .def("transform", &ingenuityml::ensemble::RandomTreesEmbedding::transform)
@@ -1858,29 +3357,75 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("save", &ingenuityml::ensemble::GradientBoostingClassifier::save)
         .def("load", &ingenuityml::ensemble::GradientBoostingClassifier::load);
 
+    auto hist_early_mode = [](const py::object& early_stopping) {
+        if (py::isinstance<py::bool_>(early_stopping)) {
+            return early_stopping.cast<bool>() ? 1 : 0;
+        }
+        if (py::isinstance<py::str>(early_stopping)) {
+            const std::string text = early_stopping.cast<std::string>();
+            if (text == "auto") {
+                return -1;
+            }
+            if (text == "true" || text == "True") {
+                return 1;
+            }
+            if (text == "false" || text == "False") {
+                return 0;
+            }
+        }
+        throw std::invalid_argument("early_stopping must be 'auto', True, or False");
+    };
     py::class_<ingenuityml::ensemble::HistGradientBoostingClassifier, ingenuityml::Estimator, ingenuityml::Classifier>(gb_module, "HistGradientBoostingClassifier")
-        .def(py::init<int,double,int,int,int,double,int>(),
+        .def(py::init([hist_early_mode](int max_iter, double learning_rate, int max_depth, int min_samples_split,
+                                        int min_samples_leaf, double min_impurity_decrease, int random_state,
+                                        int max_leaf_nodes, int max_bins, double l2_regularization,
+                                        py::object early_stopping, double validation_fraction, int n_iter_no_change,
+                                        double tol, const std::string& scoring) {
+                 return ingenuityml::ensemble::HistGradientBoostingClassifier(
+                     max_iter, learning_rate, max_depth, min_samples_split, min_samples_leaf, min_impurity_decrease,
+                     random_state, max_leaf_nodes, max_bins, l2_regularization, hist_early_mode(early_stopping),
+                     validation_fraction, n_iter_no_change, tol, scoring);
+             }),
              py::arg("max_iter")=100, py::arg("learning_rate")=0.1, py::arg("max_depth")=3,
              py::arg("min_samples_split")=2, py::arg("min_samples_leaf")=1,
-             py::arg("min_impurity_decrease")=0.0, py::arg("random_state")=-1)
+             py::arg("min_impurity_decrease")=0.0, py::arg("random_state")=-1,
+             py::arg("max_leaf_nodes")=31, py::arg("max_bins")=255,
+             py::arg("l2_regularization")=0.0, py::arg("early_stopping")="auto",
+             py::arg("validation_fraction")=0.1, py::arg("n_iter_no_change")=10, py::arg("tol")=1e-7,
+             py::arg("scoring")="loss")
         .def("fit", &ingenuityml::ensemble::HistGradientBoostingClassifier::fit)
         .def("predict_classes", &ingenuityml::ensemble::HistGradientBoostingClassifier::predict_classes)
         .def("predict_proba", &ingenuityml::ensemble::HistGradientBoostingClassifier::predict_proba)
+        .def("decision_function", &ingenuityml::ensemble::HistGradientBoostingClassifier::decision_function)
         .def("predict", &ingenuityml::ensemble::HistGradientBoostingClassifier::predict_classes)
         .def("get_params", &ingenuityml::ensemble::HistGradientBoostingClassifier::get_params)
         .def("set_params", &ingenuityml::ensemble::HistGradientBoostingClassifier::set_params)
         .def("is_fitted", &ingenuityml::ensemble::HistGradientBoostingClassifier::is_fitted)
         .def("max_iter", &ingenuityml::ensemble::HistGradientBoostingClassifier::max_iter)
         .def("learning_rate", &ingenuityml::ensemble::HistGradientBoostingClassifier::learning_rate)
+        .def("n_iter", &ingenuityml::ensemble::HistGradientBoostingClassifier::n_iter)
         .def("classes", &ingenuityml::ensemble::HistGradientBoostingClassifier::classes)
         .def("save", &ingenuityml::ensemble::HistGradientBoostingClassifier::save)
         .def("load", &ingenuityml::ensemble::HistGradientBoostingClassifier::load);
 
     py::class_<ingenuityml::ensemble::HistGradientBoostingRegressor, ingenuityml::Estimator, ingenuityml::Regressor>(gb_module, "HistGradientBoostingRegressor")
-        .def(py::init<int,double,int,int,int,double,int>(),
+        .def(py::init([hist_early_mode](int max_iter, double learning_rate, int max_depth, int min_samples_split,
+                                        int min_samples_leaf, double min_impurity_decrease, int random_state,
+                                        int max_leaf_nodes, int max_bins, double l2_regularization,
+                                        py::object early_stopping, double validation_fraction, int n_iter_no_change,
+                                        double tol, const std::string& scoring) {
+                 return ingenuityml::ensemble::HistGradientBoostingRegressor(
+                     max_iter, learning_rate, max_depth, min_samples_split, min_samples_leaf, min_impurity_decrease,
+                     random_state, max_leaf_nodes, max_bins, l2_regularization, hist_early_mode(early_stopping),
+                     validation_fraction, n_iter_no_change, tol, scoring);
+             }),
              py::arg("max_iter")=100, py::arg("learning_rate")=0.1, py::arg("max_depth")=3,
              py::arg("min_samples_split")=2, py::arg("min_samples_leaf")=1,
-             py::arg("min_impurity_decrease")=0.0, py::arg("random_state")=-1)
+             py::arg("min_impurity_decrease")=0.0, py::arg("random_state")=-1,
+             py::arg("max_leaf_nodes")=31, py::arg("max_bins")=255,
+             py::arg("l2_regularization")=0.0, py::arg("early_stopping")="auto",
+             py::arg("validation_fraction")=0.1, py::arg("n_iter_no_change")=10, py::arg("tol")=1e-7,
+             py::arg("scoring")="loss")
         .def("fit", &ingenuityml::ensemble::HistGradientBoostingRegressor::fit)
         .def("predict", &ingenuityml::ensemble::HistGradientBoostingRegressor::predict)
         .def("get_params", &ingenuityml::ensemble::HistGradientBoostingRegressor::get_params)
@@ -1888,6 +3433,7 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::ensemble::HistGradientBoostingRegressor::is_fitted)
         .def("max_iter", &ingenuityml::ensemble::HistGradientBoostingRegressor::max_iter)
         .def("learning_rate", &ingenuityml::ensemble::HistGradientBoostingRegressor::learning_rate)
+        .def("n_iter", &ingenuityml::ensemble::HistGradientBoostingRegressor::n_iter)
         .def("save", &ingenuityml::ensemble::HistGradientBoostingRegressor::save)
         .def("load", &ingenuityml::ensemble::HistGradientBoostingRegressor::load);
 
@@ -2033,7 +3579,7 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("get_n_splits", &ingenuityml::model_selection::RandomizedSearchCV::get_n_splits);
 
     py::class_<ingenuityml::model_selection::HalvingGridSearchCV>(model_selection_module, "HalvingGridSearchCV")
-        .def(py::init<ingenuityml::Estimator&, const std::vector<ingenuityml::Params>&, const ingenuityml::model_selection::BaseCrossValidator&, std::string, int, int, bool, int, bool>(),
+        .def(py::init<ingenuityml::Estimator&, const std::vector<ingenuityml::Params>&, ingenuityml::model_selection::BaseCrossValidator&, std::string, int, int, bool, int, bool>(),
              py::arg("estimator"), py::arg("param_grid"), py::arg("cv"), py::arg("scoring") = "accuracy",
              py::arg("factor") = 3, py::arg("min_resources") = 1, py::arg("aggressive_elimination") = false,
              py::arg("n_jobs") = 1, py::arg("verbose") = false)
@@ -2120,6 +3666,58 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::pipeline::Pipeline::is_fitted)
         .def("get_step", &ingenuityml::pipeline::Pipeline::get_step, py::arg("name"))
         .def("get_step_names", &ingenuityml::pipeline::Pipeline::get_step_names);
+
+    py::module_ frozen_module = m.def_submodule("frozen", "Frozen estimators");
+    py::class_<ingenuityml::meta::FrozenEstimator, ingenuityml::Estimator>(frozen_module, "FrozenEstimator")
+        .def(py::init([](py::object estimator) {
+            ingenuityml::Estimator* pointer = estimator.cast<ingenuityml::Estimator*>();
+            py::object keeper = estimator;
+            return ingenuityml::meta::FrozenEstimator(
+                std::shared_ptr<ingenuityml::Estimator>(pointer, [keeper](ingenuityml::Estimator*) {}));
+        }), py::arg("estimator"))
+        .def("fit", &ingenuityml::meta::FrozenEstimator::fit)
+        .def("predict", &ingenuityml::meta::FrozenEstimator::predict)
+        .def("transform", &ingenuityml::meta::FrozenEstimator::transform)
+        .def("is_fitted", &ingenuityml::meta::FrozenEstimator::is_fitted);
+
+    py::class_<ingenuityml::meta::FixedThresholdClassifier, ingenuityml::Estimator, ingenuityml::Classifier>(model_selection_module, "FixedThresholdClassifier")
+        .def(py::init([](py::object estimator, double threshold, int pos_label) {
+            ingenuityml::Classifier* classifier = estimator.cast<ingenuityml::Classifier*>();
+            ingenuityml::Estimator* pointer = dynamic_cast<ingenuityml::Estimator*>(classifier);
+            if (pointer == nullptr) {
+                throw std::invalid_argument("FixedThresholdClassifier requires a classifier");
+            }
+            py::object keeper = estimator;
+            return ingenuityml::meta::FixedThresholdClassifier(
+                std::shared_ptr<ingenuityml::Estimator>(pointer, [keeper](ingenuityml::Estimator*) {}),
+                threshold, pos_label);
+        }), py::arg("estimator"), py::arg("threshold") = 0.5, py::arg("pos_label") = -1)
+        .def("fit", &ingenuityml::meta::FixedThresholdClassifier::fit)
+        .def("predict", &ingenuityml::meta::FixedThresholdClassifier::predict_classes)
+        .def("predict_proba", &ingenuityml::meta::FixedThresholdClassifier::predict_proba)
+        .def("decision_function", &ingenuityml::meta::FixedThresholdClassifier::decision_function)
+        .def("set_params", &ingenuityml::meta::FixedThresholdClassifier::set_params)
+        .def("is_fitted", &ingenuityml::meta::FixedThresholdClassifier::is_fitted);
+
+    py::class_<ingenuityml::meta::TunedThresholdClassifierCV, ingenuityml::Estimator, ingenuityml::Classifier>(model_selection_module, "TunedThresholdClassifierCV")
+        .def(py::init([](py::object estimator, std::string scoring, int thresholds, int cv) {
+            ingenuityml::Classifier* classifier = estimator.cast<ingenuityml::Classifier*>();
+            ingenuityml::Estimator* pointer = dynamic_cast<ingenuityml::Estimator*>(classifier);
+            if (pointer == nullptr) {
+                throw std::invalid_argument("TunedThresholdClassifierCV requires a classifier");
+            }
+            py::object keeper = estimator;
+            return ingenuityml::meta::TunedThresholdClassifierCV(
+                std::shared_ptr<ingenuityml::Estimator>(pointer, [keeper](ingenuityml::Estimator*) {}),
+                scoring, thresholds, cv);
+        }), py::arg("estimator"), py::arg("scoring") = "balanced_accuracy", py::arg("thresholds") = 100, py::arg("cv") = 5)
+        .def("fit", &ingenuityml::meta::TunedThresholdClassifierCV::fit)
+        .def("predict", &ingenuityml::meta::TunedThresholdClassifierCV::predict_classes)
+        .def("predict_proba", &ingenuityml::meta::TunedThresholdClassifierCV::predict_proba)
+        .def("decision_function", &ingenuityml::meta::TunedThresholdClassifierCV::decision_function)
+        .def("best_threshold", &ingenuityml::meta::TunedThresholdClassifierCV::best_threshold)
+        .def("best_score", &ingenuityml::meta::TunedThresholdClassifierCV::best_score)
+        .def("is_fitted", &ingenuityml::meta::TunedThresholdClassifierCV::is_fitted);
     
     // Helper lambda to create FeatureUnion from Python list of (name, transformer) tuples
     auto featureunion_init = [](py::list transformers_py) {
@@ -2371,7 +3969,8 @@ PYBIND11_MODULE(ingenuityml, m) {
     scores_module.def("f_classif", &ingenuityml::feature_selection::scores::f_classif);
     scores_module.def("f_regression", &ingenuityml::feature_selection::scores::f_regression);
     scores_module.def("mutual_info_classif", &ingenuityml::feature_selection::scores::mutual_info_classif);
-    scores_module.def("mutual_info_regression", &ingenuityml::feature_selection::scores::mutual_info_regression);
+    scores_module.def("mutual_info_regression", &ingenuityml::feature_selection::scores::mutual_info_regression,
+                      py::arg("X_feature"), py::arg("y"), py::arg("n_neighbors") = 3, py::arg("random_state") = 0);
     scores_module.def("chi2", 
         [](const ingenuityml::VectorXd& X_feature, const ingenuityml::VectorXi& y) {
             return ingenuityml::feature_selection::scores::chi2(X_feature, y);
@@ -2511,41 +4110,67 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("partial_dependence", &ingenuityml::inspection::PartialDependence::partial_dependence);
     
     // Additional ensemble methods
-    auto baggingclassifier_init = [](py::object base_estimator_py, int n_estimators = 10, int max_samples = -1, int max_features = -1, int random_state = -1) {
-        ingenuityml::Classifier* base_estimator_ptr = base_estimator_py.cast<ingenuityml::Classifier*>();
-        std::shared_ptr<ingenuityml::Classifier> base_estimator(base_estimator_ptr, [](ingenuityml::Classifier*) {});
-        return new ingenuityml::ensemble::BaggingClassifier(base_estimator, n_estimators, max_samples, max_features, random_state);
+    auto keep_classifier = [](py::object estimator_obj) {
+        ingenuityml::Classifier* pointer = estimator_obj.cast<ingenuityml::Classifier*>();
+        py::object keeper = estimator_obj;
+        return std::shared_ptr<ingenuityml::Classifier>(pointer, [keeper](ingenuityml::Classifier*) {});
+    };
+    auto keep_regressor = [](py::object estimator_obj) {
+        ingenuityml::Regressor* pointer = estimator_obj.cast<ingenuityml::Regressor*>();
+        py::object keeper = estimator_obj;
+        return std::shared_ptr<ingenuityml::Regressor>(pointer, [keeper](ingenuityml::Regressor*) {});
+    };
+    auto clone_classifier = [keep_classifier](py::object prototype) {
+        return [prototype, keep_classifier]() {
+            py::object cloned = py::type::of(prototype)();
+            if (py::hasattr(prototype, "get_params") && py::hasattr(cloned, "set_params")) {
+                cloned.attr("set_params")(prototype.attr("get_params")());
+            }
+            return keep_classifier(cloned);
+        };
+    };
+    auto baggingclassifier_init = [clone_classifier](py::object base_estimator_py, int n_estimators = 10, int max_samples = -1,
+                                                    int max_features = -1, int random_state = -1, bool bootstrap = true) {
+        return new ingenuityml::ensemble::BaggingClassifier(clone_classifier(base_estimator_py), n_estimators, max_samples,
+                                                            max_features, random_state, bootstrap);
     };
     
     py::class_<ingenuityml::ensemble::BaggingClassifier, ingenuityml::Estimator, ingenuityml::Classifier>(rf_module, "BaggingClassifier")
         .def(py::init(baggingclassifier_init), py::arg("base_estimator"), py::arg("n_estimators") = 10, 
-             py::arg("max_samples") = -1, py::arg("max_features") = -1, py::arg("random_state") = -1)
+             py::arg("max_samples") = -1, py::arg("max_features") = -1, py::arg("random_state") = -1,
+             py::arg("bootstrap") = true)
         .def("fit", &ingenuityml::ensemble::BaggingClassifier::fit)
         .def("predict", &ingenuityml::ensemble::BaggingClassifier::predict_classes)
         .def("predict_proba", &ingenuityml::ensemble::BaggingClassifier::predict_proba)
         .def("classes", &ingenuityml::ensemble::BaggingClassifier::classes);
     
-    auto baggingregressor_init = [](py::object base_estimator_py, int n_estimators = 10, int max_samples = -1, int max_features = -1, int random_state = -1) {
-        ingenuityml::Regressor* base_estimator_ptr = base_estimator_py.cast<ingenuityml::Regressor*>();
-        std::shared_ptr<ingenuityml::Regressor> base_estimator(base_estimator_ptr, [](ingenuityml::Regressor*) {});
-        return new ingenuityml::ensemble::BaggingRegressor(base_estimator, n_estimators, max_samples, max_features, random_state);
+    auto clone_regressor = [keep_regressor](py::object prototype) {
+        return [prototype, keep_regressor]() {
+            py::object cloned = py::type::of(prototype)();
+            if (py::hasattr(prototype, "get_params") && py::hasattr(cloned, "set_params")) {
+                cloned.attr("set_params")(prototype.attr("get_params")());
+            }
+            return keep_regressor(cloned);
+        };
+    };
+    auto baggingregressor_init = [clone_regressor](py::object base_estimator_py, int n_estimators = 10, int max_samples = -1,
+                                                  int max_features = -1, int random_state = -1, bool bootstrap = true) {
+        return new ingenuityml::ensemble::BaggingRegressor(clone_regressor(base_estimator_py), n_estimators, max_samples,
+                                                           max_features, random_state, bootstrap);
     };
     
     py::class_<ingenuityml::ensemble::BaggingRegressor, ingenuityml::Estimator, ingenuityml::Regressor>(rf_module, "BaggingRegressor")
         .def(py::init(baggingregressor_init), py::arg("base_estimator"), py::arg("n_estimators") = 10, 
-             py::arg("max_samples") = -1, py::arg("max_features") = -1, py::arg("random_state") = -1)
+             py::arg("max_samples") = -1, py::arg("max_features") = -1, py::arg("random_state") = -1,
+             py::arg("bootstrap") = true)
         .def("fit", &ingenuityml::ensemble::BaggingRegressor::fit)
         .def("predict", &ingenuityml::ensemble::BaggingRegressor::predict);
     
-    auto votingclassifier_init = [](py::list estimators_py, const std::string& voting = "hard") {
+    auto votingclassifier_init = [keep_classifier](py::list estimators_py, const std::string& voting = "hard") {
         std::vector<std::pair<std::string, std::shared_ptr<ingenuityml::Classifier>>> estimators;
         for (auto item : estimators_py) {
             py::tuple est_tuple = py::cast<py::tuple>(item);
-            std::string name = py::cast<std::string>(est_tuple[0]);
-            py::object estimator_obj = est_tuple[1];
-            ingenuityml::Classifier* estimator_ptr = estimator_obj.cast<ingenuityml::Classifier*>();
-            std::shared_ptr<ingenuityml::Classifier> estimator(estimator_ptr, [](ingenuityml::Classifier*) {});
-            estimators.push_back({name, estimator});
+            estimators.push_back({py::cast<std::string>(est_tuple[0]), keep_classifier(est_tuple[1])});
         }
         return new ingenuityml::ensemble::VotingClassifier(estimators, voting);
     };
@@ -2557,15 +4182,11 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("predict_proba", &ingenuityml::ensemble::VotingClassifier::predict_proba)
         .def("classes", &ingenuityml::ensemble::VotingClassifier::classes);
     
-    auto votingregressor_init = [](py::list estimators_py) {
+    auto votingregressor_init = [keep_regressor](py::list estimators_py) {
         std::vector<std::pair<std::string, std::shared_ptr<ingenuityml::Regressor>>> estimators;
         for (auto item : estimators_py) {
             py::tuple est_tuple = py::cast<py::tuple>(item);
-            std::string name = py::cast<std::string>(est_tuple[0]);
-            py::object estimator_obj = est_tuple[1];
-            ingenuityml::Regressor* estimator_ptr = estimator_obj.cast<ingenuityml::Regressor*>();
-            std::shared_ptr<ingenuityml::Regressor> estimator(estimator_ptr, [](ingenuityml::Regressor*) {});
-            estimators.push_back({name, estimator});
+            estimators.push_back({py::cast<std::string>(est_tuple[0]), keep_regressor(est_tuple[1])});
         }
         return new ingenuityml::ensemble::VotingRegressor(estimators);
     };
@@ -2575,19 +4196,13 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("fit", &ingenuityml::ensemble::VotingRegressor::fit)
         .def("predict", &ingenuityml::ensemble::VotingRegressor::predict);
     
-    auto stackingclassifier_init = [](py::list base_estimators_py, py::object meta_classifier_py) {
+    auto stackingclassifier_init = [keep_classifier](py::list base_estimators_py, py::object meta_classifier_py) {
         std::vector<std::pair<std::string, std::shared_ptr<ingenuityml::Classifier>>> base_estimators;
         for (auto item : base_estimators_py) {
             py::tuple est_tuple = py::cast<py::tuple>(item);
-            std::string name = py::cast<std::string>(est_tuple[0]);
-            py::object estimator_obj = est_tuple[1];
-            ingenuityml::Classifier* estimator_ptr = estimator_obj.cast<ingenuityml::Classifier*>();
-            std::shared_ptr<ingenuityml::Classifier> estimator(estimator_ptr, [](ingenuityml::Classifier*) {});
-            base_estimators.push_back({name, estimator});
+            base_estimators.push_back({py::cast<std::string>(est_tuple[0]), keep_classifier(est_tuple[1])});
         }
-        ingenuityml::Classifier* meta_classifier_ptr = meta_classifier_py.cast<ingenuityml::Classifier*>();
-        std::shared_ptr<ingenuityml::Classifier> meta_classifier(meta_classifier_ptr, [](ingenuityml::Classifier*) {});
-        return new ingenuityml::ensemble::StackingClassifier(base_estimators, meta_classifier);
+        return new ingenuityml::ensemble::StackingClassifier(base_estimators, keep_classifier(meta_classifier_py));
     };
     
     py::class_<ingenuityml::ensemble::StackingClassifier, ingenuityml::Estimator, ingenuityml::Classifier>(rf_module, "StackingClassifier")
@@ -2597,19 +4212,13 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("predict_proba", &ingenuityml::ensemble::StackingClassifier::predict_proba)
         .def("classes", &ingenuityml::ensemble::StackingClassifier::classes);
     
-    auto stackingregressor_init = [](py::list base_estimators_py, py::object meta_regressor_py) {
+    auto stackingregressor_init = [keep_regressor](py::list base_estimators_py, py::object meta_regressor_py) {
         std::vector<std::pair<std::string, std::shared_ptr<ingenuityml::Regressor>>> base_estimators;
         for (auto item : base_estimators_py) {
             py::tuple est_tuple = py::cast<py::tuple>(item);
-            std::string name = py::cast<std::string>(est_tuple[0]);
-            py::object estimator_obj = est_tuple[1];
-            ingenuityml::Regressor* estimator_ptr = estimator_obj.cast<ingenuityml::Regressor*>();
-            std::shared_ptr<ingenuityml::Regressor> estimator(estimator_ptr, [](ingenuityml::Regressor*) {});
-            base_estimators.push_back({name, estimator});
+            base_estimators.push_back({py::cast<std::string>(est_tuple[0]), keep_regressor(est_tuple[1])});
         }
-        ingenuityml::Regressor* meta_regressor_ptr = meta_regressor_py.cast<ingenuityml::Regressor*>();
-        std::shared_ptr<ingenuityml::Regressor> meta_regressor(meta_regressor_ptr, [](ingenuityml::Regressor*) {});
-        return new ingenuityml::ensemble::StackingRegressor(base_estimators, meta_regressor);
+        return new ingenuityml::ensemble::StackingRegressor(base_estimators, keep_regressor(meta_regressor_py));
     };
     
     py::class_<ingenuityml::ensemble::StackingRegressor, ingenuityml::Estimator, ingenuityml::Regressor>(rf_module, "StackingRegressor")
@@ -2620,14 +4229,16 @@ PYBIND11_MODULE(ingenuityml, m) {
     // Calibration module
     py::module_ calibration_module = m.def_submodule("calibration", "Probability calibration");
     
-    auto calibratedclassifiercv_init = [](py::object base_estimator_py, const std::string& method = "sigmoid", int cv = 3) {
+    auto calibratedclassifiercv_init = [clone_classifier](py::object base_estimator_py, const std::string& method = "sigmoid", int cv = 5, bool ensemble = true) {
         ingenuityml::Classifier* base_estimator_ptr = base_estimator_py.cast<ingenuityml::Classifier*>();
-        std::shared_ptr<ingenuityml::Classifier> base_estimator(base_estimator_ptr, [](ingenuityml::Classifier*) {});
-        return new ingenuityml::calibration::CalibratedClassifierCV(base_estimator, method, cv);
+        py::object keeper = base_estimator_py;
+        std::shared_ptr<ingenuityml::Classifier> base_estimator(base_estimator_ptr, [keeper](ingenuityml::Classifier*) {});
+        return new ingenuityml::calibration::CalibratedClassifierCV(
+            base_estimator, method, cv, ensemble, clone_classifier(base_estimator_py));
     };
     
     py::class_<ingenuityml::calibration::CalibratedClassifierCV, ingenuityml::Estimator, ingenuityml::Classifier>(calibration_module, "CalibratedClassifierCV")
-        .def(py::init(calibratedclassifiercv_init), py::arg("base_estimator"), py::arg("method") = "sigmoid", py::arg("cv") = 3)
+        .def(py::init(calibratedclassifiercv_init), py::arg("base_estimator"), py::arg("method") = "sigmoid", py::arg("cv") = 5, py::arg("ensemble") = true)
         .def("fit", &ingenuityml::calibration::CalibratedClassifierCV::fit)
         .def("predict", &ingenuityml::calibration::CalibratedClassifierCV::predict_classes)
         .def("predict_proba", &ingenuityml::calibration::CalibratedClassifierCV::predict_proba)
@@ -2702,17 +4313,25 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def(py::init<int, int, int, int, int>(), 
              py::arg("max_depth") = -1, py::arg("min_samples_split") = 2, 
              py::arg("min_samples_leaf") = 1, py::arg("max_features") = -1, py::arg("random_state") = -1)
-        .def("fit", &ingenuityml::tree::ExtraTreeClassifier::fit)
+        .def("fit", static_cast<ingenuityml::Estimator& (ingenuityml::tree::ExtraTreeClassifier::*)(const ingenuityml::MatrixXd&, const ingenuityml::VectorXd&)>(&ingenuityml::tree::ExtraTreeClassifier::fit))
         .def("predict", &ingenuityml::tree::ExtraTreeClassifier::predict_classes)
         .def("predict_proba", &ingenuityml::tree::ExtraTreeClassifier::predict_proba)
-        .def("classes", &ingenuityml::tree::ExtraTreeClassifier::classes);
+        .def("classes", &ingenuityml::tree::ExtraTreeClassifier::classes)
+        .def("get_params", &ingenuityml::tree::ExtraTreeClassifier::get_params)
+        .def("set_params", &ingenuityml::tree::ExtraTreeClassifier::set_params);
     
     py::class_<ingenuityml::tree::ExtraTreeRegressor, ingenuityml::Estimator, ingenuityml::Regressor>(tree_module, "ExtraTreeRegressor")
         .def(py::init<int, int, int, int, int>(), 
              py::arg("max_depth") = -1, py::arg("min_samples_split") = 2, 
              py::arg("min_samples_leaf") = 1, py::arg("max_features") = -1, py::arg("random_state") = -1)
-        .def("fit", &ingenuityml::tree::ExtraTreeRegressor::fit)
-        .def("predict", &ingenuityml::tree::ExtraTreeRegressor::predict);
+        .def("fit", static_cast<ingenuityml::Estimator& (ingenuityml::tree::ExtraTreeRegressor::*)(const ingenuityml::MatrixXd&, const ingenuityml::VectorXd&)>(&ingenuityml::tree::ExtraTreeRegressor::fit))
+        .def("fit", [](ingenuityml::tree::ExtraTreeRegressor& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, const ingenuityml::VectorXd& sample_weight) -> ingenuityml::tree::ExtraTreeRegressor& {
+            self.fit(X, y, sample_weight);
+            return self;
+        }, py::arg("X"), py::arg("y"), py::arg("sample_weight"))
+        .def("predict", &ingenuityml::tree::ExtraTreeRegressor::predict)
+        .def("get_params", &ingenuityml::tree::ExtraTreeRegressor::get_params)
+        .def("set_params", &ingenuityml::tree::ExtraTreeRegressor::set_params);
     
     // Outlier detection module
     py::module_ outlier_module = m.def_submodule("outlier_detection", "Outlier detection");
@@ -2919,6 +4538,15 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::manifold::MDS::is_fitted)
         .def("embedding", &ingenuityml::manifold::MDS::embedding);
 
+    py::class_<ingenuityml::manifold::ClassicalMDS, ingenuityml::Estimator, ingenuityml::Transformer>(manifold_module, "ClassicalMDS")
+        .def(py::init<int>(), py::arg("n_components") = 2)
+        .def("fit", &ingenuityml::manifold::ClassicalMDS::fit)
+        .def("transform", &ingenuityml::manifold::ClassicalMDS::transform)
+        .def("fit_transform", &ingenuityml::manifold::ClassicalMDS::fit_transform)
+        .def("embedding", &ingenuityml::manifold::ClassicalMDS::embedding)
+        .def("eigenvalues", &ingenuityml::manifold::ClassicalMDS::eigenvalues)
+        .def("is_fitted", &ingenuityml::manifold::ClassicalMDS::is_fitted);
+
     py::class_<ingenuityml::manifold::Isomap, ingenuityml::Estimator, ingenuityml::Transformer>(manifold_module, "Isomap")
         .def(py::init<int, int>(), py::arg("n_components") = 2, py::arg("n_neighbors") = 5)
         .def("fit", &ingenuityml::manifold::Isomap::fit)
@@ -3106,7 +4734,8 @@ PYBIND11_MODULE(ingenuityml, m) {
              py::arg("gamma") = 1.0, py::arg("n_neighbors") = 10, py::arg("random_state") = -1)
         .def("fit", &ingenuityml::cluster::SpectralClustering::fit)
         .def("fit_predict", &ingenuityml::cluster::SpectralClustering::fit_predict)
-        .def("labels", &ingenuityml::cluster::SpectralClustering::labels);
+        .def("labels", &ingenuityml::cluster::SpectralClustering::labels)
+        .def("embedding", &ingenuityml::cluster::SpectralClustering::embedding);
     
     // Helper lambda for optional y parameter in MiniBatchKMeans
     auto minibatch_kmeans_fit = [](ingenuityml::cluster::MiniBatchKMeans& self, const ingenuityml::MatrixXd& X, py::object y_py = py::none()) -> ingenuityml::Estimator& {
@@ -3115,10 +4744,16 @@ PYBIND11_MODULE(ingenuityml, m) {
     };
     
     py::class_<ingenuityml::cluster::MiniBatchKMeans, ingenuityml::Estimator>(cluster_module, "MiniBatchKMeans")
-        .def(py::init<int, int, double, int, int>(), 
-             py::arg("n_clusters") = 8, py::arg("max_iter") = 100, 
-             py::arg("tol") = 1e-4, py::arg("batch_size") = 100, py::arg("random_state") = -1)
+        .def(py::init<int, int, double, int, int, int, double, std::string>(),
+             py::arg("n_clusters") = 8, py::arg("max_iter") = 100,
+             py::arg("tol") = 0.0, py::arg("batch_size") = 1024, py::arg("random_state") = -1,
+             py::arg("max_no_improvement") = 10, py::arg("reassignment_ratio") = 0.01,
+             py::arg("init") = "k-means++")
         .def("fit", minibatch_kmeans_fit, py::arg("X"), py::arg("y") = py::none(), py::return_value_policy::reference)
+        .def("partial_fit", [](ingenuityml::cluster::MiniBatchKMeans& self, const ingenuityml::MatrixXd& X, py::object y_py) -> ingenuityml::Estimator& {
+            ingenuityml::VectorXd y = y_py.is_none() ? ingenuityml::VectorXd::Zero(X.rows()) : py::cast<ingenuityml::VectorXd>(y_py);
+            return self.partial_fit(X, y);
+        }, py::arg("X"), py::arg("y") = py::none(), py::return_value_policy::reference)
         .def("fit_predict", &ingenuityml::cluster::MiniBatchKMeans::fit_predict)
         .def("predict", &ingenuityml::cluster::MiniBatchKMeans::predict)
         .def("cluster_centers", &ingenuityml::cluster::MiniBatchKMeans::cluster_centers)
@@ -3142,9 +4777,10 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::cluster::MeanShift::is_fitted);
 
     py::class_<ingenuityml::cluster::OPTICS, ingenuityml::Estimator>(cluster_module, "OPTICS")
-        .def(py::init<int, double, const std::string&, double>(), 
-             py::arg("min_samples") = 5, py::arg("max_eps") = std::numeric_limits<double>::infinity(), 
-             py::arg("metric") = "euclidean", py::arg("eps") = -1.0)
+        .def(py::init<int, double, const std::string&, double, const std::string&, double, bool, int>(),
+             py::arg("min_samples") = 5, py::arg("max_eps") = std::numeric_limits<double>::infinity(),
+             py::arg("metric") = "euclidean", py::arg("eps") = -1.0, py::arg("cluster_method") = "xi",
+             py::arg("xi") = 0.05, py::arg("predecessor_correction") = true, py::arg("min_cluster_size") = -1)
         .def("fit", [](ingenuityml::cluster::OPTICS& self, const ingenuityml::MatrixXd& X, py::object y) -> ingenuityml::cluster::OPTICS& {
             ingenuityml::VectorXd y_vec = y.is_none() ? ingenuityml::VectorXd() : y.cast<ingenuityml::VectorXd>();
             return static_cast<ingenuityml::cluster::OPTICS&>(self.fit(X, y_vec));
@@ -3155,13 +4791,20 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("reachability", &ingenuityml::cluster::OPTICS::reachability)
         .def("ordering", &ingenuityml::cluster::OPTICS::ordering)
         .def("core_distances", &ingenuityml::cluster::OPTICS::core_distances)
+        .def("predecessor", &ingenuityml::cluster::OPTICS::predecessor)
         .def("get_params", &ingenuityml::cluster::OPTICS::get_params)
         .def("set_params", &ingenuityml::cluster::OPTICS::set_params)
         .def("is_fitted", &ingenuityml::cluster::OPTICS::is_fitted);
 
     py::class_<ingenuityml::cluster::Birch, ingenuityml::Estimator>(cluster_module, "Birch")
-        .def(py::init<int, double, int>(), 
-             py::arg("n_clusters") = 8, py::arg("threshold") = 0.5, py::arg("branching_factor") = 50)
+        .def(py::init([](py::object n_clusters, double threshold, int branching_factor) {
+                 int resolved = -1;
+                 if (!n_clusters.is_none()) {
+                     resolved = n_clusters.cast<int>();
+                 }
+                 return std::make_unique<ingenuityml::cluster::Birch>(resolved, threshold, branching_factor);
+             }),
+             py::arg("n_clusters") = 3, py::arg("threshold") = 0.5, py::arg("branching_factor") = 50)
         .def("fit", [](ingenuityml::cluster::Birch& self, const ingenuityml::MatrixXd& X, py::object y) -> ingenuityml::cluster::Birch& {
             ingenuityml::VectorXd y_vec = y.is_none() ? ingenuityml::VectorXd() : y.cast<ingenuityml::VectorXd>();
             return static_cast<ingenuityml::cluster::Birch&>(self.fit(X, y_vec));
@@ -3170,6 +4813,7 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("predict", &ingenuityml::cluster::Birch::predict)
         .def("labels", &ingenuityml::cluster::Birch::labels)
         .def("subcluster_centers", &ingenuityml::cluster::Birch::subcluster_centers)
+        .def("subcluster_labels", &ingenuityml::cluster::Birch::subcluster_labels)
         .def("get_params", &ingenuityml::cluster::Birch::get_params)
         .def("set_params", &ingenuityml::cluster::Birch::set_params)
         .def("is_fitted", &ingenuityml::cluster::Birch::is_fitted);

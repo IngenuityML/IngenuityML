@@ -1,5 +1,6 @@
 #include "ingenuityml/pipeline.hpp"
 #include "ingenuityml/base.hpp"
+#include <map>
 #include <stdexcept>
 #include <algorithm>
 
@@ -154,15 +155,23 @@ Params Pipeline::get_params() const {
 }
 
 Estimator& Pipeline::set_params(const Params& params) {
-    // Extract step-specific parameters and set them
-    // This is a simplified version - full implementation would need
-    // to parse nested parameter names
-    for (auto& step : steps_) {
-        Params step_params;
-        // Extract relevant params for this step
-        // For now, we'll just call set_params with empty params
-        // A full implementation would need to parse parameter prefixes
-        step.second->set_params(step_params);
+    if (params.empty()) {
+        return *this;
+    }
+    std::map<std::string, Params> grouped;
+    for (const auto& entry : params) {
+        const auto split = entry.first.find("__");
+        if (split == std::string::npos) {
+            throw std::invalid_argument("Unknown parameter: " + entry.first);
+        }
+        grouped[entry.first.substr(0, split)][entry.first.substr(split + 2)] = entry.second;
+    }
+    for (const auto& group : grouped) {
+        std::shared_ptr<Estimator> step = get_step(group.first);
+        if (!step) {
+            throw std::invalid_argument("Unknown pipeline step: " + group.first);
+        }
+        step->set_params(group.second);
     }
     return *this;
 }
@@ -250,12 +259,24 @@ Params FeatureUnion::get_params() const {
 }
 
 Estimator& FeatureUnion::set_params(const Params& params) {
-    // Extract transformer-specific parameters and set them
-    // This is a simplified version
-    for (auto& transformer_pair : transformers_) {
-        Params transformer_params;
-        // For now, we'll just call set_params with empty params
-        // A full implementation would need to parse parameter prefixes
+    if (params.empty()) {
+        return *this;
+    }
+    std::map<std::string, Params> grouped;
+    for (const auto& entry : params) {
+        const auto split = entry.first.find("__");
+        if (split == std::string::npos) {
+            throw std::invalid_argument("Unknown parameter: " + entry.first);
+        }
+        grouped[entry.first.substr(0, split)][entry.first.substr(split + 2)] = entry.second;
+    }
+    for (const auto& group : grouped) {
+        std::shared_ptr<Transformer> transformer = get_transformer(group.first);
+        auto estimator = std::dynamic_pointer_cast<Estimator>(transformer);
+        if (!estimator) {
+            throw std::invalid_argument("Unknown FeatureUnion transformer: " + group.first);
+        }
+        estimator->set_params(group.second);
     }
     return *this;
 }

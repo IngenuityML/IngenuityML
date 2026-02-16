@@ -100,5 +100,30 @@ public:
     MatrixXd embedding() const { return embedding_; }
 };
 
+/**
+ * ClassicalMDS - Torgerson MDS / principal coordinates analysis.
+ * Euclidean distances, double centering, then the leading eigenvectors.
+ */
+class ClassicalMDS : public Estimator, public Transformer {
+private:
+    int n_components_;
+    bool fitted_ = false;
+    MatrixXd embedding_;
+    VectorXd eigenvalues_;
+
+public:
+    explicit ClassicalMDS(int n_components = 2) : n_components_(n_components) {}
+
+    Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    MatrixXd transform(const MatrixXd& X) const override;
+    MatrixXd inverse_transform(const MatrixXd& X) const override;
+    MatrixXd fit_transform(const MatrixXd& X, const VectorXd& y) override;
+    Params get_params() const override;
+    Estimator& set_params(const Params& params) override;
+    bool is_fitted() const override { return fitted_; }
+    MatrixXd embedding() const { return embedding_; }
+    VectorXd eigenvalues() const { return eigenvalues_; }
+};
+
 } // namespace manifold
 } // namespace ingenuityml

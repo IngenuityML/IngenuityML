@@ -77,9 +77,12 @@ private:
     bool fit_intercept_;
     bool copy_X_;
     int n_jobs_;
+    int max_iter_;
+    double tol_;
 
 public:
-    Lasso(double alpha = 1.0, bool fit_intercept = true, bool copy_X = true, int n_jobs = 1);
+    Lasso(double alpha = 1.0, bool fit_intercept = true, bool copy_X = true, int n_jobs = 1,
+          int max_iter = 1000, double tol = 1e-4);
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     VectorXd predict(const MatrixXd& X) const override;
@@ -136,6 +139,8 @@ private:
     int random_state_;
     std::vector<int> classes_;
     int n_classes_;
+    MatrixXd coef_multi_;
+    VectorXd intercept_multi_;
 
 public:
     LogisticRegression(double C = 1.0, bool fit_intercept = true, int max_iter = 100, 
@@ -995,8 +1000,8 @@ public:
  */
 class MultiTaskLasso : public Estimator, public Regressor {
 private:
-    VectorXd coef_;
-    double intercept_;
+    MatrixXd coef_;
+    VectorXd intercept_;
     bool fitted_;
     double alpha_;
     bool fit_intercept_;
@@ -1007,13 +1012,15 @@ public:
     MultiTaskLasso(double alpha = 1.0, bool fit_intercept = true, int max_iter = 1000, double tol = 1e-4);
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& fit_tasks(const MatrixXd& X, const MatrixXd& Y);
     VectorXd predict(const MatrixXd& X) const override;
+    MatrixXd predict_tasks(const MatrixXd& X) const;
     Params get_params() const override;
     Estimator& set_params(const Params& params) override;
     bool is_fitted() const override;
 
-    VectorXd coef() const { return coef_; }
-    double intercept() const { return intercept_; }
+    const MatrixXd& coef() const { return coef_; }
+    const VectorXd& intercept() const { return intercept_; }
 };
 
 /**
@@ -1021,8 +1028,8 @@ public:
  */
 class MultiTaskLassoCV : public Estimator, public Regressor {
 private:
-    VectorXd coef_;
-    double intercept_;
+    MatrixXd coef_;
+    VectorXd intercept_;
     bool fitted_;
     std::vector<double> alphas_;
     double best_alpha_;
@@ -1036,14 +1043,16 @@ public:
                      bool fit_intercept = true, int max_iter = 1000, double tol = 1e-4);
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& fit_tasks(const MatrixXd& X, const MatrixXd& Y);
     VectorXd predict(const MatrixXd& X) const override;
+    MatrixXd predict_tasks(const MatrixXd& X) const;
     Params get_params() const override;
     Estimator& set_params(const Params& params) override;
     bool is_fitted() const override;
 
     double best_alpha() const { return best_alpha_; }
-    VectorXd coef() const { return coef_; }
-    double intercept() const { return intercept_; }
+    const MatrixXd& coef() const { return coef_; }
+    const VectorXd& intercept() const { return intercept_; }
 };
 
 /**
@@ -1051,8 +1060,8 @@ public:
  */
 class MultiTaskElasticNet : public Estimator, public Regressor {
 private:
-    VectorXd coef_;
-    double intercept_;
+    MatrixXd coef_;
+    VectorXd intercept_;
     bool fitted_;
     double alpha_;
     double l1_ratio_;
@@ -1065,13 +1074,15 @@ public:
                         int max_iter = 1000, double tol = 1e-4);
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& fit_tasks(const MatrixXd& X, const MatrixXd& Y);
     VectorXd predict(const MatrixXd& X) const override;
+    MatrixXd predict_tasks(const MatrixXd& X) const;
     Params get_params() const override;
     Estimator& set_params(const Params& params) override;
     bool is_fitted() const override;
 
-    VectorXd coef() const { return coef_; }
-    double intercept() const { return intercept_; }
+    const MatrixXd& coef() const { return coef_; }
+    const VectorXd& intercept() const { return intercept_; }
 };
 
 /**
@@ -1079,8 +1090,8 @@ public:
  */
 class MultiTaskElasticNetCV : public Estimator, public Regressor {
 private:
-    VectorXd coef_;
-    double intercept_;
+    MatrixXd coef_;
+    VectorXd intercept_;
     bool fitted_;
     std::vector<double> alphas_;
     std::vector<double> l1_ratios_;
@@ -1098,15 +1109,17 @@ public:
                           int max_iter = 1000, double tol = 1e-4);
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& fit_tasks(const MatrixXd& X, const MatrixXd& Y);
     VectorXd predict(const MatrixXd& X) const override;
+    MatrixXd predict_tasks(const MatrixXd& X) const;
     Params get_params() const override;
     Estimator& set_params(const Params& params) override;
     bool is_fitted() const override;
 
     double best_alpha() const { return best_alpha_; }
     double best_l1_ratio() const { return best_l1_ratio_; }
-    VectorXd coef() const { return coef_; }
-    double intercept() const { return intercept_; }
+    const MatrixXd& coef() const { return coef_; }
+    const VectorXd& intercept() const { return intercept_; }
 };
 
 } // namespace linear_model

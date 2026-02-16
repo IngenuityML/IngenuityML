@@ -1,0 +1,65 @@
+#pragma once
+
+#include "base.hpp"
+#include <string>
+
+namespace ingenuityml {
+namespace kernel_ridge {
+
+/**
+ * Kernel ridge regression.
+ * Solves (K + alpha I) dual = y and predicts with K(X, X_train) dual.
+ * A non-positive gamma means 1 / n_features, matching sklearn's gamma=None.
+ */
+class KernelRidge : public Estimator, public Regressor {
+private:
+    double alpha_;
+    std::string kernel_;
+    double gamma_;
+    double degree_;
+    double coef0_;
+    double gamma_used_;
+    MatrixXd X_fit_;
+    VectorXd dual_coef_;
+    bool fitted_;
+
+public:
+    KernelRidge(double alpha = 1.0, const std::string& kernel = "linear",
+                double gamma = -1.0, double degree = 3.0, double coef0 = 1.0);
+
+    Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    VectorXd predict(const MatrixXd& X) const override;
+    Params get_params() const override;
+    Estimator& set_params(const Params& params) override;
+    bool is_fitted() const override { return fitted_; }
+
+    VectorXd dual_coef() const { return dual_coef_; }
+
+private:
+    double kernel_function(const VectorXd& x1, const VectorXd& x2) const;
+    MatrixXd compute_kernel(const MatrixXd& A, const MatrixXd& B) const;
+};
+
+/**
+ * Centers a kernel matrix the way sklearn.preprocessing.KernelCenterer does.
+ */
+class KernelCenterer : public Estimator, public Transformer {
+private:
+    VectorXd column_means_;
+    double grand_mean_;
+    bool fitted_;
+
+public:
+    KernelCenterer();
+
+    Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    MatrixXd transform(const MatrixXd& X) const override;
+    MatrixXd inverse_transform(const MatrixXd& X) const override;
+    MatrixXd fit_transform(const MatrixXd& X, const VectorXd& y) override;
+    Params get_params() const override;
+    Estimator& set_params(const Params& params) override;
+    bool is_fitted() const override { return fitted_; }
+};
+
+} // namespace kernel_ridge
+} // namespace ingenuityml

@@ -37,6 +37,7 @@ public:
     );
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight);
     VectorXi predict_classes(const MatrixXd& X) const override;
     MatrixXd predict_proba(const MatrixXd& X) const override;
     VectorXd decision_function(const MatrixXd& X) const override;
@@ -44,13 +45,6 @@ public:
     Estimator& set_params(const Params& params) override;
     bool is_fitted() const override { return fitted_; }
     VectorXi classes() const { return classes_; }
-
-private:
-    std::unique_ptr<TreeNode> build_tree_recursive(const MatrixXd& X, const VectorXi& y,
-                                                  const std::vector<int>& samples, int depth,
-                                                  std::mt19937& rng);
-    std::pair<int, double> find_random_split(const MatrixXd& X, const VectorXi& y,
-                                            const std::vector<int>& samples, std::mt19937& rng);
 };
 
 /**
@@ -77,17 +71,12 @@ public:
     );
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight);
     VectorXd predict(const MatrixXd& X) const override;
+    VectorXi apply(const MatrixXd& X) const;
     Params get_params() const override;
     Estimator& set_params(const Params& params) override;
     bool is_fitted() const override { return fitted_; }
-
-private:
-    std::unique_ptr<TreeNode> build_tree_recursive(const MatrixXd& X, const VectorXd& y,
-                                                  const std::vector<int>& samples, int depth,
-                                                  std::mt19937& rng);
-    std::pair<int, double> find_random_split(const MatrixXd& X, const VectorXd& y,
-                                            const std::vector<int>& samples, std::mt19937& rng);
 };
 
 } // namespace tree

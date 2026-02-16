@@ -18,6 +18,7 @@ private:
     int random_state_;
     int n_features_;
     bool fitted_ = false;
+    std::vector<int> classes_;
     std::vector<tree::DecisionTreeClassifier> trees_;
 
 public:

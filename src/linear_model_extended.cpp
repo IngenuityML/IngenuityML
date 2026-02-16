@@ -2988,29 +2988,152 @@ bool TweedieRegressor::is_fitted() const {
     return fitted_;
 }
 
+void fit_multitask_enet(const MatrixXd& X, const MatrixXd& Y, double alpha, double l1_ratio,
+                        bool fit_intercept, int max_iter, double tol,
+                        MatrixXd& coef, VectorXd& intercept) {
+    if (Y.rows() != X.rows()) {
+        throw std::invalid_argument("X and Y must have the same number of rows");
+    }
+    if (Y.cols() < 1) {
+        throw std::invalid_argument("Y must have at least one task");
+    }
+    const Eigen::Index n_samples = X.rows();
+    const Eigen::Index n_features = X.cols();
+    const Eigen::Index n_tasks = Y.cols();
+
+    MatrixXd Xc = X;
+    MatrixXd Yc = Y;
+    VectorXd x_mean = VectorXd::Zero(n_features);
+    VectorXd y_mean = VectorXd::Zero(n_tasks);
+    if (fit_intercept) {
+        x_mean = X.colwise().mean();
+        y_mean = Y.colwise().mean();
+        Xc.rowwise() -= x_mean.transpose();
+        Yc.rowwise() -= y_mean.transpose();
+    }
+
+    MatrixXd W = MatrixXd::Zero(n_tasks, n_features);
+    MatrixXd R = Yc;
+    VectorXd col_norm2(n_features);
+    for (Eigen::Index j = 0; j < n_features; ++j) {
+        col_norm2(j) = Xc.col(j).squaredNorm();
+    }
+    const double l1 = alpha * l1_ratio * static_cast<double>(n_samples);
+    const double l2 = alpha * (1.0 - l1_ratio) * static_cast<double>(n_samples);
+    const double gap_tol = tol * Yc.squaredNorm();
+
+    auto duality_gap = [&]() {
+        const double r_norm2 = R.squaredNorm();
+        const double w_l2 = (l2 > 0.0) ? W.squaredNorm() : 0.0;
+        const double ry = (R.array() * Yc.array()).sum();
+        double dual_norm = 0.0;
+        double xta_sq = 0.0;
+        double w_l21 = 0.0;
+        for (Eigen::Index j = 0; j < n_features; ++j) {
+            double row_sq = 0.0;
+            for (Eigen::Index t = 0; t < n_tasks; ++t) {
+                const double xta = Xc.col(j).dot(R.col(t)) - l2 * W(t, j);
+                row_sq += xta * xta;
+            }
+            xta_sq += row_sq;
+            dual_norm = std::max(dual_norm, std::sqrt(row_sq));
+            w_l21 += W.col(j).norm();
+        }
+        if (l1 == 0.0) {
+            if (l2 == 0.0) {
+                return xta_sq;
+            }
+            return r_norm2 + 0.5 * l2 * w_l2 - ry + xta_sq / (2.0 * l2);
+        }
+        const double primal = 0.5 * (r_norm2 + l2 * w_l2) + l1 * w_l21;
+        const double scale = dual_norm > l1 ? l1 / dual_norm : 1.0;
+        const double dual = -0.5 * scale * scale * (r_norm2 + l2 * w_l2) + scale * ry;
+        return primal - dual;
+    };
+
+    if (duality_gap() <= gap_tol) {
+        coef = W;
+        intercept = y_mean - W * x_mean;
+        return;
+    }
+
+    for (int n_iter = 0; n_iter < max_iter; ++n_iter) {
+        double w_max = 0.0;
+        double d_w_max = 0.0;
+        for (Eigen::Index j = 0; j < n_features; ++j) {
+            if (col_norm2(j) == 0.0) {
+                continue;
+            }
+            VectorXd tmp(n_tasks);
+            for (Eigen::Index t = 0; t < n_tasks; ++t) {
+                tmp(t) = Xc.col(j).dot(R.col(t)) + W(t, j) * col_norm2(j);
+            }
+            const double nn = tmp.norm();
+            const double denom = col_norm2(j) + l2;
+            VectorXd next = VectorXd::Zero(n_tasks);
+            if (nn > 0.0 && denom > 0.0) {
+                next = tmp * (std::max(1.0 - l1 / nn, 0.0) / denom);
+            }
+            for (Eigen::Index t = 0; t < n_tasks; ++t) {
+                const double delta = W(t, j) - next(t);
+                if (delta != 0.0) {
+                    R.col(t) += delta * Xc.col(j);
+                }
+                W(t, j) = next(t);
+                w_max = std::max(w_max, std::abs(next(t)));
+                d_w_max = std::max(d_w_max, std::abs(delta));
+            }
+        }
+        if (w_max == 0.0 || d_w_max / w_max <= tol || n_iter == max_iter - 1) {
+            if (duality_gap() <= gap_tol || n_iter == max_iter - 1) {
+                break;
+            }
+        }
+    }
+
+    coef = W;
+    intercept = y_mean - W * x_mean;
+}
+
 MultiTaskLasso::MultiTaskLasso(double alpha, bool fit_intercept, int max_iter, double tol)
-    : coef_(), intercept_(0.0), fitted_(false), alpha_(alpha),
+    : coef_(), intercept_(), fitted_(false), alpha_(alpha),
       fit_intercept_(fit_intercept), max_iter_(max_iter), tol_(tol) {}
 
 Estimator& MultiTaskLasso::fit(const MatrixXd& X, const VectorXd& y) {
+    MatrixXd Y(y.size(), 1);
+    Y.col(0) = y;
+    return fit_tasks(X, Y);
+}
+
+Estimator& MultiTaskLasso::fit_tasks(const MatrixXd& X, const MatrixXd& Y) {
     if (alpha_ <= 0.0) {
         throw std::invalid_argument("alpha must be positive");
     }
-    validation::check_X_y(X, y);
-    fit_lasso_coordinate_descent(X, y, alpha_, 1.0, fit_intercept_, max_iter_, tol_, coef_, intercept_);
+    if (Y.rows() != X.rows()) {
+        throw std::invalid_argument("X and Y must have the same number of rows");
+    }
+    fit_multitask_enet(X, Y, alpha_, 1.0, fit_intercept_, max_iter_, tol_, coef_, intercept_);
     fitted_ = true;
     return *this;
 }
 
 VectorXd MultiTaskLasso::predict(const MatrixXd& X) const {
+    MatrixXd preds = predict_tasks(X);
+    if (preds.cols() != 1) {
+        throw std::invalid_argument("MultiTaskLasso.predict expects a single task");
+    }
+    return preds.col(0);
+}
+
+MatrixXd MultiTaskLasso::predict_tasks(const MatrixXd& X) const {
     if (!fitted_) {
         throw std::runtime_error("MultiTaskLasso must be fitted before predict");
     }
-    if (X.cols() != coef_.size()) {
+    if (X.cols() != coef_.cols()) {
         throw std::runtime_error("X must have the same number of features as training data");
     }
-    VectorXd preds = X * coef_;
-    preds.array() += intercept_;
+    MatrixXd preds = X * coef_.transpose();
+    preds.rowwise() += intercept_.transpose();
     return preds;
 }
 
@@ -3037,11 +3160,19 @@ bool MultiTaskLasso::is_fitted() const {
 
 MultiTaskLassoCV::MultiTaskLassoCV(const std::vector<double>& alphas, int cv_folds,
                                    bool fit_intercept, int max_iter, double tol)
-    : coef_(), intercept_(0.0), fitted_(false), alphas_(alphas), best_alpha_(0.0),
+    : coef_(), intercept_(), fitted_(false), alphas_(alphas), best_alpha_(0.0),
       cv_folds_(cv_folds), fit_intercept_(fit_intercept), max_iter_(max_iter), tol_(tol) {}
 
 Estimator& MultiTaskLassoCV::fit(const MatrixXd& X, const VectorXd& y) {
-    validation::check_X_y(X, y);
+    MatrixXd Y(y.size(), 1);
+    Y.col(0) = y;
+    return fit_tasks(X, Y);
+}
+
+Estimator& MultiTaskLassoCV::fit_tasks(const MatrixXd& X, const MatrixXd& Y) {
+    if (Y.rows() != X.rows()) {
+        throw std::invalid_argument("X and Y must have the same number of rows");
+    }
     if (alphas_.empty()) {
         throw std::invalid_argument("alphas must not be empty");
     }
@@ -3049,8 +3180,8 @@ Estimator& MultiTaskLassoCV::fit(const MatrixXd& X, const VectorXd& y) {
         throw std::invalid_argument("cv_folds must be at least 2");
     }
 
-    model_selection::KFold kfold(cv_folds_, true, 42);
-    auto splits = kfold.split(X, y);
+    model_selection::KFold kfold(cv_folds_, false, 0);
+    auto splits = kfold.split(X, VectorXd::Zero(X.rows()));
 
     double best_mse = std::numeric_limits<double>::infinity();
     double best_alpha = alphas_.front();
@@ -3063,28 +3194,25 @@ Estimator& MultiTaskLassoCV::fit(const MatrixXd& X, const VectorXd& y) {
         for (const auto& split : splits) {
             const auto& train_idx = split.first;
             const auto& test_idx = split.second;
-
             MatrixXd X_train(train_idx.size(), X.cols());
-            VectorXd y_train(train_idx.size());
+            MatrixXd Y_train(train_idx.size(), Y.cols());
             MatrixXd X_test(test_idx.size(), X.cols());
-            VectorXd y_test(test_idx.size());
-
+            MatrixXd Y_test(test_idx.size(), Y.cols());
             for (size_t i = 0; i < train_idx.size(); ++i) {
                 X_train.row(i) = X.row(train_idx[i]);
-                y_train(i) = y(train_idx[i]);
+                Y_train.row(i) = Y.row(train_idx[i]);
             }
             for (size_t i = 0; i < test_idx.size(); ++i) {
                 X_test.row(i) = X.row(test_idx[i]);
-                y_test(i) = y(test_idx[i]);
+                Y_test.row(i) = Y.row(test_idx[i]);
             }
-
-            VectorXd coef_fold;
-            double intercept_fold = 0.0;
-            fit_lasso_coordinate_descent(X_train, y_train, alpha, 1.0, fit_intercept_,
-                                         max_iter_, tol_, coef_fold, intercept_fold);
-            VectorXd preds = X_test * coef_fold;
-            preds.array() += intercept_fold;
-            mse_sum += metrics::mean_squared_error(y_test, preds);
+            MatrixXd coef_fold;
+            VectorXd intercept_fold;
+            fit_multitask_enet(X_train, Y_train, alpha, 1.0, fit_intercept_, max_iter_, tol_,
+                               coef_fold, intercept_fold);
+            MatrixXd preds = X_test * coef_fold.transpose();
+            preds.rowwise() += intercept_fold.transpose();
+            mse_sum += (preds - Y_test).squaredNorm() / static_cast<double>(preds.size());
         }
         double mse = mse_sum / static_cast<double>(splits.size());
         if (mse < best_mse) {
@@ -3094,20 +3222,28 @@ Estimator& MultiTaskLassoCV::fit(const MatrixXd& X, const VectorXd& y) {
     }
 
     best_alpha_ = best_alpha;
-    fit_lasso_coordinate_descent(X, y, best_alpha_, 1.0, fit_intercept_, max_iter_, tol_, coef_, intercept_);
+    fit_multitask_enet(X, Y, best_alpha_, 1.0, fit_intercept_, max_iter_, tol_, coef_, intercept_);
     fitted_ = true;
     return *this;
 }
 
 VectorXd MultiTaskLassoCV::predict(const MatrixXd& X) const {
+    MatrixXd preds = predict_tasks(X);
+    if (preds.cols() != 1) {
+        throw std::invalid_argument("MultiTaskLassoCV.predict expects a single task");
+    }
+    return preds.col(0);
+}
+
+MatrixXd MultiTaskLassoCV::predict_tasks(const MatrixXd& X) const {
     if (!fitted_) {
         throw std::runtime_error("MultiTaskLassoCV must be fitted before predict");
     }
-    if (X.cols() != coef_.size()) {
+    if (X.cols() != coef_.cols()) {
         throw std::runtime_error("X must have the same number of features as training data");
     }
-    VectorXd preds = X * coef_;
-    preds.array() += intercept_;
+    MatrixXd preds = X * coef_.transpose();
+    preds.rowwise() += intercept_.transpose();
     return preds;
 }
 
@@ -3136,31 +3272,47 @@ bool MultiTaskLassoCV::is_fitted() const {
 
 MultiTaskElasticNet::MultiTaskElasticNet(double alpha, double l1_ratio, bool fit_intercept,
                                          int max_iter, double tol)
-    : coef_(), intercept_(0.0), fitted_(false), alpha_(alpha), l1_ratio_(l1_ratio),
+    : coef_(), intercept_(), fitted_(false), alpha_(alpha), l1_ratio_(l1_ratio),
       fit_intercept_(fit_intercept), max_iter_(max_iter), tol_(tol) {}
 
 Estimator& MultiTaskElasticNet::fit(const MatrixXd& X, const VectorXd& y) {
+    MatrixXd Y(y.size(), 1);
+    Y.col(0) = y;
+    return fit_tasks(X, Y);
+}
+
+Estimator& MultiTaskElasticNet::fit_tasks(const MatrixXd& X, const MatrixXd& Y) {
     if (alpha_ <= 0.0) {
         throw std::invalid_argument("alpha must be positive");
     }
     if (l1_ratio_ < 0.0 || l1_ratio_ > 1.0) {
         throw std::invalid_argument("l1_ratio must be between 0 and 1");
     }
-    validation::check_X_y(X, y);
-    fit_lasso_coordinate_descent(X, y, alpha_, l1_ratio_, fit_intercept_, max_iter_, tol_, coef_, intercept_);
+    if (Y.rows() != X.rows()) {
+        throw std::invalid_argument("X and Y must have the same number of rows");
+    }
+    fit_multitask_enet(X, Y, alpha_, l1_ratio_, fit_intercept_, max_iter_, tol_, coef_, intercept_);
     fitted_ = true;
     return *this;
 }
 
 VectorXd MultiTaskElasticNet::predict(const MatrixXd& X) const {
+    MatrixXd preds = predict_tasks(X);
+    if (preds.cols() != 1) {
+        throw std::invalid_argument("MultiTaskElasticNet.predict expects a single task");
+    }
+    return preds.col(0);
+}
+
+MatrixXd MultiTaskElasticNet::predict_tasks(const MatrixXd& X) const {
     if (!fitted_) {
         throw std::runtime_error("MultiTaskElasticNet must be fitted before predict");
     }
-    if (X.cols() != coef_.size()) {
+    if (X.cols() != coef_.cols()) {
         throw std::runtime_error("X must have the same number of features as training data");
     }
-    VectorXd preds = X * coef_;
-    preds.array() += intercept_;
+    MatrixXd preds = X * coef_.transpose();
+    preds.rowwise() += intercept_.transpose();
     return preds;
 }
 
@@ -3191,12 +3343,20 @@ MultiTaskElasticNetCV::MultiTaskElasticNetCV(const std::vector<double>& alphas,
                                              const std::vector<double>& l1_ratios,
                                              int cv_folds, bool fit_intercept,
                                              int max_iter, double tol)
-    : coef_(), intercept_(0.0), fitted_(false), alphas_(alphas), l1_ratios_(l1_ratios),
+    : coef_(), intercept_(), fitted_(false), alphas_(alphas), l1_ratios_(l1_ratios),
       best_alpha_(0.0), best_l1_ratio_(0.0), cv_folds_(cv_folds),
       fit_intercept_(fit_intercept), max_iter_(max_iter), tol_(tol) {}
 
 Estimator& MultiTaskElasticNetCV::fit(const MatrixXd& X, const VectorXd& y) {
-    validation::check_X_y(X, y);
+    MatrixXd Y(y.size(), 1);
+    Y.col(0) = y;
+    return fit_tasks(X, Y);
+}
+
+Estimator& MultiTaskElasticNetCV::fit_tasks(const MatrixXd& X, const MatrixXd& Y) {
+    if (Y.rows() != X.rows()) {
+        throw std::invalid_argument("X and Y must have the same number of rows");
+    }
     if (alphas_.empty() || l1_ratios_.empty()) {
         throw std::invalid_argument("alphas and l1_ratios must not be empty");
     }
@@ -3204,8 +3364,8 @@ Estimator& MultiTaskElasticNetCV::fit(const MatrixXd& X, const VectorXd& y) {
         throw std::invalid_argument("cv_folds must be at least 2");
     }
 
-    model_selection::KFold kfold(cv_folds_, true, 42);
-    auto splits = kfold.split(X, y);
+    model_selection::KFold kfold(cv_folds_, false, 0);
+    auto splits = kfold.split(X, VectorXd::Zero(X.rows()));
 
     double best_mse = std::numeric_limits<double>::infinity();
     double best_alpha = alphas_.front();
@@ -3223,28 +3383,25 @@ Estimator& MultiTaskElasticNetCV::fit(const MatrixXd& X, const VectorXd& y) {
             for (const auto& split : splits) {
                 const auto& train_idx = split.first;
                 const auto& test_idx = split.second;
-
                 MatrixXd X_train(train_idx.size(), X.cols());
-                VectorXd y_train(train_idx.size());
+                MatrixXd Y_train(train_idx.size(), Y.cols());
                 MatrixXd X_test(test_idx.size(), X.cols());
-                VectorXd y_test(test_idx.size());
-
+                MatrixXd Y_test(test_idx.size(), Y.cols());
                 for (size_t i = 0; i < train_idx.size(); ++i) {
                     X_train.row(i) = X.row(train_idx[i]);
-                    y_train(i) = y(train_idx[i]);
+                    Y_train.row(i) = Y.row(train_idx[i]);
                 }
                 for (size_t i = 0; i < test_idx.size(); ++i) {
                     X_test.row(i) = X.row(test_idx[i]);
-                    y_test(i) = y(test_idx[i]);
+                    Y_test.row(i) = Y.row(test_idx[i]);
                 }
-
-                VectorXd coef_fold;
-                double intercept_fold = 0.0;
-                fit_lasso_coordinate_descent(X_train, y_train, alpha, l1_ratio, fit_intercept_,
-                                             max_iter_, tol_, coef_fold, intercept_fold);
-                VectorXd preds = X_test * coef_fold;
-                preds.array() += intercept_fold;
-                mse_sum += metrics::mean_squared_error(y_test, preds);
+                MatrixXd coef_fold;
+                VectorXd intercept_fold;
+                fit_multitask_enet(X_train, Y_train, alpha, l1_ratio, fit_intercept_, max_iter_, tol_,
+                                   coef_fold, intercept_fold);
+                MatrixXd preds = X_test * coef_fold.transpose();
+                preds.rowwise() += intercept_fold.transpose();
+                mse_sum += (preds - Y_test).squaredNorm() / static_cast<double>(preds.size());
             }
             double mse = mse_sum / static_cast<double>(splits.size());
             if (mse < best_mse) {
@@ -3257,21 +3414,28 @@ Estimator& MultiTaskElasticNetCV::fit(const MatrixXd& X, const VectorXd& y) {
 
     best_alpha_ = best_alpha;
     best_l1_ratio_ = best_l1_ratio;
-    fit_lasso_coordinate_descent(X, y, best_alpha_, best_l1_ratio_, fit_intercept_,
-                                 max_iter_, tol_, coef_, intercept_);
+    fit_multitask_enet(X, Y, best_alpha_, best_l1_ratio_, fit_intercept_, max_iter_, tol_, coef_, intercept_);
     fitted_ = true;
     return *this;
 }
 
 VectorXd MultiTaskElasticNetCV::predict(const MatrixXd& X) const {
+    MatrixXd preds = predict_tasks(X);
+    if (preds.cols() != 1) {
+        throw std::invalid_argument("MultiTaskElasticNetCV.predict expects a single task");
+    }
+    return preds.col(0);
+}
+
+MatrixXd MultiTaskElasticNetCV::predict_tasks(const MatrixXd& X) const {
     if (!fitted_) {
         throw std::runtime_error("MultiTaskElasticNetCV must be fitted before predict");
     }
-    if (X.cols() != coef_.size()) {
+    if (X.cols() != coef_.cols()) {
         throw std::runtime_error("X must have the same number of features as training data");
     }
-    VectorXd preds = X * coef_;
-    preds.array() += intercept_;
+    MatrixXd preds = X * coef_.transpose();
+    preds.rowwise() += intercept_.transpose();
     return preds;
 }
 

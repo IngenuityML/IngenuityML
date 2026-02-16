@@ -1,6 +1,8 @@
 #pragma once
 
 #include "base.hpp"
+#include <array>
+#include <cstdint>
 #include <vector>
 #include <string>
 #include <random>
@@ -24,6 +26,7 @@ private:
     int random_state_;
     bool fitted_;
     VectorXi labels_;
+    MatrixXd embedding_;
 
 public:
     SpectralClustering(
@@ -37,6 +40,7 @@ public:
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     VectorXi fit_predict(const MatrixXd& X);
     VectorXi labels() const { return labels_; }
+    MatrixXd embedding() const { return embedding_; }
     Params get_params() const override;
     Estimator& set_params(const Params& params) override;
     bool is_fitted() const override { return fitted_; }
@@ -51,6 +55,8 @@ private:
  * 
  * Similar to scikit-learn's MiniBatchKMeans, uses mini-batches to reduce
  * computation time while still achieving similar results.
+ * init "k-means++" is the default. init "random" runs the three seeded
+ * trials used by n_init="auto". partial_fit continues one NumPy stream.
  */
 class MiniBatchKMeans : public Estimator {
 private:
@@ -59,20 +65,32 @@ private:
     double tol_;
     int batch_size_;
     int random_state_;
+    std::string init_;
     bool fitted_;
     MatrixXd cluster_centers_;
     VectorXi labels_;
+    int max_no_improvement_;
+    double reassignment_ratio_;
+    std::vector<double> counts_;
+    int since_reassign_ = 0;
+    bool rng_ready_ = false;
+    std::array<uint32_t, 624> rng_key_{};
+    int rng_position_ = 624;
 
 public:
     MiniBatchKMeans(
         int n_clusters = 8,
         int max_iter = 100,
-        double tol = 1e-4,
-        int batch_size = 100,
-        int random_state = -1
+        double tol = 0.0,
+        int batch_size = 1024,
+        int random_state = -1,
+        int max_no_improvement = 10,
+        double reassignment_ratio = 0.01,
+        std::string init = "k-means++"
     );
-    
+
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& partial_fit(const MatrixXd& X, const VectorXd& y);
     VectorXi fit_predict(const MatrixXd& X);
     VectorXi predict(const MatrixXd& X) const;
     MatrixXd cluster_centers() const { return cluster_centers_; }
@@ -80,11 +98,6 @@ public:
     Params get_params() const override;
     Estimator& set_params(const Params& params) override;
     bool is_fitted() const override { return fitted_; }
-
-private:
-    void init_centroids(const MatrixXd& X, std::mt19937& rng);
-    void update_centroids_minibatch(const MatrixXd& X_batch, const VectorXi& assignments, 
-                                    std::vector<int>& counts, std::mt19937& rng);
 };
 
 /**
@@ -142,18 +155,27 @@ private:
     double max_eps_;
     std::string metric_;
     double eps_;
+    std::string cluster_method_;
+    double xi_;
+    bool predecessor_correction_;
+    double min_cluster_size_;
     bool fitted_;
     VectorXi labels_;
     VectorXd reachability_;
     VectorXi ordering_;
     VectorXd core_distances_;
+    VectorXi predecessor_;
 
 public:
     OPTICS(
         int min_samples = 5,
         double max_eps = std::numeric_limits<double>::infinity(),
         const std::string& metric = "euclidean",
-        double eps = -1.0
+        double eps = -1.0,
+        const std::string& cluster_method = "xi",
+        double xi = 0.05,
+        bool predecessor_correction = true,
+        int min_cluster_size = -1
     );
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
@@ -163,6 +185,7 @@ public:
     VectorXd reachability() const { return reachability_; }
     VectorXi ordering() const { return ordering_; }
     VectorXd core_distances() const { return core_distances_; }
+    VectorXi predecessor() const { return predecessor_; }
     Params get_params() const override;
     Estimator& set_params(const Params& params) override;
     bool is_fitted() const override { return fitted_; }
@@ -186,41 +209,25 @@ private:
     int branching_factor_;
     bool fitted_;
     VectorXi labels_;
+    VectorXi subcluster_labels_;
     MatrixXd subcluster_centers_;
-    
-    struct CFNode {
-        int n_samples = 0;
-        VectorXd linear_sum;
-        double squared_sum = 0.0;
-        std::vector<std::unique_ptr<CFNode>> children;
-        bool is_leaf = true;
-        
-        CFNode() = default;
-        CFNode(int n_features) : linear_sum(VectorXd::Zero(n_features)) {}
-    };
-    
-    std::unique_ptr<CFNode> root_;
 
 public:
     Birch(
-        int n_clusters = 8,
+        int n_clusters = 3,
         double threshold = 0.5,
         int branching_factor = 50
     );
-    
+
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     VectorXi fit_predict(const MatrixXd& X);
     VectorXi predict(const MatrixXd& X) const;
     VectorXi labels() const { return labels_; }
+    VectorXi subcluster_labels() const { return subcluster_labels_; }
     MatrixXd subcluster_centers() const { return subcluster_centers_; }
     Params get_params() const override;
     Estimator& set_params(const Params& params) override;
     bool is_fitted() const override { return fitted_; }
-
-private:
-    void insert_point(const VectorXd& point, CFNode* node);
-    void build_subclusters();
-    double distance_to_centroid(const VectorXd& point, const CFNode& node) const;
 };
 
 /**

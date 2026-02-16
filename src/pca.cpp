@@ -5,6 +5,8 @@
 #include <cmath>
 #include <limits>
 #include <algorithm>
+#include <cstdint>
+#include <map>
 
 namespace ingenuityml {
 namespace decomposition {
@@ -97,7 +99,8 @@ Estimator& PCA::set_params(const Params& params) {
 
 // KernelPCA implementation
 KernelPCA::KernelPCA(int n_components, const std::string& kernel, double gamma, double degree, double coef0)
-    : n_components_(n_components), kernel_(kernel), gamma_(gamma), degree_(degree), coef0_(coef0), fitted_(false) {}
+    : n_components_(n_components), kernel_(kernel), gamma_(gamma), degree_(degree), coef0_(coef0),
+      K_fit_all_(0.0), gamma_used_(gamma), fitted_(false) {}
 
 Estimator& KernelPCA::fit(const MatrixXd& X, const VectorXd& y) {
     validation::check_X(X);
@@ -110,14 +113,22 @@ Estimator& KernelPCA::fit(const MatrixXd& X, const VectorXd& y) {
     }
     
     X_fit_ = X;
+    if (gamma_ <= 0.0) {
+        double mean = X.mean();
+        double var = (X.array() - mean).square().mean();
+        gamma_used_ = var > 0.0 ? 1.0 / (static_cast<double>(n_features) * var) : 1.0;
+    } else {
+        gamma_used_ = gamma_;
+    }
     
-    // Compute kernel matrix
+    // Compute kernel matrix and center it the way sklearn's KernelCenterer does.
     MatrixXd K = compute_kernel_matrix(X, X);
-    
-    // Center kernel matrix
-    VectorXd ones = VectorXd::Ones(n_samples);
-    MatrixXd ones_mat = ones * ones.transpose() / n_samples;
-    K = K - ones_mat * K - K * ones_mat + ones_mat * K * ones_mat;
+    K_fit_rows_ = K.colwise().mean();
+    VectorXd row_means = K.rowwise().mean();
+    K_fit_all_ = K_fit_rows_.mean();
+    K.rowwise() -= K_fit_rows_.transpose();
+    K.colwise() -= row_means;
+    K.array() += K_fit_all_;
     
     // Eigendecomposition
     Eigen::SelfAdjointEigenSolver<MatrixXd> solver(K);
@@ -147,18 +158,10 @@ MatrixXd KernelPCA::transform(const MatrixXd& X) const {
     }
     
     MatrixXd K = compute_kernel_matrix(X, X_fit_);
-    
-    // Center with respect to training data
-    int n_train = X_fit_.rows();
-    VectorXd ones_train = VectorXd::Ones(n_train);
-    VectorXd k_mean = K * ones_train / n_train;
-    VectorXd k_train_mean = VectorXd::Ones(X.rows()) * (ones_train.transpose() * compute_kernel_matrix(X_fit_, X_fit_) * ones_train) / (n_train * n_train);
-    
-    for (int i = 0; i < K.cols(); ++i) {
-        K.col(i) -= k_mean;
-        K.col(i) -= k_train_mean;
-    }
-    
+    VectorXd pred_row_means = K.rowwise().mean();
+    K.rowwise() -= K_fit_rows_.transpose();
+    K.colwise() -= pred_row_means;
+    K.array() += K_fit_all_;
     return K * alphas_;
 }
 
@@ -176,9 +179,9 @@ double KernelPCA::kernel_function(const VectorXd& x1, const VectorXd& x2) const 
         return x1.dot(x2);
     } else if (kernel_ == "rbf") {
         double diff_norm = (x1 - x2).squaredNorm();
-        return std::exp(-gamma_ * diff_norm);
+        return std::exp(-gamma_used_ * diff_norm);
     } else if (kernel_ == "poly") {
-        return std::pow(gamma_ * x1.dot(x2) + coef0_, degree_);
+        return std::pow(gamma_used_ * x1.dot(x2) + coef0_, degree_);
     }
     return x1.dot(x2); // default to linear
 }
@@ -544,32 +547,82 @@ Estimator& FactorAnalysis::set_params(const Params& params) {
 
 // TSNE implementation
 TSNE::TSNE(int n_components, double perplexity, double early_exaggeration,
-           double learning_rate, int max_iter, int random_state)
+           double learning_rate, int max_iter, int random_state, const std::string& method, double angle)
     : n_components_(n_components), perplexity_(perplexity), early_exaggeration_(early_exaggeration),
-      learning_rate_(learning_rate), max_iter_(max_iter), random_state_(random_state), fitted_(false) {}
+      learning_rate_(learning_rate), max_iter_(max_iter), random_state_(random_state), method_(method),
+      angle_(angle), fitted_(false) {}
 
 Estimator& TSNE::fit(const MatrixXd& X, const VectorXd& y) {
     validation::check_X(X);
-    
-    int n_samples = X.rows();
-    
-    // Compute pairwise affinities
-    MatrixXd P = compute_pairwise_affinities(X);
-    
-    // Initialize embedding randomly
-    std::mt19937 rng(random_state_ >= 0 ? random_state_ : std::random_device{}());
-    std::normal_distribution<double> normal(0.0, 1e-4);
-    
-    embedding_ = MatrixXd(n_samples, n_components_);
-    for (int i = 0; i < n_samples; ++i) {
-        for (int j = 0; j < n_components_; ++j) {
-            embedding_(i, j) = normal(rng);
+    (void)y;
+    const int n_samples = static_cast<int>(X.rows());
+    if (n_components_ < 1) {
+        throw std::invalid_argument("n_components must be at least 1");
+    }
+    if (!(perplexity_ > 0.0) || perplexity_ >= static_cast<double>(n_samples)) {
+        throw std::invalid_argument("perplexity must be positive and less than the number of samples");
+    }
+    if (method_ != "exact" && method_ != "barnes_hut") {
+        throw std::invalid_argument("method must be 'barnes_hut' or 'exact'");
+    }
+    if (angle_ < 0.0 || angle_ > 1.0) {
+        throw std::invalid_argument("angle must be between 0 and 1");
+    }
+    if (method_ == "barnes_hut" && n_components_ > 3) {
+        throw std::invalid_argument("n_components must be less than 4 for method='barnes_hut'");
+    }
+
+    std::vector<double> joint;
+    if (method_ == "exact") {
+        joint = joint_probabilities(X);
+    }
+    const VectorXd mean = X.colwise().mean();
+    const MatrixXd centered = X.rowwise() - mean.transpose();
+    Eigen::BDCSVD<MatrixXd> svd(centered, Eigen::ComputeThinU | Eigen::ComputeThinV);
+    const int components = std::min(n_components_, static_cast<int>(svd.singularValues().size()));
+    MatrixXd scores = svd.matrixU().leftCols(components) * svd.singularValues().head(components).asDiagonal();
+    for (int component = 0; component < components; ++component) {
+        int pivot = 0;
+        double largest = std::abs(svd.matrixV()(0, component));
+        for (int feature = 1; feature < svd.matrixV().rows(); ++feature) {
+            const double magnitude = std::abs(svd.matrixV()(feature, component));
+            if (magnitude > largest) {
+                largest = magnitude;
+                pivot = feature;
+            }
+        }
+        if (svd.matrixV()(pivot, component) < 0.0) {
+            scores.col(component) *= -1.0;
         }
     }
-    
-    // Perform gradient descent
-    gradient_descent(P);
-    
+    embedding_ = MatrixXd::Zero(n_samples, n_components_);
+    std::vector<float> first_column(static_cast<size_t>(n_samples));
+    for (int row = 0; row < n_samples; ++row) {
+        first_column[static_cast<size_t>(row)] = static_cast<float>(scores(row, 0));
+    }
+    double column_sum = 0.0;
+    for (float value : first_column) {
+        column_sum += static_cast<double>(value);
+    }
+    const double column_mean = column_sum / static_cast<double>(n_samples);
+    double variance = 0.0;
+    for (float value : first_column) {
+        const double delta = static_cast<double>(value) - column_mean;
+        variance += delta * delta;
+    }
+    const double deviation = std::sqrt(variance / static_cast<double>(n_samples));
+    for (int row = 0; row < n_samples; ++row) {
+        for (int component = 0; component < components; ++component) {
+            const double coordinate = static_cast<double>(static_cast<float>(scores(row, component)));
+            embedding_(row, component) = static_cast<double>(static_cast<float>(coordinate / deviation * 1e-4));
+        }
+    }
+
+    if (method_ == "exact") {
+        gradient_descent(joint, n_samples);
+    } else {
+        barnes_hut_descent(X);
+    }
     fitted_ = true;
     return *this;
 }
@@ -590,108 +643,693 @@ MatrixXd TSNE::inverse_transform(const MatrixXd& X) const {
     throw std::runtime_error("TSNE does not support inverse_transform");
 }
 
-MatrixXd TSNE::compute_pairwise_affinities(const MatrixXd& X) const {
-    int n_samples = X.rows();
-    MatrixXd P = MatrixXd::Zero(n_samples, n_samples);
-    
-    // Compute Euclidean distances
-    MatrixXd distances = MatrixXd::Zero(n_samples, n_samples);
-    for (int i = 0; i < n_samples; ++i) {
-        for (int j = i + 1; j < n_samples; ++j) {
-            double dist = (X.row(i) - X.row(j)).norm();
-            distances(i, j) = distances(j, i) = dist * dist;
+std::vector<double> TSNE::joint_probabilities(const MatrixXd& X) const {
+    const int n_samples = static_cast<int>(X.rows());
+    const double machine_eps = std::numeric_limits<double>::epsilon();
+    std::vector<float> squared(static_cast<size_t>(n_samples * n_samples), 0.0f);
+    for (int left = 0; left < n_samples; ++left) {
+        for (int right = left + 1; right < n_samples; ++right) {
+            double accum = 0.0;
+            for (int feature = 0; feature < X.cols(); ++feature) {
+                const double delta = X(left, feature) - X(right, feature);
+                accum += delta * delta;
+            }
+            const float distance = static_cast<float>(accum);
+            squared[static_cast<size_t>(left * n_samples + right)] = distance;
+            squared[static_cast<size_t>(right * n_samples + left)] = distance;
         }
     }
-    
-    // Convert distances to probabilities using Gaussian kernel
-    double sigma = 1.0; // Simplified: use fixed bandwidth
-    for (int i = 0; i < n_samples; ++i) {
-        for (int j = 0; j < n_samples; ++j) {
-            if (i != j) {
-                P(i, j) = std::exp(-distances(i, j) / (2.0 * sigma * sigma));
+    const double desired_entropy = std::log(perplexity_);
+    std::vector<double> conditional(static_cast<size_t>(n_samples * n_samples), 0.0);
+    for (int sample = 0; sample < n_samples; ++sample) {
+        double beta_min = -std::numeric_limits<double>::infinity();
+        double beta_max = std::numeric_limits<double>::infinity();
+        double beta = 1.0;
+        for (int step = 0; step < 100; ++step) {
+            double sum_probabilities = 0.0;
+            for (int neighbor = 0; neighbor < n_samples; ++neighbor) {
+                if (neighbor == sample) {
+                    continue;
+                }
+                const double probability = std::exp(
+                    -static_cast<double>(squared[static_cast<size_t>(sample * n_samples + neighbor)]) * beta);
+                conditional[static_cast<size_t>(sample * n_samples + neighbor)] = probability;
+                sum_probabilities += probability;
+            }
+            if (sum_probabilities == 0.0) {
+                sum_probabilities = 1e-8;
+            }
+            double sum_distance = 0.0;
+            for (int neighbor = 0; neighbor < n_samples; ++neighbor) {
+                conditional[static_cast<size_t>(sample * n_samples + neighbor)] /= sum_probabilities;
+                sum_distance += static_cast<double>(squared[static_cast<size_t>(sample * n_samples + neighbor)]) *
+                                conditional[static_cast<size_t>(sample * n_samples + neighbor)];
+            }
+            const double entropy = std::log(sum_probabilities) + beta * sum_distance;
+            const double entropy_diff = entropy - desired_entropy;
+            if (std::abs(entropy_diff) <= 1e-5) {
+                break;
+            }
+            if (entropy_diff > 0.0) {
+                beta_min = beta;
+                beta = std::isinf(beta_max) ? beta * 2.0 : (beta + beta_max) / 2.0;
+            } else {
+                beta_max = beta;
+                beta = std::isinf(beta_min) ? beta / 2.0 : (beta + beta_min) / 2.0;
             }
         }
-        
-        // Normalize row
-        double row_sum = P.row(i).sum();
-        if (row_sum > 0) {
-            P.row(i) /= row_sum;
+    }
+    double sum_joint = 0.0;
+    for (int left = 0; left < n_samples; ++left) {
+        for (int right = 0; right < n_samples; ++right) {
+            sum_joint += conditional[static_cast<size_t>(left * n_samples + right)] +
+                         conditional[static_cast<size_t>(right * n_samples + left)];
         }
     }
-    
-    // Make symmetric
-    P = (P + P.transpose()) / (2.0 * n_samples);
-    
-    // Ensure minimum probability
-    for (int i = 0; i < n_samples; ++i) {
-        for (int j = 0; j < n_samples; ++j) {
-            P(i, j) = std::max(P(i, j), 1e-12);
+    sum_joint = std::max(sum_joint, machine_eps);
+    std::vector<double> joint(static_cast<size_t>(n_samples * (n_samples - 1) / 2));
+    int cursor = 0;
+    for (int left = 0; left < n_samples; ++left) {
+        for (int right = left + 1; right < n_samples; ++right) {
+            const double symmetric = conditional[static_cast<size_t>(left * n_samples + right)] +
+                                     conditional[static_cast<size_t>(right * n_samples + left)];
+            joint[static_cast<size_t>(cursor++)] = std::max(symmetric / sum_joint, machine_eps);
         }
     }
-    
-    return P;
+    return joint;
 }
 
-void TSNE::gradient_descent(const MatrixXd& P) {
-    int n_samples = P.rows();
-    MatrixXd gains = MatrixXd::Ones(n_samples, n_components_);
-    MatrixXd momentum = MatrixXd::Zero(n_samples, n_components_);
-    
-    for (int iter = 0; iter < max_iter_; ++iter) {
-        // Compute Q (low-dimensional affinities)
-        MatrixXd Q = MatrixXd::Zero(n_samples, n_samples);
-        double sum_Q = 0.0;
-        
-        for (int i = 0; i < n_samples; ++i) {
-            for (int j = i + 1; j < n_samples; ++j) {
-                double dist_sq = (embedding_.row(i) - embedding_.row(j)).squaredNorm();
-                double q_ij = 1.0 / (1.0 + dist_sq);
-                Q(i, j) = Q(j, i) = q_ij;
-                sum_Q += 2.0 * q_ij;
-            }
+#pragma clang fp contract(off)
+void TSNE::gradient_descent(std::vector<double>& joint, int n_samples) {
+    const int pairs = n_samples * (n_samples - 1) / 2;
+    const int width = n_components_;
+    const double machine_eps = std::numeric_limits<double>::epsilon();
+    const double degrees = std::max(width - 1, 1);
+    const double power = (degrees + 1.0) / -2.0;
+    const double gradient_scale = 2.0 * (degrees + 1.0) / degrees;
+    std::vector<float> position(static_cast<size_t>(n_samples * width));
+    for (int row = 0; row < n_samples; ++row) {
+        for (int component = 0; component < width; ++component) {
+            position[static_cast<size_t>(row * width + component)] = static_cast<float>(embedding_(row, component));
         }
-        
-        // Normalize Q
-        if (sum_Q > 0) {
-            Q /= sum_Q;
-        }
-        
-        // Ensure minimum probability
-        for (int i = 0; i < n_samples; ++i) {
-            for (int j = 0; j < n_samples; ++j) {
-                Q(i, j) = std::max(Q(i, j), 1e-12);
-            }
-        }
-        
-        // Compute gradient
-        MatrixXd gradient = MatrixXd::Zero(n_samples, n_components_);
-        for (int i = 0; i < n_samples; ++i) {
-            for (int j = 0; j < n_samples; ++j) {
-                if (i != j) {
-                    double multiplier = (P(i, j) - Q(i, j)) * (1.0 / (1.0 + (embedding_.row(i) - embedding_.row(j)).squaredNorm()));
-                    for (int d = 0; d < n_components_; ++d) {
-                        gradient(i, d) += 4.0 * multiplier * (embedding_(i, d) - embedding_(j, d));
+    }
+    auto descend = [&](int start, int stop, double momentum, int patience) {
+#pragma clang fp contract(off)
+        std::vector<double> update(position.size(), 0.0);
+        std::vector<float> gains(position.size(), 1.0f);
+        double best_error = std::numeric_limits<double>::max();
+        int best_iter = start;
+        int last = start;
+        for (int iteration = start; iteration < stop; ++iteration) {
+            last = iteration;
+            const bool check = ((iteration + 1) % 50 == 0) || iteration == stop - 1;
+            std::vector<double> distance(static_cast<size_t>(pairs));
+            int cursor = 0;
+            for (int left = 0; left < n_samples; ++left) {
+                for (int right = left + 1; right < n_samples; ++right) {
+                    float squared = 0.0f;
+                    for (int component = 0; component < width; ++component) {
+                        const float delta = position[static_cast<size_t>(left * width + component)] -
+                                            position[static_cast<size_t>(right * width + component)];
+                        squared += delta * delta;
                     }
+                    double value = static_cast<double>(squared) / degrees + 1.0;
+                    value = std::pow(value, power);
+                    distance[static_cast<size_t>(cursor++)] = value;
                 }
             }
-        }
-        
-        // Update gains
-        for (int i = 0; i < n_samples; ++i) {
-            for (int d = 0; d < n_components_; ++d) {
-                gains(i, d) = (std::signbit(gradient(i, d)) != std::signbit(momentum(i, d))) ? gains(i, d) + 0.2 : gains(i, d) * 0.8;
-                gains(i, d) = std::max(gains(i, d), 0.01);
+            double distance_sum = 0.0;
+            for (double value : distance) {
+                distance_sum += value;
+            }
+            std::vector<double> low_dim(static_cast<size_t>(pairs));
+            for (int index = 0; index < pairs; ++index) {
+                low_dim[static_cast<size_t>(index)] = std::max(distance[static_cast<size_t>(index)] / (2.0 * distance_sum), machine_eps);
+            }
+            std::vector<float> gradient(position.size(), 0.0f);
+            std::vector<double> affinity(static_cast<size_t>(n_samples * n_samples), 0.0);
+            cursor = 0;
+            for (int left = 0; left < n_samples; ++left) {
+                for (int right = left + 1; right < n_samples; ++right) {
+                    const double value = (joint[static_cast<size_t>(cursor)] - low_dim[static_cast<size_t>(cursor)]) *
+                                         distance[static_cast<size_t>(cursor)];
+                    affinity[static_cast<size_t>(left * n_samples + right)] = value;
+                    affinity[static_cast<size_t>(right * n_samples + left)] = value;
+                    ++cursor;
+                }
+            }
+            for (int row = 0; row < n_samples; ++row) {
+                for (int component = 0; component < width; ++component) {
+                    double component_gradient = 0.0;
+                    const float here = position[static_cast<size_t>(row * width + component)];
+                    for (int other = 0; other < n_samples; ++other) {
+                        const float difference = here - position[static_cast<size_t>(other * width + component)];
+                        component_gradient += affinity[static_cast<size_t>(row * n_samples + other)] * static_cast<double>(difference);
+                    }
+                    gradient[static_cast<size_t>(row * width + component)] =
+                        static_cast<float>(component_gradient) * static_cast<float>(gradient_scale);
+                }
+            }
+            double error = 0.0;
+            if (check) {
+                for (int index = 0; index < pairs; ++index) {
+                    error += joint[static_cast<size_t>(index)] *
+                             std::log(std::max(joint[static_cast<size_t>(index)], machine_eps) / low_dim[static_cast<size_t>(index)]);
+                }
+                error *= 2.0;
+            }
+            double gradient_norm = 0.0;
+            for (size_t index = 0; index < gradient.size(); ++index) {
+                float gain = gains[index];
+                if (update[index] * gradient[index] < 0.0) {
+                    gain += 0.2f;
+                } else {
+                    gain *= 0.8f;
+                }
+                gain = std::max(gain, 0.01f);
+                gains[index] = gain;
+                const float gained = gradient[index] * gain;
+                update[index] = momentum * update[index] - learning_rate_ * static_cast<double>(gained);
+                position[index] = static_cast<float>(static_cast<double>(position[index]) + update[index]);
+                gradient_norm += static_cast<double>(gained) * static_cast<double>(gained);
+            }
+            if (!check) {
+                continue;
+            }
+            gradient_norm = std::sqrt(gradient_norm);
+            if (error < best_error) {
+                best_error = error;
+                best_iter = iteration;
+            } else if (iteration - best_iter > patience) {
+                return iteration;
+            }
+            if (gradient_norm <= 1e-7) {
+                return iteration;
             }
         }
-        
-        // Update momentum and embedding
-        double lr = (iter < 250) ? learning_rate_ * early_exaggeration_ : learning_rate_;
-        momentum = 0.8 * momentum - lr * gains.cwiseProduct(gradient);
-        embedding_ += momentum;
-        
-        // Center embedding
-        VectorXd mean = embedding_.colwise().mean();
-        embedding_ = embedding_.rowwise() - mean.transpose();
+        return last;
+    };
+    for (double& probability : joint) {
+        probability *= early_exaggeration_;
+    }
+    const int explored = descend(0, std::min(max_iter_, 250), 0.5, 250);
+    for (double& probability : joint) {
+        probability /= early_exaggeration_;
+    }
+    const int remaining = max_iter_ - 250;
+    if (explored < 250 || remaining > 0) {
+        descend(explored + 1, max_iter_, 0.8, 300);
+    }
+    for (int row = 0; row < n_samples; ++row) {
+        for (int component = 0; component < width; ++component) {
+            embedding_(row, component) = static_cast<double>(position[static_cast<size_t>(row * width + component)]);
+        }
+    }
+}
+
+namespace {
+
+struct QuadCell {
+    int64_t parent = -1;
+    int64_t children[8];
+    int64_t cell_id = 0;
+    int64_t point_index = -1;
+    bool is_leaf = true;
+    float squared_max_width = 0.0f;
+    int64_t depth = 0;
+    int64_t cumulative_size = 0;
+    float center[3] = {};
+    float barycenter[3] = {};
+    float min_bounds[3] = {};
+    float max_bounds[3] = {};
+
+    QuadCell() {
+        for (int child = 0; child < 8; ++child) {
+            children[child] = -1;
+        }
+    }
+};
+
+struct QuadTree {
+    int n_dimensions = 2;
+    int n_children = 4;
+    int64_t cell_count = 0;
+    int64_t n_points = 0;
+    std::vector<QuadCell> cells;
+};
+
+void init_quad_cell(QuadCell& cell, int64_t parent, int64_t depth, int n_children) {
+    cell.parent = parent;
+    cell.is_leaf = true;
+    cell.depth = depth;
+    cell.squared_max_width = 0.0f;
+    cell.cumulative_size = 0;
+    for (int child = 0; child < n_children; ++child) {
+        cell.children[child] = -1;
+    }
+}
+
+int64_t select_quad_child(const QuadTree& tree, const float* point, const QuadCell& cell) {
+    int64_t slot = 0;
+    for (int axis = 0; axis < tree.n_dimensions; ++axis) {
+        slot *= 2;
+        if (point[axis] >= cell.center[axis]) {
+            slot += 1;
+        }
+    }
+    return cell.children[slot];
+}
+
+bool quad_duplicate(const QuadTree& tree, const float* left, const float* right) {
+    for (int axis = 0; axis < tree.n_dimensions; ++axis) {
+        if (std::fabs(left[axis] - right[axis]) > 1e-6f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+int64_t insert_quad_child(QuadTree& tree, const float* point, int64_t parent_id, int64_t point_index, int64_t size) {
+    if (tree.cell_count + 1 > static_cast<int64_t>(tree.cells.size())) {
+        tree.cells.resize(tree.cells.size() * 2);
+    }
+    const int64_t cell_id = tree.cell_count++;
+    QuadCell& parent = tree.cells[static_cast<size_t>(parent_id)];
+    QuadCell& child = tree.cells[static_cast<size_t>(cell_id)];
+    init_quad_cell(child, parent_id, parent.depth + 1, tree.n_children);
+    child.cell_id = cell_id;
+    parent.is_leaf = false;
+    parent.point_index = -1;
+    int slot = 0;
+    for (int axis = 0; axis < tree.n_dimensions; ++axis) {
+        slot *= 2;
+        if (point[axis] >= parent.center[axis]) {
+            slot += 1;
+            child.min_bounds[axis] = parent.center[axis];
+            child.max_bounds[axis] = parent.max_bounds[axis];
+        } else {
+            child.min_bounds[axis] = parent.min_bounds[axis];
+            child.max_bounds[axis] = parent.center[axis];
+        }
+        child.center[axis] = (child.min_bounds[axis] + child.max_bounds[axis]) / 2.0f;
+        const float width = child.max_bounds[axis] - child.min_bounds[axis];
+        child.barycenter[axis] = point[axis];
+        child.squared_max_width = std::max(child.squared_max_width, width * width);
+    }
+    child.point_index = point_index;
+    child.cumulative_size = size;
+    parent.children[slot] = child.cell_id;
+    return cell_id;
+}
+
+int64_t insert_quad_point(QuadTree& tree, const float* point, int64_t point_index, int64_t cell_id) {
+    QuadCell& cell = tree.cells[static_cast<size_t>(cell_id)];
+    if (cell.cumulative_size == 0) {
+        cell.cumulative_size = 1;
+        tree.n_points += 1;
+        for (int axis = 0; axis < tree.n_dimensions; ++axis) {
+            cell.barycenter[axis] = point[axis];
+        }
+        cell.point_index = point_index;
+        return cell_id;
+    }
+    if (!cell.is_leaf) {
+        const int64_t count = cell.cumulative_size;
+        for (int axis = 0; axis < tree.n_dimensions; ++axis) {
+            cell.barycenter[axis] = (static_cast<float>(count) * cell.barycenter[axis] + point[axis]) /
+                                    static_cast<float>(count + 1);
+        }
+        cell.cumulative_size += 1;
+        const int64_t selected = select_quad_child(tree, point, cell);
+        if (selected == -1) {
+            tree.n_points += 1;
+            return insert_quad_child(tree, point, cell_id, point_index, 1);
+        }
+        return insert_quad_point(tree, point, point_index, selected);
+    }
+    if (quad_duplicate(tree, point, cell.barycenter)) {
+        cell.cumulative_size += 1;
+        tree.n_points += 1;
+        return cell_id;
+    }
+    float previous[3] = {};
+    for (int axis = 0; axis < tree.n_dimensions; ++axis) {
+        previous[axis] = cell.barycenter[axis];
+    }
+    const int64_t previous_index = cell.point_index;
+    const int64_t previous_size = cell.cumulative_size;
+    insert_quad_child(tree, previous, cell_id, previous_index, previous_size);
+    return insert_quad_point(tree, point, point_index, cell_id);
+}
+
+void build_quad_tree(QuadTree& tree, const std::vector<float>& position, int n_samples) {
+    tree.n_children = 1 << tree.n_dimensions;
+    tree.cells.assign(100, QuadCell{});
+    tree.cell_count = 0;
+    tree.n_points = 0;
+    float minimum[3] = {};
+    float maximum[3] = {};
+    for (int axis = 0; axis < tree.n_dimensions; ++axis) {
+        minimum[axis] = position[static_cast<size_t>(axis)];
+        maximum[axis] = position[static_cast<size_t>(axis)];
+    }
+    for (int row = 0; row < n_samples; ++row) {
+        for (int axis = 0; axis < tree.n_dimensions; ++axis) {
+            const float value = position[static_cast<size_t>(row * tree.n_dimensions + axis)];
+            minimum[axis] = std::min(minimum[axis], value);
+            maximum[axis] = std::max(maximum[axis], value);
+        }
+    }
+    for (int axis = 0; axis < tree.n_dimensions; ++axis) {
+        const double high = static_cast<double>(maximum[axis]);
+        const double sign = high > 0.0 ? 1.0 : (high < 0.0 ? -1.0 : 0.0);
+        maximum[axis] = static_cast<float>(std::max(high * (1.0 + 1e-3 * sign), high + 1e-3));
+    }
+    QuadCell& root = tree.cells[0];
+    init_quad_cell(root, -1, 0, tree.n_children);
+    for (int axis = 0; axis < tree.n_dimensions; ++axis) {
+        root.min_bounds[axis] = minimum[axis];
+        root.max_bounds[axis] = maximum[axis];
+        root.center[axis] = (maximum[axis] + minimum[axis]) / 2.0f;
+        const float width = maximum[axis] - minimum[axis];
+        root.squared_max_width = std::max(root.squared_max_width, width * width);
+    }
+    root.cell_id = 0;
+    tree.cell_count = 1;
+    for (int row = 0; row < n_samples; ++row) {
+        float point[3] = {};
+        for (int axis = 0; axis < tree.n_dimensions; ++axis) {
+            point[axis] = position[static_cast<size_t>(row * tree.n_dimensions + axis)];
+        }
+        insert_quad_point(tree, point, row, 0);
+    }
+}
+
+long summarize_quad_tree(const QuadTree& tree, const float* point, std::vector<float>& summary, float squared_theta,
+                         int64_t cell_id, long index) {
+    const QuadCell& cell = tree.cells[static_cast<size_t>(cell_id)];
+    const int dimensions = tree.n_dimensions;
+    const long distance_index = index + dimensions;
+    if (static_cast<size_t>(distance_index + 2) > summary.size()) {
+        summary.resize(static_cast<size_t>(distance_index + 2));
+    }
+    summary[static_cast<size_t>(distance_index)] = 0.0f;
+    bool duplicate = true;
+    for (int axis = 0; axis < dimensions; ++axis) {
+        const float delta = point[axis] - cell.barycenter[axis];
+        summary[static_cast<size_t>(index + axis)] = delta;
+        summary[static_cast<size_t>(distance_index)] += delta * delta;
+        duplicate = duplicate && std::fabs(delta) <= 1e-6f;
+    }
+    if (duplicate && cell.is_leaf) {
+        return index;
+    }
+    const float distance = summary[static_cast<size_t>(distance_index)];
+    if (cell.is_leaf || (cell.squared_max_width / distance) < squared_theta) {
+        summary[static_cast<size_t>(distance_index + 1)] = static_cast<float>(cell.cumulative_size);
+        return index + dimensions + 2;
+    }
+    for (int child = 0; child < tree.n_children; ++child) {
+        const int64_t child_id = cell.children[child];
+        if (child_id != -1) {
+            index = summarize_quad_tree(tree, point, summary, squared_theta, child_id, index);
+        }
+    }
+    return index;
+}
+
+struct NeighborJoint {
+    std::vector<double> values;
+    std::vector<int> indices;
+    std::vector<int> indptr;
+};
+
+NeighborJoint neighbor_joint(const MatrixXd& X, double perplexity) {
+    const int n_samples = static_cast<int>(X.rows());
+    const int n_features = static_cast<int>(X.cols());
+    const int n_neighbors = std::min(n_samples - 1, static_cast<int>(3.0 * perplexity + 1.0));
+    const int fetched = n_neighbors + 1;
+    std::vector<float> squared(static_cast<size_t>(n_samples * n_neighbors));
+    std::vector<int> neighbor_index(static_cast<size_t>(n_samples * n_neighbors));
+    for (int row = 0; row < n_samples; ++row) {
+        std::vector<std::pair<double, int>> distances;
+        distances.reserve(static_cast<size_t>(n_samples));
+        for (int other = 0; other < n_samples; ++other) {
+            double accum = 0.0;
+            for (int feature = 0; feature < n_features; ++feature) {
+                const double delta = X(row, feature) - X(other, feature);
+                accum += delta * delta;
+            }
+            distances.emplace_back(std::sqrt(accum), other);
+        }
+        std::partial_sort(distances.begin(), distances.begin() + fetched, distances.end(),
+                          [](const std::pair<double, int>& left, const std::pair<double, int>& right) {
+                              return left.first < right.first;
+                          });
+        std::vector<std::pair<double, int>> kept;
+        kept.reserve(static_cast<size_t>(n_neighbors));
+        bool dropped_self = false;
+        for (int neighbor = 0; neighbor < fetched; ++neighbor) {
+            if (!dropped_self && distances[static_cast<size_t>(neighbor)].second == row) {
+                dropped_self = true;
+                continue;
+            }
+            kept.push_back(distances[static_cast<size_t>(neighbor)]);
+        }
+        if (!dropped_self) {
+            kept.erase(kept.begin());
+        }
+        std::sort(kept.begin(), kept.end(),
+                  [](const std::pair<double, int>& left, const std::pair<double, int>& right) {
+                      return left.second < right.second;
+                  });
+        for (int neighbor = 0; neighbor < n_neighbors; ++neighbor) {
+            const double euclidean = kept[static_cast<size_t>(neighbor)].first;
+            squared[static_cast<size_t>(row * n_neighbors + neighbor)] = static_cast<float>(euclidean * euclidean);
+            neighbor_index[static_cast<size_t>(row * n_neighbors + neighbor)] = kept[static_cast<size_t>(neighbor)].second;
+        }
+    }
+
+    const double desired_entropy = std::log(perplexity);
+    std::vector<double> conditional(squared.size(), 0.0);
+    for (int row = 0; row < n_samples; ++row) {
+        double beta_min = -std::numeric_limits<double>::infinity();
+        double beta_max = std::numeric_limits<double>::infinity();
+        double beta = 1.0;
+        for (int step = 0; step < 100; ++step) {
+            double sum_probabilities = 0.0;
+            for (int neighbor = 0; neighbor < n_neighbors; ++neighbor) {
+                const double probability = std::exp(
+                    -static_cast<double>(squared[static_cast<size_t>(row * n_neighbors + neighbor)]) * beta);
+                conditional[static_cast<size_t>(row * n_neighbors + neighbor)] = probability;
+                sum_probabilities += probability;
+            }
+            if (sum_probabilities == 0.0) {
+                sum_probabilities = 1e-8;
+            }
+            double sum_distance = 0.0;
+            for (int neighbor = 0; neighbor < n_neighbors; ++neighbor) {
+                conditional[static_cast<size_t>(row * n_neighbors + neighbor)] /= sum_probabilities;
+                sum_distance += static_cast<double>(squared[static_cast<size_t>(row * n_neighbors + neighbor)]) *
+                                conditional[static_cast<size_t>(row * n_neighbors + neighbor)];
+            }
+            const double entropy = std::log(sum_probabilities) + beta * sum_distance;
+            const double entropy_diff = entropy - desired_entropy;
+            if (std::abs(entropy_diff) <= 1e-5) {
+                break;
+            }
+            if (entropy_diff > 0.0) {
+                beta_min = beta;
+                beta = std::isinf(beta_max) ? beta * 2.0 : (beta + beta_max) / 2.0;
+            } else {
+                beta_max = beta;
+                beta = std::isinf(beta_min) ? beta / 2.0 : (beta + beta_min) / 2.0;
+            }
+        }
+    }
+
+    std::vector<std::map<int, double>> rows(static_cast<size_t>(n_samples));
+    for (int row = 0; row < n_samples; ++row) {
+        for (int neighbor = 0; neighbor < n_neighbors; ++neighbor) {
+            const int other = neighbor_index[static_cast<size_t>(row * n_neighbors + neighbor)];
+            const double probability = conditional[static_cast<size_t>(row * n_neighbors + neighbor)];
+            rows[static_cast<size_t>(row)][other] += probability;
+            rows[static_cast<size_t>(other)][row] += probability;
+        }
+    }
+    double sum_joint = 0.0;
+    for (const std::map<int, double>& row : rows) {
+        for (const auto& entry : row) {
+            sum_joint += entry.second;
+        }
+    }
+    sum_joint = std::max(sum_joint, std::numeric_limits<double>::epsilon());
+    NeighborJoint joint;
+    joint.indptr.push_back(0);
+    for (int row = 0; row < n_samples; ++row) {
+        for (const auto& entry : rows[static_cast<size_t>(row)]) {
+            joint.indices.push_back(entry.first);
+            joint.values.push_back(entry.second / sum_joint);
+        }
+        joint.indptr.push_back(static_cast<int>(joint.values.size()));
+    }
+    return joint;
+}
+
+float barnes_hut_gradient(const std::vector<float>& position, const NeighborJoint& joint, int n_samples, int width,
+                          double degrees, float theta, bool compute_error, std::vector<float>& gradient) {
+    QuadTree tree;
+    tree.n_dimensions = width;
+    build_quad_tree(tree, position, n_samples);
+    const int offset = width + 2;
+    const float float_degrees = static_cast<float>(degrees);
+    const float exponent = static_cast<float>((degrees + 1.0) / 2.0);
+    const float squared_theta = theta * theta;
+    double sum_q = 0.0;
+    std::vector<float> negative(static_cast<size_t>(n_samples * width), 0.0f);
+    std::vector<float> summary;
+    summary.reserve(static_cast<size_t>(n_samples * offset));
+    for (int row = 0; row < n_samples; ++row) {
+        float query[3] = {};
+        for (int axis = 0; axis < width; ++axis) {
+            query[axis] = position[static_cast<size_t>(row * width + axis)];
+        }
+        const long written = summarize_quad_tree(tree, query, summary, squared_theta, 0, 0);
+        const long groups = written / offset;
+        float force[3] = {};
+        for (long group = 0; group < groups; ++group) {
+            const float* record = summary.data() + group * offset;
+            const float distance = record[width];
+            const float size = record[width + 1];
+            float attraction = float_degrees / (float_degrees + distance);
+            if (degrees != 1.0) {
+                attraction = std::pow(attraction, exponent);
+            }
+            sum_q += static_cast<double>(size * attraction);
+            const float weight = size * attraction * attraction;
+            for (int axis = 0; axis < width; ++axis) {
+                force[axis] += weight * record[axis];
+            }
+        }
+        for (int axis = 0; axis < width; ++axis) {
+            negative[static_cast<size_t>(row * width + axis)] = force[axis];
+        }
+    }
+    sum_q = std::max(sum_q, std::numeric_limits<double>::epsilon());
+
+    const float tiny = std::numeric_limits<float>::min();
+    float error = 0.0f;
+    std::vector<float> positive(static_cast<size_t>(n_samples * width), 0.0f);
+    for (int row = 0; row < n_samples; ++row) {
+        for (int cursor = joint.indptr[static_cast<size_t>(row)]; cursor < joint.indptr[static_cast<size_t>(row + 1)];
+             ++cursor) {
+            const int other = joint.indices[static_cast<size_t>(cursor)];
+            const float probability = static_cast<float>(joint.values[static_cast<size_t>(cursor)]);
+            float delta[3] = {};
+            float distance = 0.0f;
+            for (int axis = 0; axis < width; ++axis) {
+                delta[axis] = position[static_cast<size_t>(row * width + axis)] -
+                              position[static_cast<size_t>(other * width + axis)];
+                distance += delta[axis] * delta[axis];
+            }
+            float affinity = float_degrees / (float_degrees + distance);
+            if (degrees != 1.0) {
+                affinity = std::pow(affinity, exponent);
+            }
+            const float weighted = probability * affinity;
+            if (compute_error) {
+                const float normalized = static_cast<float>(static_cast<double>(affinity) / sum_q);
+                const double numerator = std::max(probability, tiny);
+                const double denominator = std::max(normalized, tiny);
+                error += static_cast<float>(static_cast<double>(probability) * std::log(numerator / denominator));
+            }
+            for (int axis = 0; axis < width; ++axis) {
+                positive[static_cast<size_t>(row * width + axis)] += weighted * delta[axis];
+            }
+        }
+    }
+    const float scale = static_cast<float>(2.0 * (degrees + 1.0) / degrees);
+    for (int row = 0; row < n_samples; ++row) {
+        for (int axis = 0; axis < width; ++axis) {
+            const size_t index = static_cast<size_t>(row * width + axis);
+            const float force = positive[index] - static_cast<float>(static_cast<double>(negative[index]) / sum_q);
+            gradient[index] = force * scale;
+        }
+    }
+    return error;
+}
+
+}  // namespace
+
+void TSNE::barnes_hut_descent(const MatrixXd& X) {
+    const int n_samples = static_cast<int>(X.rows());
+    const int width = n_components_;
+    const double degrees = std::max(width - 1, 1);
+    const float theta = static_cast<float>(angle_);
+    NeighborJoint joint = neighbor_joint(X, perplexity_);
+    std::vector<float> position(static_cast<size_t>(n_samples * width));
+    for (int row = 0; row < n_samples; ++row) {
+        for (int component = 0; component < width; ++component) {
+            position[static_cast<size_t>(row * width + component)] = static_cast<float>(embedding_(row, component));
+        }
+    }
+    auto descend = [&](int start, int stop, double momentum, int patience) {
+        std::vector<double> update(position.size(), 0.0);
+        std::vector<float> gains(position.size(), 1.0f);
+        double best_error = std::numeric_limits<double>::max();
+        int best_iter = start;
+        int last = start;
+        for (int iteration = start; iteration < stop; ++iteration) {
+            last = iteration;
+            const bool check = ((iteration + 1) % 50 == 0) || iteration == stop - 1;
+            std::vector<float> gradient(position.size(), 0.0f);
+            const float error = barnes_hut_gradient(position, joint, n_samples, width, degrees, theta, check, gradient);
+            double gradient_norm = 0.0;
+            for (size_t index = 0; index < gradient.size(); ++index) {
+                float gain = gains[index];
+                if (update[index] * gradient[index] < 0.0) {
+                    gain += 0.2f;
+                } else {
+                    gain *= 0.8f;
+                }
+                gain = std::max(gain, 0.01f);
+                gains[index] = gain;
+                const float gained = gradient[index] * gain;
+                update[index] = momentum * update[index] - learning_rate_ * static_cast<double>(gained);
+                position[index] = static_cast<float>(static_cast<double>(position[index]) + update[index]);
+                gradient_norm += static_cast<double>(gained) * static_cast<double>(gained);
+            }
+            if (!check) {
+                continue;
+            }
+            gradient_norm = std::sqrt(gradient_norm);
+            if (static_cast<double>(error) < best_error) {
+                best_error = static_cast<double>(error);
+                best_iter = iteration;
+            } else if (iteration - best_iter > patience) {
+                return iteration;
+            }
+            if (gradient_norm <= 1e-7) {
+                return iteration;
+            }
+        }
+        return last;
+    };
+    for (double& probability : joint.values) {
+        probability *= early_exaggeration_;
+    }
+    const int explored = descend(0, std::min(max_iter_, 250), 0.5, 250);
+    for (double& probability : joint.values) {
+        probability /= early_exaggeration_;
+    }
+    const int remaining = max_iter_ - 250;
+    if (explored < 250 || remaining > 0) {
+        descend(explored + 1, max_iter_, 0.8, 300);
+    }
+    for (int row = 0; row < n_samples; ++row) {
+        for (int component = 0; component < width; ++component) {
+            embedding_(row, component) = static_cast<double>(position[static_cast<size_t>(row * width + component)]);
+        }
     }
 }
 
@@ -702,7 +1340,9 @@ Params TSNE::get_params() const {
         {"early_exaggeration", std::to_string(early_exaggeration_)},
         {"learning_rate", std::to_string(learning_rate_)},
         {"max_iter", std::to_string(max_iter_)},
-        {"random_state", std::to_string(random_state_)}
+        {"random_state", std::to_string(random_state_)},
+        {"method", method_},
+        {"angle", std::to_string(angle_)}
     };
 }
 
@@ -713,6 +1353,8 @@ Estimator& TSNE::set_params(const Params& params) {
     if (params.count("learning_rate")) learning_rate_ = std::stod(params.at("learning_rate"));
     if (params.count("max_iter")) max_iter_ = std::stoi(params.at("max_iter"));
     if (params.count("random_state")) random_state_ = std::stoi(params.at("random_state"));
+    if (params.count("method")) method_ = params.at("method");
+    if (params.count("angle")) angle_ = std::stod(params.at("angle"));
     return *this;
 }
 

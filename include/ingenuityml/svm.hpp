@@ -5,40 +5,64 @@
 #include <vector>
 #include <random>
 #include <fstream>
+#include <string>
 
 namespace ingenuityml {
 namespace svm {
 
-// Linear SVM classifier (hinge loss) optimized via SGD
+// L2-regularized linear SVM trained with LIBLINEAR dual coordinate descent.
 class LinearSVC : public Estimator, public Classifier {
 private:
-    VectorXd w_;
-    double b_ = 0.0;
+    MatrixXd coef_;
+    VectorXd intercept_;
+    VectorXi classes_;
     bool fitted_ = false;
 
-    // params
-    double C_;          // regularization strength (1/lambda)
+    double C_;
     int max_iter_;
-    double lr_;         // learning rate
+    double lr_;
     int random_state_;
+    double tol_;
+    bool fit_intercept_;
+    double intercept_scaling_;
+    std::string loss_;
+    std::string dual_;
+    std::string penalty_;
+    std::string multi_class_;
+    std::string class_weight_;
+    std::vector<int> class_weight_labels_;
+    std::vector<double> class_weight_values_;
+
+    MatrixXd scores(const MatrixXd& X) const;
 
 public:
-    LinearSVC(double C = 1.0, int max_iter = 1000, double lr = 0.01, int random_state = -1)
-        : C_(C), max_iter_(max_iter), lr_(lr), random_state_(random_state) {}
+    LinearSVC(double C = 1.0, int max_iter = 1000, double lr = 0.01, int random_state = -1,
+              double tol = 1e-4, bool fit_intercept = true, const std::string& loss = "squared_hinge",
+              const std::string& dual = "auto", const std::string& penalty = "l2",
+              const std::string& multi_class = "ovr", double intercept_scaling = 1.0,
+              const std::string& class_weight = "none",
+              const std::vector<int>& class_weight_labels = {},
+              const std::vector<double>& class_weight_values = {})
+        : C_(C), max_iter_(max_iter), lr_(lr), random_state_(random_state), tol_(tol),
+          fit_intercept_(fit_intercept), intercept_scaling_(intercept_scaling), loss_(loss), dual_(dual),
+          penalty_(penalty), multi_class_(multi_class), class_weight_(class_weight),
+          class_weight_labels_(class_weight_labels), class_weight_values_(class_weight_values) {}
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight);
 
-    // Classifier API
     VectorXi predict_classes(const MatrixXd& X) const override;
     MatrixXd predict_proba(const MatrixXd& X) const override;
     VectorXd decision_function(const MatrixXd& X) const override;
 
-    // Estimator API
     Params get_params() const override;
     Estimator& set_params(const Params& params) override;
     bool is_fitted() const override { return fitted_; }
-    
-    // Model persistence
+
+    const MatrixXd& coef() const { return coef_; }
+    const VectorXd& intercept() const { return intercept_; }
+    VectorXi classes() const { return classes_; }
+
     void save(const std::string& filepath) const;
     void load(const std::string& filepath);
 };
@@ -65,12 +89,15 @@ private:
     int max_iter_;
     double lr_;         // learning rate
     int random_state_;
+    double tol_;
+
+    double kernel_between(const VectorXd& left, const VectorXd& right) const;
 
 public:
-    SVR(double C = 1.0, double epsilon = 0.1, int max_iter = 1000, 
+    SVR(double C = 1.0, double epsilon = 0.1, int max_iter = 1000,
         double lr = 0.01, int random_state = -1,
-        const std::string& kernel = "linear", double gamma = 1.0,
-        double degree = 3.0, double coef0 = 0.0);
+        const std::string& kernel = "linear", double gamma = 0.0,
+        double degree = 3.0, double coef0 = 0.0, double tol = 1e-3);
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     VectorXd predict(const MatrixXd& X) const override;
@@ -92,9 +119,9 @@ private:
     bool fitted_ = false;
     MatrixXd X_train_;
     VectorXi classes_;
-    MatrixXd alphas_; // columns correspond to classes
+    MatrixXd pair_coef_;
+    VectorXd pair_rho_;
 
-    // params
     std::string kernel_;
     double C_;
     double gamma_;
@@ -103,11 +130,19 @@ private:
     int max_iter_;
     double lr_;
     int random_state_;
+    double tol_;
+    bool probability_;
+    std::vector<double> prob_a_;
+    std::vector<double> prob_b_;
+
+    double kernel_between(const VectorXd& left, const VectorXd& right) const;
+    VectorXd pair_scores(const MatrixXd& X, int pair) const;
 
 public:
     SVC(const std::string& kernel = "rbf", double C = 1.0, int max_iter = 1000,
         double lr = 0.01, int random_state = -1,
-        double gamma = 1.0, double degree = 3.0, double coef0 = 0.0);
+        double gamma = 0.0, double degree = 3.0, double coef0 = 0.0, double tol = 1e-3,
+        bool probability = false);
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     VectorXi predict_classes(const MatrixXd& X) const override;
@@ -135,10 +170,17 @@ private:
     int max_iter_;
     double lr_;         // learning rate
     int random_state_;
+    double tol_;
+    bool fit_intercept_;
+    double intercept_scaling_;
+    std::string loss_;
+    std::string dual_;
 
 public:
-    LinearSVR(double C = 1.0, double epsilon = 0.1, int max_iter = 1000, 
-              double lr = 0.01, int random_state = -1);
+    LinearSVR(double C = 1.0, double epsilon = 0.1, int max_iter = 1000,
+              double lr = 0.01, int random_state = -1, double tol = 1e-4,
+              bool fit_intercept = true, const std::string& loss = "epsilon_insensitive",
+              const std::string& dual = "auto", double intercept_scaling = 1.0);
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     VectorXd predict(const MatrixXd& X) const override;
@@ -157,32 +199,41 @@ public:
  */
 class NuSVC : public Estimator, public Classifier {
 private:
-    VectorXd w_;
-    double b_ = 0.0;
     bool fitted_ = false;
-    std::vector<int> classes_;
-    
-    // params
-    double nu_;         // nu parameter (0 < nu <= 1)
+    MatrixXd X_train_;
+    VectorXi classes_;
+    MatrixXd pair_coef_;
+    VectorXd pair_rho_;
+
+    double nu_;
     int max_iter_;
-    double lr_;         // learning rate
+    double lr_;
     int random_state_;
+    std::string kernel_;
+    double gamma_;
+    double degree_;
+    double coef0_;
+    double tol_;
+    bool probability_ = false;
+    std::vector<double> prob_a_;
+    std::vector<double> prob_b_;
+
+    double kernel_between(const VectorXd& left, const VectorXd& right) const;
+    VectorXd pair_scores(const MatrixXd& X, int pair) const;
 
 public:
-    NuSVC(double nu = 0.5, int max_iter = 1000, double lr = 0.01, int random_state = -1);
-    
+    NuSVC(double nu = 0.5, int max_iter = 1000, double lr = 0.01, int random_state = -1,
+          const std::string& kernel = "rbf", double gamma = 0.0, double degree = 3.0,
+          double coef0 = 0.0, double tol = 1e-3, bool probability = false);
+
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
-    
-    // Classifier API
     VectorXi predict_classes(const MatrixXd& X) const override;
     MatrixXd predict_proba(const MatrixXd& X) const override;
     VectorXd decision_function(const MatrixXd& X) const override;
-    
     Params get_params() const override;
     Estimator& set_params(const Params& params) override;
     bool is_fitted() const override { return fitted_; }
-    
-    const std::vector<int>& classes() const { return classes_; }
+    VectorXi classes() const { return classes_; }
 };
 
 /**
@@ -192,27 +243,35 @@ public:
 class NuSVR : public Estimator, public Regressor {
 private:
     VectorXd w_;
+    VectorXd alpha_;
+    MatrixXd X_train_;
     double b_ = 0.0;
     bool fitted_ = false;
-    
-    // params
-    double nu_;         // nu parameter (0 < nu <= 1)
-    double C_;          // regularization strength
+
+    double nu_;
+    double C_;
     int max_iter_;
-    double lr_;         // learning rate
+    double lr_;
     int random_state_;
+    std::string kernel_;
+    double gamma_;
+    double degree_;
+    double coef0_;
+    double tol_;
+
+    double kernel_between(const VectorXd& left, const VectorXd& right) const;
 
 public:
-    NuSVR(double nu = 0.5, double C = 1.0, int max_iter = 1000, 
-          double lr = 0.01, int random_state = -1);
-    
+    NuSVR(double nu = 0.5, double C = 1.0, int max_iter = 1000,
+          double lr = 0.01, int random_state = -1,
+          const std::string& kernel = "linear", double gamma = 0.0, double degree = 3.0,
+          double coef0 = 0.0, double tol = 1e-3);
+
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     VectorXd predict(const MatrixXd& X) const override;
-    
     Params get_params() const override;
     Estimator& set_params(const Params& params) override;
     bool is_fitted() const override { return fitted_; }
-    
     VectorXd coef() const { return w_; }
     double intercept() const { return b_; }
 };
@@ -223,18 +282,17 @@ public:
  */
 class OneClassSVM : public Estimator {
 private:
-    VectorXd w_;
-    double rho_ = 0.0;  // decision threshold
+    VectorXd coefficients_;
+    double rho_ = 0.0;
     bool fitted_ = false;
-    MatrixXd support_vectors_;  // for RBF kernel
-    VectorXd center_;  // for linear kernel
-    
-    // params
-    double nu_;         // nu parameter (0 < nu <= 1)
-    double gamma_;      // RBF kernel parameter
+    MatrixXd support_vectors_;
+
+    double nu_;
+    double gamma_;
     int max_iter_;
-    double lr_;         // learning rate
+    double lr_;
     int random_state_;
+    double tol_;
     
     // Support for different kernels
     enum class Kernel { LINEAR, RBF };
@@ -246,8 +304,8 @@ private:
     double kernel_function(const VectorXd& x1, const VectorXd& x2) const;
 
 public:
-    OneClassSVM(double nu = 0.5, double gamma = 1.0, const std::string& kernel = "rbf",
-                int max_iter = 1000, double lr = 0.01, int random_state = -1);
+    OneClassSVM(double nu = 0.5, double gamma = 0.0, const std::string& kernel = "rbf",
+                int max_iter = 1000, double lr = 0.01, int random_state = -1, double tol = 1e-3);
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y = VectorXd()) override;
     

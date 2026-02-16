@@ -56,11 +56,16 @@ else()
     endif()
 endif()
 
-target_link_libraries(ingenuityml_core PUBLIC Eigen3::Eigen)
+target_link_libraries(ingenuityml_core PUBLIC Eigen3::Eigen z)
+if(APPLE)
+    target_link_libraries(ingenuityml_core PUBLIC "-framework Accelerate")
+    target_compile_definitions(ingenuityml_core PUBLIC ACCELERATE_NEW_LAPACK)
+endif()
 
 # Create Python extension
 pybind11_add_module(ingenuityml python/ingenuityml_bindings.cpp)
 target_link_libraries(ingenuityml PRIVATE ingenuityml_core Eigen3::Eigen)
+target_compile_definitions(ingenuityml PRIVATE "INGENUITYML_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
 
 # Add OpenMP to Python extension if available
 if(OPENMP_AVAILABLE)

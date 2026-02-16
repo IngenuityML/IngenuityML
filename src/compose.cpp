@@ -1,5 +1,6 @@
 #include "ingenuityml/compose.hpp"
 #include "ingenuityml/base.hpp"
+#include <map>
 #include <stdexcept>
 #include <algorithm>
 #include <set>
@@ -138,7 +139,25 @@ Params ColumnTransformer::get_params() const {
 }
 
 Estimator& ColumnTransformer::set_params(const Params& params) {
-    // Simplified parameter setting
+    if (params.empty()) {
+        return *this;
+    }
+    std::map<std::string, Params> grouped;
+    for (const auto& entry : params) {
+        const auto split = entry.first.find("__");
+        if (split == std::string::npos) {
+            throw std::invalid_argument("Unknown parameter: " + entry.first);
+        }
+        grouped[entry.first.substr(0, split)][entry.first.substr(split + 2)] = entry.second;
+    }
+    for (const auto& group : grouped) {
+        std::shared_ptr<Transformer> transformer = get_transformer(group.first);
+        auto estimator = std::dynamic_pointer_cast<Estimator>(transformer);
+        if (!estimator) {
+            throw std::invalid_argument("Unknown ColumnTransformer transformer: " + group.first);
+        }
+        estimator->set_params(group.second);
+    }
     return *this;
 }
 

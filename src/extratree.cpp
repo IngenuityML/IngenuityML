@@ -1,8 +1,327 @@
 #include "ingenuityml/extratree.hpp"
 #include "ingenuityml/base.hpp"
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <numeric>
 #include <set>
 #include <random>
 #include <algorithm>
+
+namespace {
+
+constexpr uint32_t kRandMax = 2147483647u;
+constexpr double kEpsilon = 2.2204460492503131e-16;
+constexpr float kFeatureThreshold = 1e-7f;
+
+class NumpyStream {
+public:
+    explicit NumpyStream(uint32_t seed) {
+        uint32_t state = seed;
+        for (int index = 0; index < 624; ++index) {
+            key_[static_cast<size_t>(index)] = state;
+            state = 1812433253u * (state ^ (state >> 30)) + static_cast<uint32_t>(index) + 1u;
+        }
+    }
+
+    uint32_t randint(uint32_t high) {
+        if (high <= 1) {
+            return 0;
+        }
+        const uint32_t maximum = high - 1;
+        uint32_t mask = maximum;
+        mask |= mask >> 1;
+        mask |= mask >> 2;
+        mask |= mask >> 4;
+        mask |= mask >> 8;
+        mask |= mask >> 16;
+        uint32_t draw = 0;
+        do {
+            draw = next() & mask;
+        } while (draw > maximum);
+        return draw;
+    }
+
+private:
+    std::array<uint32_t, 624> key_{};
+    int position_ = 624;
+
+    void twist() {
+        for (int index = 0; index < 227; ++index) {
+            const uint32_t mixed = (key_[static_cast<size_t>(index)] & 0x80000000u) |
+                                   (key_[static_cast<size_t>(index + 1)] & 0x7fffffffu);
+            key_[static_cast<size_t>(index)] =
+                key_[static_cast<size_t>(index + 397)] ^ (mixed >> 1) ^ (mixed & 1u ? 0x9908b0dfu : 0u);
+        }
+        for (int index = 227; index < 623; ++index) {
+            const uint32_t mixed = (key_[static_cast<size_t>(index)] & 0x80000000u) |
+                                   (key_[static_cast<size_t>(index + 1)] & 0x7fffffffu);
+            key_[static_cast<size_t>(index)] =
+                key_[static_cast<size_t>(index - 227)] ^ (mixed >> 1) ^ (mixed & 1u ? 0x9908b0dfu : 0u);
+        }
+        const uint32_t mixed = (key_[623] & 0x80000000u) | (key_[0] & 0x7fffffffu);
+        key_[623] = key_[396] ^ (mixed >> 1) ^ (mixed & 1u ? 0x9908b0dfu : 0u);
+        position_ = 0;
+    }
+
+    uint32_t next() {
+        if (position_ == 624) {
+            twist();
+        }
+        uint32_t value = key_[static_cast<size_t>(position_++)];
+        value ^= value >> 11;
+        value ^= (value << 7) & 0x9d2c5680u;
+        value ^= (value << 15) & 0xefc60000u;
+        value ^= value >> 18;
+        return value;
+    }
+};
+
+uint32_t our_rand_r(uint32_t& seed) {
+    if (seed == 0) {
+        seed = 1;
+    }
+    seed ^= seed << 13;
+    seed ^= seed >> 17;
+    seed ^= seed << 5;
+    return seed % (kRandMax + 1u);
+}
+
+int rand_int(int low, int high, uint32_t& seed) {
+    return low + static_cast<int>(our_rand_r(seed) % static_cast<uint32_t>(high - low));
+}
+
+double rand_uniform(double low, double high, uint32_t& seed) {
+    return (high - low) * static_cast<double>(our_rand_r(seed)) / static_cast<double>(kRandMax) + low;
+}
+
+struct SplitSearch {
+    bool found = false;
+    int feature = -1;
+    double threshold = 0.0;
+    std::vector<int> left;
+    std::vector<int> right;
+    int n_constants = 0;
+};
+
+double gini_proxy(const std::vector<int>& left_counts, const std::vector<int>& right_counts) {
+    const auto impurity = [](const std::vector<int>& counts) {
+        double total = 0.0;
+        double squares = 0.0;
+        for (int count : counts) {
+            const double value = static_cast<double>(count);
+            total += value;
+            squares += value * value;
+        }
+        return std::pair<double, double>{total, 1.0 - squares / (total * total)};
+    };
+    const auto left = impurity(left_counts);
+    const auto right = impurity(right_counts);
+    return -right.first * right.second - left.first * left.second;
+}
+
+template <typename Score>
+SplitSearch random_split(const ingenuityml::MatrixXd& X, const std::vector<int>& samples, int max_features,
+                         int min_samples_leaf, std::vector<int>& features, std::vector<int>& constant_features,
+                         int n_constants, uint32_t& seed, Score score) {
+    const int n_features = static_cast<int>(features.size());
+    int frontier = n_features;
+    int found_constants = 0;
+    int drawn_constants = 0;
+    int total_constants = n_constants;
+    int visited = 0;
+    SplitSearch best;
+    best.n_constants = n_constants;
+    double best_proxy = -std::numeric_limits<double>::infinity();
+    while (frontier > total_constants &&
+           (visited < max_features || visited <= found_constants + drawn_constants)) {
+        ++visited;
+        int draw = rand_int(drawn_constants, frontier - found_constants, seed);
+        if (draw < n_constants) {
+            std::swap(features[static_cast<size_t>(drawn_constants)], features[static_cast<size_t>(draw)]);
+            ++drawn_constants;
+            continue;
+        }
+        draw += found_constants;
+        const int feature = features[static_cast<size_t>(draw)];
+        float minimum = std::numeric_limits<float>::infinity();
+        float maximum = -std::numeric_limits<float>::infinity();
+        for (int sample : samples) {
+            const float value = static_cast<float>(X(sample, feature));
+            minimum = std::min(minimum, value);
+            maximum = std::max(maximum, value);
+        }
+        if (maximum <= minimum + kFeatureThreshold) {
+            std::swap(features[static_cast<size_t>(draw)], features[static_cast<size_t>(total_constants)]);
+            ++found_constants;
+            ++total_constants;
+            continue;
+        }
+        --frontier;
+        std::swap(features[static_cast<size_t>(frontier)], features[static_cast<size_t>(draw)]);
+        double threshold = rand_uniform(static_cast<double>(minimum), static_cast<double>(maximum), seed);
+        if (threshold == static_cast<double>(maximum)) {
+            threshold = static_cast<double>(minimum);
+        }
+        std::vector<int> ordered = samples;
+        int left_end = 0;
+        int right_end = static_cast<int>(ordered.size());
+        while (left_end < right_end) {
+            if (static_cast<float>(X(ordered[static_cast<size_t>(left_end)], feature)) <= threshold) {
+                ++left_end;
+            } else {
+                --right_end;
+                std::swap(ordered[static_cast<size_t>(left_end)], ordered[static_cast<size_t>(right_end)]);
+            }
+        }
+        std::vector<int> left(ordered.begin(), ordered.begin() + left_end);
+        std::vector<int> right(ordered.begin() + left_end, ordered.end());
+        if (static_cast<int>(left.size()) < min_samples_leaf || static_cast<int>(right.size()) < min_samples_leaf) {
+            continue;
+        }
+        const double proxy = score(left, right);
+        if (proxy > best_proxy) {
+            best_proxy = proxy;
+            best.found = true;
+            best.feature = feature;
+            best.threshold = threshold;
+            best.left = std::move(left);
+            best.right = std::move(right);
+        }
+    }
+    for (int index = 0; index < n_constants; ++index) {
+        features[static_cast<size_t>(index)] = constant_features[static_cast<size_t>(index)];
+    }
+    for (int index = 0; index < found_constants; ++index) {
+        constant_features[static_cast<size_t>(n_constants + index)] = features[static_cast<size_t>(n_constants + index)];
+    }
+    best.n_constants = total_constants;
+    return best;
+}
+
+double node_variance(const ingenuityml::VectorXd& target, const std::vector<int>& samples) {
+    double sum = 0.0;
+    double square_sum = 0.0;
+    for (int sample : samples) {
+        const double value = target(sample);
+        sum += value;
+        square_sum += value * value;
+    }
+    const double count = static_cast<double>(samples.size());
+    const double mean = sum / count;
+    return square_sum / count - mean * mean;
+}
+
+double weighted_variance(const ingenuityml::VectorXd& target, const std::vector<int>& samples, const double* weights) {
+    double sum = 0.0;
+    double square_sum = 0.0;
+    double total = 0.0;
+    for (int sample : samples) {
+        const double weight = weights[sample];
+        const double value = target(sample);
+        const double weighted = weight * value;
+        sum += weighted;
+        square_sum += weighted * value;
+        total += weight;
+    }
+    const double mean = sum / total;
+    return square_sum / total - mean * mean;
+}
+
+double node_gini(const std::vector<int>& labels, const std::vector<int>& samples, int n_classes) {
+    std::vector<double> counts(static_cast<size_t>(n_classes), 0.0);
+    for (int sample : samples) {
+        counts[static_cast<size_t>(labels[static_cast<size_t>(sample)])] += 1.0;
+    }
+    double squares = 0.0;
+    for (double count : counts) {
+        squares += count * count;
+    }
+    const double total = static_cast<double>(samples.size());
+    return 1.0 - squares / (total * total);
+}
+
+std::unique_ptr<ingenuityml::tree::TreeNode> make_leaf(const std::vector<int>& class_ids, const std::vector<int>& labels,
+                                                       const std::vector<int>& samples) {
+    auto leaf = std::make_unique<ingenuityml::tree::TreeNode>();
+    leaf->is_leaf = true;
+    std::vector<int> counts(class_ids.size(), 0);
+    for (int sample : samples) {
+        const int coded = labels[static_cast<size_t>(sample)];
+        ++counts[static_cast<size_t>(coded)];
+        leaf->class_counts[class_ids[static_cast<size_t>(coded)]] += 1;
+    }
+    int best_count = -1;
+    int best_class = 0;
+    for (int index = 0; index < static_cast<int>(counts.size()); ++index) {
+        if (counts[static_cast<size_t>(index)] > best_count) {
+            best_count = counts[static_cast<size_t>(index)];
+            best_class = class_ids[static_cast<size_t>(index)];
+        }
+    }
+    leaf->class_label = best_class;
+    leaf->value = static_cast<double>(best_count) / static_cast<double>(samples.size());
+    return leaf;
+}
+
+double gini_proxy_weighted(const std::vector<double>& left_counts, const std::vector<double>& right_counts) {
+    const auto impurity = [](const std::vector<double>& counts) {
+        double total = 0.0;
+        double squares = 0.0;
+        for (double value : counts) {
+            total += value;
+            squares += value * value;
+        }
+        return std::pair<double, double>{total, 1.0 - squares / (total * total)};
+    };
+    const auto left = impurity(left_counts);
+    const auto right = impurity(right_counts);
+    return -right.first * right.second - left.first * left.second;
+}
+
+double weighted_gini(const std::vector<int>& labels, const std::vector<int>& samples, int n_classes, const double* weights) {
+    std::vector<double> counts(static_cast<size_t>(n_classes), 0.0);
+    double total = 0.0;
+    for (int sample : samples) {
+        const double weight = weights[sample];
+        counts[static_cast<size_t>(labels[static_cast<size_t>(sample)])] += weight;
+        total += weight;
+    }
+    double squares = 0.0;
+    for (double count : counts) {
+        squares += count * count;
+    }
+    return 1.0 - squares / (total * total);
+}
+
+std::unique_ptr<ingenuityml::tree::TreeNode> make_weighted_leaf(const std::vector<int>& class_ids, const std::vector<int>& labels,
+                                                               const std::vector<int>& samples, const double* weights) {
+    auto leaf = std::make_unique<ingenuityml::tree::TreeNode>();
+    leaf->is_leaf = true;
+    std::vector<double> counts(class_ids.size(), 0.0);
+    double total = 0.0;
+    for (int sample : samples) {
+        const int coded = labels[static_cast<size_t>(sample)];
+        const double weight = weights[sample];
+        counts[static_cast<size_t>(coded)] += weight;
+        total += weight;
+        leaf->class_counts[class_ids[static_cast<size_t>(coded)]] += static_cast<int>(weight);
+    }
+    double best_count = -1.0;
+    int best_class = class_ids.empty() ? 0 : class_ids.front();
+    for (int index = 0; index < static_cast<int>(counts.size()); ++index) {
+        if (counts[static_cast<size_t>(index)] > best_count) {
+            best_count = counts[static_cast<size_t>(index)];
+            best_class = class_ids[static_cast<size_t>(index)];
+        }
+    }
+    leaf->class_label = best_class;
+    leaf->value = best_count / total;
+    return leaf;
+}
+
+}  // namespace
 
 namespace ingenuityml {
 namespace tree {
@@ -21,206 +340,121 @@ ExtraTreeClassifier::ExtraTreeClassifier(
 }
 
 Estimator& ExtraTreeClassifier::fit(const MatrixXd& X, const VectorXd& y) {
+    return fit(X, y, VectorXd());
+}
+
+Estimator& ExtraTreeClassifier::fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight) {
     validation::check_X_y(X, y);
-    
-    n_features_ = X.cols();
-    
-    // Find unique classes
-    std::set<int> unique_classes_set;
-    for (int i = 0; i < y.size(); ++i) {
-        unique_classes_set.insert(static_cast<int>(y(i)));
+    const double* weights = nullptr;
+    if (sample_weight.size() != 0) {
+        if (sample_weight.size() != X.rows()) {
+            throw std::invalid_argument("sample_weight must have one entry per sample");
+        }
+        weights = sample_weight.data();
     }
-    
-    classes_.resize(unique_classes_set.size());
-    int idx = 0;
-    for (int cls : unique_classes_set) {
-        classes_(idx++) = cls;
+    n_features_ = static_cast<int>(X.cols());
+    std::set<int> unique_classes;
+    for (Eigen::Index row = 0; row < y.size(); ++row) {
+        unique_classes.insert(static_cast<int>(y(row)));
     }
-    n_classes_ = classes_.size();
-    
-    // Convert y to integer vector
-    VectorXi y_int = y.cast<int>();
-    
-    // Create all sample indices
-    std::vector<int> samples;
-    for (int i = 0; i < X.rows(); ++i) {
-        samples.push_back(i);
+    classes_.resize(static_cast<Eigen::Index>(unique_classes.size()));
+    std::vector<int> class_ids;
+    std::vector<int> labels(static_cast<size_t>(X.rows()), 0);
+    int class_index = 0;
+    for (int label : unique_classes) {
+        classes_(class_index) = label;
+        class_ids.push_back(label);
+        ++class_index;
     }
-    
-    // Initialize random number generator
-    std::mt19937 rng;
-    if (random_state_ >= 0) {
-        rng.seed(random_state_);
+    n_classes_ = static_cast<int>(class_ids.size());
+    for (Eigen::Index row = 0; row < y.size(); ++row) {
+        labels[static_cast<size_t>(row)] =
+            static_cast<int>(std::find(class_ids.begin(), class_ids.end(), static_cast<int>(y(row))) - class_ids.begin());
+    }
+    int max_features = max_features_;
+    if (max_features <= 0 || max_features > n_features_) {
+        max_features = std::max(1, static_cast<int>(std::sqrt(static_cast<double>(n_features_))));
+    }
+    NumpyStream numpy(static_cast<uint32_t>(random_state_));
+    uint32_t seed = numpy.randint(kRandMax);
+    std::vector<int> features(static_cast<size_t>(n_features_));
+    std::iota(features.begin(), features.end(), 0);
+    std::vector<int> constant_features = features;
+    struct Task {
+        std::vector<int> samples;
+        int depth;
+        int n_constants;
+    };
+    std::vector<Task> stack;
+    std::vector<int> root_samples;
+    if (weights == nullptr) {
+        root_samples.resize(static_cast<size_t>(X.rows()));
+        std::iota(root_samples.begin(), root_samples.end(), 0);
     } else {
-        std::random_device rd;
-        rng.seed(rd());
-    }
-    
-    // Build tree
-    root_ = build_tree_recursive(X, y_int, samples, 0, rng);
-    
-    fitted_ = true;
-    return *this;
-}
-
-std::unique_ptr<TreeNode> ExtraTreeClassifier::build_tree_recursive(
-    const MatrixXd& X, const VectorXi& y,
-    const std::vector<int>& samples, int depth,
-    std::mt19937& rng) {
-    
-    if (samples.empty()) {
-        return nullptr;
-    }
-    
-    // Check stopping criteria
-    bool same_class = true;
-    int first_class = y(samples[0]);
-    for (int idx : samples) {
-        if (y(idx) != first_class) {
-            same_class = false;
-            break;
-        }
-    }
-    
-    if (same_class || samples.size() < min_samples_split_ ||
-        (max_depth_ > 0 && depth >= max_depth_)) {
-        auto leaf = std::make_unique<TreeNode>();
-        leaf->is_leaf = true;
-        
-        // Count classes
-        std::map<int, int> class_counts;
-        for (int idx : samples) {
-            class_counts[y(idx)]++;
-        }
-        
-        // Find most common class
-        int max_count = 0;
-        int majority_class = first_class;
-        for (const auto& [cls, count] : class_counts) {
-            if (count > max_count) {
-                max_count = count;
-                majority_class = cls;
+        for (Eigen::Index row = 0; row < X.rows(); ++row) {
+            if (weights[row] != 0.0) {
+                root_samples.push_back(static_cast<int>(row));
             }
         }
-        
-        leaf->class_label = majority_class;
-        leaf->value = static_cast<double>(max_count) / samples.size();
-        leaf->class_counts = class_counts;
-        return leaf;
     }
-    
-    // Find random split
-    auto [feature, threshold] = find_random_split(X, y, samples, rng);
-    
-    if (feature < 0) {
-        // Cannot split further
-        auto leaf = std::make_unique<TreeNode>();
-        leaf->is_leaf = true;
-        std::map<int, int> class_counts;
-        for (int idx : samples) {
-            class_counts[y(idx)]++;
-        }
-        int max_count = 0;
-        int majority_class = first_class;
-        for (const auto& [cls, count] : class_counts) {
-            if (count > max_count) {
-                max_count = count;
-                majority_class = cls;
-            }
-        }
-        leaf->class_label = majority_class;
-        leaf->value = static_cast<double>(max_count) / samples.size();
-        leaf->class_counts = class_counts;
-        return leaf;
-    }
-    
-    // Split samples
-    std::vector<int> left_samples, right_samples;
-    for (int idx : samples) {
-        if (X(idx, feature) <= threshold) {
-            left_samples.push_back(idx);
-        } else {
-            right_samples.push_back(idx);
-        }
-    }
-    
-    // Check minimum samples per leaf
-    if (left_samples.size() < min_samples_leaf_ || right_samples.size() < min_samples_leaf_) {
-        auto leaf = std::make_unique<TreeNode>();
-        leaf->is_leaf = true;
-        std::map<int, int> class_counts;
-        for (int idx : samples) {
-            class_counts[y(idx)]++;
-        }
-        int max_count = 0;
-        int majority_class = first_class;
-        for (const auto& [cls, count] : class_counts) {
-            if (count > max_count) {
-                max_count = count;
-                majority_class = cls;
-            }
-        }
-        leaf->class_label = majority_class;
-        leaf->value = static_cast<double>(max_count) / samples.size();
-        leaf->class_counts = class_counts;
-        return leaf;
-    }
-    
-    // Create node
-    auto node = std::make_unique<TreeNode>();
-    node->is_leaf = false;
-    node->feature_index = feature;
-    node->threshold = threshold;
-    
-    // Recursively build children
-    node->left = build_tree_recursive(X, y, left_samples, depth + 1, rng);
-    node->right = build_tree_recursive(X, y, right_samples, depth + 1, rng);
-    
-    return node;
-}
-
-std::pair<int, double> ExtraTreeClassifier::find_random_split(
-    const MatrixXd& X, const VectorXi& y,
-    const std::vector<int>& samples, std::mt19937& rng) {
-    
-    if (samples.empty()) {
-        return {-1, 0.0};
-    }
-    
-    // Randomly select features to consider
-    int n_features_to_try = max_features_;
-    if (n_features_to_try <= 0 || n_features_to_try > n_features_) {
-        n_features_to_try = static_cast<int>(std::sqrt(n_features_));
-    }
-    
-    std::vector<int> feature_indices(n_features_);
-    std::iota(feature_indices.begin(), feature_indices.end(), 0);
-    std::shuffle(feature_indices.begin(), feature_indices.end(), rng);
-    
-    // Try random splits
-    for (int f = 0; f < std::min(n_features_to_try, n_features_); ++f) {
-        int feature = feature_indices[f];
-        
-        // Find min and max values for this feature
-        double min_val = X(samples[0], feature);
-        double max_val = X(samples[0], feature);
-        for (int idx : samples) {
-            if (X(idx, feature) < min_val) min_val = X(idx, feature);
-            if (X(idx, feature) > max_val) max_val = X(idx, feature);
-        }
-        
-        if (min_val >= max_val) {
+    stack.push_back({std::move(root_samples), 0, 0});
+    std::vector<std::unique_ptr<TreeNode>*> slots;
+    slots.push_back(&root_);
+    while (!stack.empty()) {
+        Task task = std::move(stack.back());
+        stack.pop_back();
+        std::unique_ptr<TreeNode>* slot = slots.back();
+        slots.pop_back();
+        const int count = static_cast<int>(task.samples.size());
+        const double impurity = weights == nullptr ? node_gini(labels, task.samples, n_classes_)
+                                                    : weighted_gini(labels, task.samples, n_classes_, weights);
+        const bool limited_depth = max_depth_ >= 0 && task.depth >= max_depth_;
+        const bool too_small = count < min_samples_split_ || count < 2 * min_samples_leaf_;
+        if (limited_depth || too_small || impurity <= kEpsilon) {
+            *slot = weights == nullptr ? make_leaf(class_ids, labels, task.samples)
+                                       : make_weighted_leaf(class_ids, labels, task.samples, weights);
             continue;
         }
-        
-        // Random threshold
-        std::uniform_real_distribution<double> dist(min_val, max_val);
-        double threshold = dist(rng);
-        
-        return {feature, threshold};
+        SplitSearch split = random_split(
+            X, task.samples, max_features, min_samples_leaf_, features, constant_features, task.n_constants, seed,
+            [&](const std::vector<int>& left, const std::vector<int>& right) {
+                if (weights == nullptr) {
+                    std::vector<int> left_counts(static_cast<size_t>(n_classes_), 0);
+                    std::vector<int> right_counts(static_cast<size_t>(n_classes_), 0);
+                    for (int sample : left) {
+                        ++left_counts[static_cast<size_t>(labels[static_cast<size_t>(sample)])];
+                    }
+                    for (int sample : right) {
+                        ++right_counts[static_cast<size_t>(labels[static_cast<size_t>(sample)])];
+                    }
+                    return gini_proxy(left_counts, right_counts);
+                }
+                std::vector<double> left_counts(static_cast<size_t>(n_classes_), 0.0);
+                std::vector<double> right_counts(static_cast<size_t>(n_classes_), 0.0);
+                for (int sample : left) {
+                    left_counts[static_cast<size_t>(labels[static_cast<size_t>(sample)])] += weights[sample];
+                }
+                for (int sample : right) {
+                    right_counts[static_cast<size_t>(labels[static_cast<size_t>(sample)])] += weights[sample];
+                }
+                return gini_proxy_weighted(left_counts, right_counts);
+            });
+        if (!split.found) {
+            *slot = weights == nullptr ? make_leaf(class_ids, labels, task.samples)
+                                       : make_weighted_leaf(class_ids, labels, task.samples, weights);
+            continue;
+        }
+        auto node = std::make_unique<TreeNode>();
+        node->feature_index = split.feature;
+        node->threshold = split.threshold;
+        stack.push_back({std::move(split.right), task.depth + 1, split.n_constants});
+        slots.push_back(&node->right);
+        stack.push_back({std::move(split.left), task.depth + 1, split.n_constants});
+        slots.push_back(&node->left);
+        *slot = std::move(node);
     }
-    
-    return {-1, 0.0};
+    fitted_ = true;
+    return *this;
 }
 
 VectorXi ExtraTreeClassifier::predict_classes(const MatrixXd& X) const {
@@ -233,7 +467,7 @@ VectorXi ExtraTreeClassifier::predict_classes(const MatrixXd& X) const {
     for (int i = 0; i < X.rows(); ++i) {
         TreeNode* node = root_.get();
         while (!node->is_leaf) {
-            if (X(i, node->feature_index) <= node->threshold) {
+            if (static_cast<float>(X(i, node->feature_index)) <= node->threshold) {
                 node = node->left.get();
             } else {
                 node = node->right.get();
@@ -255,7 +489,7 @@ MatrixXd ExtraTreeClassifier::predict_proba(const MatrixXd& X) const {
     for (int i = 0; i < X.rows(); ++i) {
         TreeNode* node = root_.get();
         while (!node->is_leaf) {
-            if (X(i, node->feature_index) <= node->threshold) {
+            if (static_cast<float>(X(i, node->feature_index)) <= node->threshold) {
                 node = node->left.get();
             } else {
                 node = node->right.get();
@@ -328,140 +562,147 @@ ExtraTreeRegressor::ExtraTreeRegressor(
 }
 
 Estimator& ExtraTreeRegressor::fit(const MatrixXd& X, const VectorXd& y) {
+    return fit(X, y, VectorXd());
+}
+
+Estimator& ExtraTreeRegressor::fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight) {
     validation::check_X_y(X, y);
-    
-    n_features_ = X.cols();
-    
-    std::vector<int> samples;
-    for (int i = 0; i < X.rows(); ++i) {
-        samples.push_back(i);
+    const double* weights = nullptr;
+    if (sample_weight.size() != 0) {
+        if (sample_weight.size() != X.rows()) {
+            throw std::invalid_argument("sample_weight must have one entry per sample");
+        }
+        weights = sample_weight.data();
     }
-    
-    std::mt19937 rng;
-    if (random_state_ >= 0) {
-        rng.seed(random_state_);
+    n_features_ = static_cast<int>(X.cols());
+    int max_features = max_features_;
+    if (max_features <= 0 || max_features > n_features_) {
+        max_features = n_features_;
+    }
+    NumpyStream numpy(static_cast<uint32_t>(random_state_));
+    uint32_t seed = numpy.randint(kRandMax);
+    std::vector<int> features(static_cast<size_t>(n_features_));
+    std::iota(features.begin(), features.end(), 0);
+    std::vector<int> constant_features = features;
+    struct Task {
+        std::vector<int> samples;
+        int depth;
+        int n_constants;
+    };
+    std::vector<Task> stack;
+    std::vector<int> root_samples;
+    if (weights == nullptr) {
+        root_samples.resize(static_cast<size_t>(X.rows()));
+        std::iota(root_samples.begin(), root_samples.end(), 0);
     } else {
-        std::random_device rd;
-        rng.seed(rd());
-    }
-    
-    root_ = build_tree_recursive(X, y, samples, 0, rng);
-    
-    fitted_ = true;
-    return *this;
-}
-
-std::unique_ptr<TreeNode> ExtraTreeRegressor::build_tree_recursive(
-    const MatrixXd& X, const VectorXd& y,
-    const std::vector<int>& samples, int depth,
-    std::mt19937& rng) {
-    
-    if (samples.empty()) {
-        return nullptr;
-    }
-    
-    // Check stopping criteria
-    if (samples.size() < min_samples_split_ || (max_depth_ > 0 && depth >= max_depth_)) {
-        auto leaf = std::make_unique<TreeNode>();
-        leaf->is_leaf = true;
-        
-        // Compute mean value
-        double mean = 0.0;
-        for (int idx : samples) {
-            mean += y(idx);
-        }
-        mean /= samples.size();
-        
-        leaf->value = mean;
-        return leaf;
-    }
-    
-    // Find random split
-    auto [feature, threshold] = find_random_split(X, y, samples, rng);
-    
-    if (feature < 0) {
-        auto leaf = std::make_unique<TreeNode>();
-        leaf->is_leaf = true;
-        double mean = 0.0;
-        for (int idx : samples) {
-            mean += y(idx);
-        }
-        mean /= samples.size();
-        leaf->value = mean;
-        return leaf;
-    }
-    
-    // Split samples
-    std::vector<int> left_samples, right_samples;
-    for (int idx : samples) {
-        if (X(idx, feature) <= threshold) {
-            left_samples.push_back(idx);
-        } else {
-            right_samples.push_back(idx);
+        for (Eigen::Index row = 0; row < X.rows(); ++row) {
+            if (weights[row] != 0.0) {
+                root_samples.push_back(static_cast<int>(row));
+            }
         }
     }
-    
-    if (left_samples.size() < min_samples_leaf_ || right_samples.size() < min_samples_leaf_) {
-        auto leaf = std::make_unique<TreeNode>();
-        leaf->is_leaf = true;
-        double mean = 0.0;
-        for (int idx : samples) {
-            mean += y(idx);
+    stack.push_back({std::move(root_samples), 0, 0});
+    std::vector<std::unique_ptr<TreeNode>*> slots;
+    slots.push_back(&root_);
+    const auto mean_of = [&](const std::vector<int>& samples) {
+        if (weights == nullptr) {
+            double sum = 0.0;
+            for (int sample : samples) {
+                sum += y(sample);
+            }
+            return sum / static_cast<double>(samples.size());
         }
-        mean /= samples.size();
-        leaf->value = mean;
-        return leaf;
-    }
-    
-    auto node = std::make_unique<TreeNode>();
-    node->is_leaf = false;
-    node->feature_index = feature;
-    node->threshold = threshold;
-    
-    node->left = build_tree_recursive(X, y, left_samples, depth + 1, rng);
-    node->right = build_tree_recursive(X, y, right_samples, depth + 1, rng);
-    
-    return node;
-}
-
-std::pair<int, double> ExtraTreeRegressor::find_random_split(
-    const MatrixXd& X, const VectorXd& y,
-    const std::vector<int>& samples, std::mt19937& rng) {
-    
-    if (samples.empty()) {
-        return {-1, 0.0};
-    }
-    
-    int n_features_to_try = max_features_;
-    if (n_features_to_try <= 0 || n_features_to_try > n_features_) {
-        n_features_to_try = static_cast<int>(std::sqrt(n_features_));
-    }
-    
-    std::vector<int> feature_indices(n_features_);
-    std::iota(feature_indices.begin(), feature_indices.end(), 0);
-    std::shuffle(feature_indices.begin(), feature_indices.end(), rng);
-    
-    for (int f = 0; f < std::min(n_features_to_try, n_features_); ++f) {
-        int feature = feature_indices[f];
-        
-        double min_val = X(samples[0], feature);
-        double max_val = X(samples[0], feature);
-        for (int idx : samples) {
-            if (X(idx, feature) < min_val) min_val = X(idx, feature);
-            if (X(idx, feature) > max_val) max_val = X(idx, feature);
+        double weighted_sum = 0.0;
+        double total = 0.0;
+        for (int sample : samples) {
+            const double weight = weights[sample];
+            weighted_sum += weight * y(sample);
+            total += weight;
         }
-        
-        if (min_val >= max_val) {
+        return weighted_sum / total;
+    };
+    int next_node = 0;
+    while (!stack.empty()) {
+        Task task = std::move(stack.back());
+        stack.pop_back();
+        std::unique_ptr<TreeNode>* slot = slots.back();
+        slots.pop_back();
+        const int count = static_cast<int>(task.samples.size());
+        const double impurity = weights == nullptr ? node_variance(y, task.samples) : weighted_variance(y, task.samples, weights);
+        const bool limited_depth = max_depth_ >= 0 && task.depth >= max_depth_;
+        const bool too_small = count < min_samples_split_ || count < 2 * min_samples_leaf_;
+        if (limited_depth || too_small || impurity <= kEpsilon) {
+            auto leaf = std::make_unique<TreeNode>();
+            leaf->is_leaf = true;
+            leaf->value = mean_of(task.samples);
+            leaf->node_id = next_node++;
+            *slot = std::move(leaf);
             continue;
         }
-        
-        std::uniform_real_distribution<double> dist(min_val, max_val);
-        double threshold = dist(rng);
-        
-        return {feature, threshold};
+        SplitSearch split = random_split(
+            X, task.samples, max_features, min_samples_leaf_, features, constant_features, task.n_constants, seed,
+            [&](const std::vector<int>& left, const std::vector<int>& right) {
+                if (weights == nullptr) {
+                    double left_sum = 0.0;
+                    double right_sum = 0.0;
+                    for (int sample : left) {
+                        left_sum += y(sample);
+                    }
+                    for (int sample : right) {
+                        right_sum += y(sample);
+                    }
+                    return left_sum * left_sum / static_cast<double>(left.size()) +
+                           right_sum * right_sum / static_cast<double>(right.size());
+                }
+                double total_sum = 0.0;
+                double total_weight = 0.0;
+                for (int sample : task.samples) {
+                    const double weight = weights[sample];
+                    total_sum += weight * y(sample);
+                    total_weight += weight;
+                }
+                double left_sum = 0.0;
+                double left_weight = 0.0;
+                if (left.size() <= right.size()) {
+                    for (int sample : left) {
+                        const double weight = weights[sample];
+                        left_sum += weight * y(sample);
+                        left_weight += weight;
+                    }
+                } else {
+                    left_sum = total_sum;
+                    left_weight = total_weight;
+                    for (int index = static_cast<int>(right.size()) - 1; index >= 0; --index) {
+                        const int sample = right[static_cast<size_t>(index)];
+                        const double weight = weights[sample];
+                        left_sum -= weight * y(sample);
+                        left_weight -= weight;
+                    }
+                }
+                const double right_sum = total_sum - left_sum;
+                const double right_weight = total_weight - left_weight;
+                return left_sum * left_sum / left_weight + right_sum * right_sum / right_weight;
+            });
+        if (!split.found) {
+            auto leaf = std::make_unique<TreeNode>();
+            leaf->is_leaf = true;
+            leaf->value = mean_of(task.samples);
+            leaf->node_id = next_node++;
+            *slot = std::move(leaf);
+            continue;
+        }
+        auto node = std::make_unique<TreeNode>();
+        node->node_id = next_node++;
+        node->feature_index = split.feature;
+        node->threshold = split.threshold;
+        stack.push_back({std::move(split.right), task.depth + 1, split.n_constants});
+        slots.push_back(&node->right);
+        stack.push_back({std::move(split.left), task.depth + 1, split.n_constants});
+        slots.push_back(&node->left);
+        *slot = std::move(node);
     }
-    
-    return {-1, 0.0};
+    fitted_ = true;
+    return *this;
 }
 
 VectorXd ExtraTreeRegressor::predict(const MatrixXd& X) const {
@@ -474,7 +715,7 @@ VectorXd ExtraTreeRegressor::predict(const MatrixXd& X) const {
     for (int i = 0; i < X.rows(); ++i) {
         TreeNode* node = root_.get();
         while (!node->is_leaf) {
-            if (X(i, node->feature_index) <= node->threshold) {
+            if (static_cast<float>(X(i, node->feature_index)) <= node->threshold) {
                 node = node->left.get();
             } else {
                 node = node->right.get();
@@ -484,6 +725,25 @@ VectorXd ExtraTreeRegressor::predict(const MatrixXd& X) const {
     }
     
     return predictions;
+}
+
+VectorXi ExtraTreeRegressor::apply(const MatrixXd& X) const {
+    if (!fitted_) {
+        throw std::runtime_error("ExtraTreeRegressor must be fitted before apply");
+    }
+    VectorXi leaves(X.rows());
+    for (int row = 0; row < X.rows(); ++row) {
+        TreeNode* node = root_.get();
+        while (!node->is_leaf) {
+            if (static_cast<float>(X(row, node->feature_index)) <= node->threshold) {
+                node = node->left.get();
+            } else {
+                node = node->right.get();
+            }
+        }
+        leaves(row) = node->node_id;
+    }
+    return leaves;
 }
 
 Params ExtraTreeRegressor::get_params() const {

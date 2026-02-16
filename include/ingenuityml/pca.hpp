@@ -2,6 +2,8 @@
 #define CXML_PCA_HPP
 
 #include "base.hpp"
+#include <string>
+#include <vector>
 
 namespace ingenuityml {
 namespace decomposition {
@@ -71,6 +73,9 @@ private:
     MatrixXd alphas_;
     MatrixXd X_fit_;
     VectorXd lambdas_;
+    VectorXd K_fit_rows_;
+    double K_fit_all_;
+    double gamma_used_;
     bool fitted_;
 
 public:
@@ -144,12 +149,15 @@ private:
     double learning_rate_;
     int max_iter_;
     int random_state_;
+    std::string method_;
+    double angle_;
     MatrixXd embedding_;
     bool fitted_;
 
 public:
     TSNE(int n_components = 2, double perplexity = 30.0, double early_exaggeration = 12.0,
-         double learning_rate = 200.0, int max_iter = 1000, int random_state = -1);
+         double learning_rate = 200.0, int max_iter = 1000, int random_state = -1,
+         const std::string& method = "barnes_hut", double angle = 0.5);
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y = VectorXd()) override;
     MatrixXd transform(const MatrixXd& X) const override;
@@ -162,10 +170,9 @@ public:
     MatrixXd embedding() const { return embedding_; }
 
 private:
-    MatrixXd compute_pairwise_affinities(const MatrixXd& X) const;
-    MatrixXd compute_conditional_probabilities(const MatrixXd& distances) const;
-    double compute_perplexity(const VectorXd& prob_row) const;
-    void gradient_descent(const MatrixXd& P);
+    std::vector<double> joint_probabilities(const MatrixXd& X) const;
+    void gradient_descent(std::vector<double>& joint, int n_samples);
+    void barnes_hut_descent(const MatrixXd& X);
 };
 
 /**
