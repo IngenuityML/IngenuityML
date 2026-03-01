@@ -124,7 +124,14 @@ namespace ensemble {
 
 // AdaBoost Classifier Implementation
 Estimator& AdaBoostClassifier::fit(const MatrixXd& X, const VectorXd& y) {
+    return fit(X, y, VectorXd());
+}
+
+Estimator& AdaBoostClassifier::fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight) {
     validation::check_X_y(X, y);
+    if (sample_weight.size() != 0 && sample_weight.size() != y.size()) {
+        throw std::invalid_argument("sample_weight must have one value per sample");
+    }
     
     n_features_ = X.cols();
     int n_samples = X.rows();
@@ -141,7 +148,24 @@ Estimator& AdaBoostClassifier::fit(const MatrixXd& X, const VectorXd& y) {
         throw std::invalid_argument("AdaBoostClassifier requires at least 2 classes");
     }
     
-    VectorXd sample_weights = VectorXd::Constant(n_samples, 1.0 / static_cast<double>(n_samples));
+    VectorXd sample_weights(n_samples);
+    if (sample_weight.size() == 0) {
+        sample_weights.setConstant(1.0 / static_cast<double>(n_samples));
+    } else {
+        double total = 0.0;
+        for (int row = 0; row < n_samples; ++row) {
+            if (sample_weight(row) < 0.0) {
+                throw std::invalid_argument("sample_weight must be non-negative");
+            }
+            total += sample_weight(row);
+        }
+        if (!(total > 0.0)) {
+            throw std::invalid_argument("sample_weight must have a positive sum");
+        }
+        for (int row = 0; row < n_samples; ++row) {
+            sample_weights(row) = sample_weight(row) / total;
+        }
+    }
     estimators_.clear();
     estimator_weights_.clear();
     estimators_.reserve(static_cast<size_t>(n_estimators_));
@@ -213,6 +237,42 @@ MatrixXd AdaBoostClassifier::class_scores(const MatrixXd& X) const {
         scores /= weight_sum;
     }
     return scores;
+}
+
+std::vector<VectorXi> AdaBoostClassifier::staged_predict(const MatrixXd& X) const {
+    if (!fitted_) {
+        throw std::runtime_error("AdaBoostClassifier must be fitted before staged_predict");
+    }
+    std::vector<VectorXi> stages;
+    MatrixXd scores = MatrixXd::Zero(X.rows(), n_classes_);
+    double weight_sum = 0.0;
+    const double miss_scale = -1.0 / static_cast<double>(n_classes_ - 1);
+    for (size_t estimator = 0; estimator < estimators_.size(); ++estimator) {
+        const double weight = estimator_weights_[estimator];
+        weight_sum += weight;
+        const VectorXi predictions = estimators_[estimator].predict_classes(X);
+        for (Eigen::Index row = 0; row < predictions.size(); ++row) {
+            for (int cls = 0; cls < n_classes_; ++cls) {
+                scores(row, cls) += predictions(row) == classes_[static_cast<size_t>(cls)] ? weight : weight * miss_scale;
+            }
+        }
+        MatrixXd normalized = scores / weight_sum;
+        VectorXi stage(X.rows());
+        if (n_classes_ == 2) {
+            const VectorXd decision = binary_decision(normalized);
+            for (Eigen::Index row = 0; row < stage.size(); ++row) {
+                stage(row) = decision(row) > 0.0 ? classes_[1] : classes_[0];
+            }
+        } else {
+            for (Eigen::Index row = 0; row < stage.size(); ++row) {
+                Eigen::Index best = 0;
+                normalized.row(row).maxCoeff(&best);
+                stage(row) = classes_[static_cast<size_t>(best)];
+            }
+        }
+        stages.push_back(std::move(stage));
+    }
+    return stages;
 }
 
 VectorXi AdaBoostClassifier::predict_classes(const MatrixXd& X) const {
@@ -304,10 +364,34 @@ Estimator& AdaBoostClassifier::set_params(const Params& params) {
 
 // AdaBoost Regressor Implementation (AdaBoost.R2 algorithm)
 Estimator& AdaBoostRegressor::fit(const MatrixXd& X, const VectorXd& y) {
+    return fit(X, y, VectorXd());
+}
+
+Estimator& AdaBoostRegressor::fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight) {
     validation::check_X_y(X, y);
+    if (sample_weight.size() != 0 && sample_weight.size() != y.size()) {
+        throw std::invalid_argument("sample_weight must have one value per sample");
+    }
     n_features_ = static_cast<int>(X.cols());
     const int n_samples = static_cast<int>(X.rows());
-    VectorXd sample_weights = VectorXd::Constant(n_samples, 1.0 / static_cast<double>(n_samples));
+    VectorXd sample_weights(n_samples);
+    if (sample_weight.size() == 0) {
+        sample_weights.setConstant(1.0 / static_cast<double>(n_samples));
+    } else {
+        double total = 0.0;
+        for (int row = 0; row < n_samples; ++row) {
+            if (sample_weight(row) < 0.0) {
+                throw std::invalid_argument("sample_weight must be non-negative");
+            }
+            total += sample_weight(row);
+        }
+        if (!(total > 0.0)) {
+            throw std::invalid_argument("sample_weight must have a positive sum");
+        }
+        for (int row = 0; row < n_samples; ++row) {
+            sample_weights(row) = sample_weight(row) / total;
+        }
+    }
     estimators_.clear();
     estimator_weights_.clear();
     estimators_.reserve(static_cast<size_t>(n_estimators_));
@@ -379,6 +463,44 @@ Estimator& AdaBoostRegressor::fit(const MatrixXd& X, const VectorXd& y) {
     }
     fitted_ = true;
     return *this;
+}
+
+std::vector<VectorXd> AdaBoostRegressor::staged_predict(const MatrixXd& X) const {
+    if (!fitted_) {
+        throw std::runtime_error("AdaBoostRegressor must be fitted before staged_predict");
+    }
+    const int n_trees = static_cast<int>(estimators_.size());
+    MatrixXd all_predictions(X.rows(), n_trees);
+    for (int tree = 0; tree < n_trees; ++tree) {
+        all_predictions.col(tree) = estimators_[static_cast<size_t>(tree)].predict(X);
+    }
+    std::vector<VectorXd> stages;
+    for (int used = 1; used <= n_trees; ++used) {
+        VectorXd stage(X.rows());
+        double weight_total = 0.0;
+        for (int tree = 0; tree < used; ++tree) {
+            weight_total += estimator_weights_[static_cast<size_t>(tree)];
+        }
+        for (int row = 0; row < X.rows(); ++row) {
+            std::vector<int> order(static_cast<size_t>(used));
+            std::iota(order.begin(), order.end(), 0);
+            std::stable_sort(order.begin(), order.end(), [&](int left, int right) {
+                return all_predictions(row, left) < all_predictions(row, right);
+            });
+            double cumulative = 0.0;
+            int chosen = order.front();
+            for (int index : order) {
+                cumulative += estimator_weights_[static_cast<size_t>(index)];
+                if (cumulative >= 0.5 * weight_total) {
+                    chosen = index;
+                    break;
+                }
+            }
+            stage(row) = all_predictions(row, chosen);
+        }
+        stages.push_back(std::move(stage));
+    }
+    return stages;
 }
 
 VectorXd AdaBoostRegressor::predict(const MatrixXd& X) const {

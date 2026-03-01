@@ -7,9 +7,43 @@
 namespace ingenuityml {
 namespace random_projection {
 
-GaussianRandomProjection::GaussianRandomProjection(int n_components, int random_state)
+namespace {
+
+int johnson_lindenstrauss_min_dim(int n_samples, double eps) {
+    if (eps <= 0.0 || eps >= 1.0) {
+        throw std::invalid_argument("eps must be in (0, 1)");
+    }
+    double denominator = (eps * eps) / 2.0 - (eps * eps * eps) / 3.0;
+    return static_cast<int>(4.0 * std::log(static_cast<double>(n_samples)) / denominator);
+}
+
+MatrixXd pseudo_inverse(const MatrixXd& components) {
+    return components.completeOrthogonalDecomposition().pseudoInverse();
+}
+
+int target_components(int requested, int n_samples, int n_features, double eps) {
+    if (requested > 0) {
+        return requested;
+    }
+    int target = johnson_lindenstrauss_min_dim(n_samples, eps);
+    if (target <= 0) {
+        throw std::invalid_argument("eps and n_samples lead to an invalid target dimension");
+    }
+    if (target > n_features) {
+        throw std::invalid_argument("eps and n_samples lead to a target dimension larger than n_features");
+    }
+    return target;
+}
+
+} // namespace
+
+GaussianRandomProjection::GaussianRandomProjection(int n_components, int random_state, double eps,
+                                                   bool compute_inverse_components)
     : n_components_(n_components),
+      requested_components_(n_components),
       random_state_(random_state),
+      eps_(eps),
+      compute_inverse_components_(compute_inverse_components),
       fitted_(false),
       n_features_(0) {}
 
@@ -19,9 +53,7 @@ Estimator& GaussianRandomProjection::fit(const MatrixXd& X, const VectorXd& y) {
 
     n_features_ = static_cast<int>(X.cols());
     int n_samples = static_cast<int>(X.rows());
-    if (n_components_ <= 0) {
-        n_components_ = std::min(n_samples, n_features_);
-    }
+    n_components_ = target_components(requested_components_, n_samples, n_features_, eps_);
     if (n_components_ <= 0) {
         throw std::invalid_argument("n_components must be positive");
     }
@@ -37,8 +69,18 @@ Estimator& GaussianRandomProjection::fit(const MatrixXd& X, const VectorXd& y) {
         }
     }
 
+    if (compute_inverse_components_) {
+        inverse_components_ = pseudo_inverse(components_);
+    }
     fitted_ = true;
     return *this;
+}
+
+const MatrixXd& GaussianRandomProjection::inverse_components() const {
+    if (!fitted_ || !compute_inverse_components_) {
+        throw std::runtime_error("inverse components are not stored");
+    }
+    return inverse_components_;
 }
 
 MatrixXd GaussianRandomProjection::transform(const MatrixXd& X) const {
@@ -55,7 +97,10 @@ MatrixXd GaussianRandomProjection::inverse_transform(const MatrixXd& X) const {
     if (!fitted_) {
         throw std::runtime_error("GaussianRandomProjection must be fitted before inverse_transform");
     }
-    return X * components_.transpose();
+    if (compute_inverse_components_) {
+        return X * inverse_components_;
+    }
+    return X * pseudo_inverse(components_);
 }
 
 MatrixXd GaussianRandomProjection::fit_transform(const MatrixXd& X, const VectorXd& y) {
@@ -76,10 +121,15 @@ Estimator& GaussianRandomProjection::set_params(const Params& params) {
     return *this;
 }
 
-SparseRandomProjection::SparseRandomProjection(int n_components, double density, int random_state)
+SparseRandomProjection::SparseRandomProjection(int n_components, double density, int random_state, double eps,
+                                                 bool dense_output, bool compute_inverse_components)
     : n_components_(n_components),
+      requested_components_(n_components),
       density_(density),
       random_state_(random_state),
+      eps_(eps),
+      dense_output_(dense_output),
+      compute_inverse_components_(compute_inverse_components),
       fitted_(false),
       n_features_(0) {}
 
@@ -89,9 +139,7 @@ Estimator& SparseRandomProjection::fit(const MatrixXd& X, const VectorXd& y) {
 
     n_features_ = static_cast<int>(X.cols());
     int n_samples = static_cast<int>(X.rows());
-    if (n_components_ <= 0) {
-        n_components_ = std::min(n_samples, n_features_);
-    }
+    n_components_ = target_components(requested_components_, n_samples, n_features_, eps_);
     if (n_components_ <= 0) {
         throw std::invalid_argument("n_components must be positive");
     }
@@ -121,8 +169,18 @@ Estimator& SparseRandomProjection::fit(const MatrixXd& X, const VectorXd& y) {
         }
     }
 
+    if (compute_inverse_components_) {
+        inverse_components_ = pseudo_inverse(components_);
+    }
     fitted_ = true;
     return *this;
+}
+
+const MatrixXd& SparseRandomProjection::inverse_components() const {
+    if (!fitted_ || !compute_inverse_components_) {
+        throw std::runtime_error("inverse components are not stored");
+    }
+    return inverse_components_;
 }
 
 MatrixXd SparseRandomProjection::transform(const MatrixXd& X) const {
@@ -139,7 +197,10 @@ MatrixXd SparseRandomProjection::inverse_transform(const MatrixXd& X) const {
     if (!fitted_) {
         throw std::runtime_error("SparseRandomProjection must be fitted before inverse_transform");
     }
-    return X * components_.transpose();
+    if (compute_inverse_components_) {
+        return X * inverse_components_;
+    }
+    return X * pseudo_inverse(components_);
 }
 
 MatrixXd SparseRandomProjection::fit_transform(const MatrixXd& X, const VectorXd& y) {

@@ -10,13 +10,14 @@ namespace covariance {
 class EmpiricalCovariance : public Estimator {
 private:
     bool assume_centered_;
+    bool store_precision_;
     bool fitted_;
     MatrixXd covariance_;
     VectorXd location_;
     MatrixXd precision_;
 
 public:
-    explicit EmpiricalCovariance(bool assume_centered = false);
+    explicit EmpiricalCovariance(bool assume_centered = false, bool store_precision = true);
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     VectorXd mahalanobis(const MatrixXd& X) const;
@@ -34,13 +35,14 @@ class ShrunkCovariance : public Estimator {
 private:
     double shrinkage_;
     bool assume_centered_;
+    bool store_precision_;
     bool fitted_;
     MatrixXd covariance_;
     VectorXd location_;
     MatrixXd precision_;
 
 public:
-    ShrunkCovariance(double shrinkage = 0.1, bool assume_centered = false);
+    ShrunkCovariance(double shrinkage = 0.1, bool assume_centered = false, bool store_precision = true);
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     VectorXd mahalanobis(const MatrixXd& X) const;
@@ -58,6 +60,8 @@ public:
 class LedoitWolf : public Estimator {
 private:
     bool assume_centered_;
+    bool store_precision_;
+    int block_size_;
     bool fitted_;
     double shrinkage_;
     MatrixXd covariance_;
@@ -65,7 +69,7 @@ private:
     MatrixXd precision_;
 
 public:
-    explicit LedoitWolf(bool assume_centered = false);
+    explicit LedoitWolf(bool assume_centered = false, bool store_precision = true, int block_size = 1000);
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     VectorXd mahalanobis(const MatrixXd& X) const;
@@ -83,6 +87,7 @@ public:
 class OAS : public Estimator {
 private:
     bool assume_centered_;
+    bool store_precision_;
     bool fitted_;
     double shrinkage_;
     MatrixXd covariance_;
@@ -90,7 +95,7 @@ private:
     MatrixXd precision_;
 
 public:
-    explicit OAS(bool assume_centered = false);
+    explicit OAS(bool assume_centered = false, bool store_precision = true);
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     VectorXd mahalanobis(const MatrixXd& X) const;
@@ -112,6 +117,7 @@ private:
     int max_iter_;
     double tol_;
     int random_state_;
+    bool store_precision_;
     bool fitted_;
     MatrixXd covariance_;
     VectorXd location_;
@@ -120,7 +126,8 @@ private:
 
 public:
     MinCovDet(double support_fraction = 0.75, bool assume_centered = false,
-              int max_iter = 100, double tol = 1e-3, int random_state = -1);
+              int max_iter = 100, double tol = 1e-3, int random_state = -1,
+              bool store_precision = true);
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     VectorXd mahalanobis(const MatrixXd& X) const;
@@ -144,7 +151,8 @@ private:
 
 public:
     EllipticEnvelope(double contamination = 0.1, double support_fraction = 0.75,
-                     int max_iter = 100, double tol = 1e-3, int random_state = -1);
+                     int max_iter = 100, double tol = 1e-3, int random_state = -1,
+                     bool assume_centered = false, bool store_precision = true);
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     VectorXi predict(const MatrixXd& X) const;
@@ -171,6 +179,9 @@ private:
     double enet_tol_;
     int max_iter_;
     bool assume_centered_;
+    std::string mode_;
+    std::string covariance_input_;
+    double eps_;
     bool fitted_ = false;
     int n_iter_ = 0;
     MatrixXd covariance_;
@@ -179,7 +190,8 @@ private:
 
 public:
     GraphicalLasso(double alpha = 0.01, double tol = 1e-4, double enet_tol = 1e-4, int max_iter = 100,
-                   bool assume_centered = false);
+                   bool assume_centered = false, const std::string& mode = "cd",
+                   const std::string& covariance = "", double eps = 2.2204460492503131e-16);
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     Params get_params() const override;

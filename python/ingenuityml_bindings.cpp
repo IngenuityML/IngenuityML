@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -215,6 +216,17 @@ py::object counts_to_csr(const std::vector<std::vector<std::pair<int, int>>>& ro
 }
 
 } // namespace
+
+template <typename Model>
+Model* fit_with_sample_weight(Model& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y,
+                              py::object sample_weight) {
+    if (sample_weight.is_none()) {
+        self.fit(X, y);
+    } else {
+        self.fit(X, y, sample_weight.cast<ingenuityml::VectorXd>());
+    }
+    return &self;
+}
 
 PYBIND11_MODULE(ingenuityml, m) {
     m.doc() = "IngenuityML: High-performance C++ machine learning library";
@@ -1230,8 +1242,14 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::linear_model::SGDOneClassSVM::is_fitted);
 
     py::class_<ingenuityml::linear_model::LinearRegression, ingenuityml::Estimator, ingenuityml::Regressor>(linear_module, "LinearRegression")
-        .def(py::init<bool, bool, int>(), py::arg("fit_intercept") = true, py::arg("copy_X") = true, py::arg("n_jobs") = 1)
-        .def("fit", &ingenuityml::linear_model::LinearRegression::fit)
+        .def(py::init<bool, bool, int, double, bool>(),
+             py::arg("fit_intercept") = true, py::arg("copy_X") = true, py::arg("n_jobs") = 1,
+             py::arg("tol") = 1e-6, py::arg("positive") = false)
+        .def("fit", [](ingenuityml::linear_model::LinearRegression& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, py::object sample_weight) -> ingenuityml::linear_model::LinearRegression& {
+                 if (sample_weight.is_none()) self.fit(X, y);
+                 else self.fit(X, y, sample_weight.cast<ingenuityml::VectorXd>());
+                 return self;
+             }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::linear_model::LinearRegression::predict)
         .def("get_params", &ingenuityml::linear_model::LinearRegression::get_params)
         .def("set_params", &ingenuityml::linear_model::LinearRegression::set_params)
@@ -1242,8 +1260,19 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("load_from_file", &ingenuityml::linear_model::LinearRegression::load_from_file);
     
     py::class_<ingenuityml::linear_model::Ridge, ingenuityml::Estimator, ingenuityml::Regressor>(linear_module, "Ridge")
-        .def(py::init<double, bool, bool, int>(), py::arg("alpha") = 1.0, py::arg("fit_intercept") = true, py::arg("copy_X") = true, py::arg("n_jobs") = 1)
-        .def("fit", &ingenuityml::linear_model::Ridge::fit)
+        .def(py::init<double, bool, bool, int, std::string, int, double, bool, int>(),
+             py::arg("alpha") = 1.0, py::arg("fit_intercept") = true, py::arg("copy_X") = true,
+             py::arg("n_jobs") = 1, py::arg("solver") = "auto", py::arg("max_iter") = -1,
+             py::arg("tol") = 1e-4, py::arg("positive") = false, py::arg("random_state") = -1)
+        .def("fit", [](ingenuityml::linear_model::Ridge& self, const Eigen::MatrixXd& X,
+                       const Eigen::VectorXd& y, py::object sample_weight) -> ingenuityml::linear_model::Ridge& {
+            if (sample_weight.is_none()) {
+                self.fit(X, y);
+            } else {
+                self.fit(X, y, sample_weight.cast<Eigen::VectorXd>());
+            }
+            return self;
+        }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::linear_model::Ridge::predict)
         .def("get_params", &ingenuityml::linear_model::Ridge::get_params)
         .def("set_params", &ingenuityml::linear_model::Ridge::set_params)
@@ -1254,10 +1283,20 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("load_from_file", &ingenuityml::linear_model::Ridge::load_from_file);
     
     py::class_<ingenuityml::linear_model::Lasso, ingenuityml::Estimator, ingenuityml::Regressor>(linear_module, "Lasso")
-        .def(py::init<double, bool, bool, int, int, double>(),
+        .def(py::init<double, bool, bool, int, int, double, bool, bool, std::string, int>(),
              py::arg("alpha") = 1.0, py::arg("fit_intercept") = true, py::arg("copy_X") = true,
-             py::arg("n_jobs") = 1, py::arg("max_iter") = 1000, py::arg("tol") = 1e-4)
-        .def("fit", &ingenuityml::linear_model::Lasso::fit)
+             py::arg("n_jobs") = 1, py::arg("max_iter") = 1000, py::arg("tol") = 1e-4,
+             py::arg("positive") = false, py::arg("warm_start") = false,
+             py::arg("selection") = "cyclic", py::arg("random_state") = -1)
+        .def("fit", [](ingenuityml::linear_model::Lasso& self, const Eigen::MatrixXd& X,
+                       const Eigen::VectorXd& y, py::object sample_weight) -> ingenuityml::linear_model::Lasso& {
+            if (sample_weight.is_none()) {
+                self.fit(X, y);
+            } else {
+                self.fit(X, y, sample_weight.cast<Eigen::VectorXd>());
+            }
+            return self;
+        }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::linear_model::Lasso::predict)
         .def("get_params", &ingenuityml::linear_model::Lasso::get_params)
         .def("set_params", &ingenuityml::linear_model::Lasso::set_params)
@@ -1266,10 +1305,20 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("intercept", &ingenuityml::linear_model::Lasso::intercept);
     
     py::class_<ingenuityml::linear_model::ElasticNet, ingenuityml::Estimator, ingenuityml::Regressor>(linear_module, "ElasticNet")
-        .def(py::init<double, double, bool, bool, int, int, double>(),
+        .def(py::init<double, double, bool, bool, int, int, double, bool, bool, std::string, int>(),
              py::arg("alpha") = 1.0, py::arg("l1_ratio") = 0.5, py::arg("fit_intercept") = true,
-             py::arg("copy_X") = true, py::arg("n_jobs") = 1, py::arg("max_iter") = 1000, py::arg("tol") = 1e-4)
-        .def("fit", &ingenuityml::linear_model::ElasticNet::fit)
+             py::arg("copy_X") = true, py::arg("n_jobs") = 1, py::arg("max_iter") = 1000, py::arg("tol") = 1e-4,
+             py::arg("positive") = false, py::arg("warm_start") = false,
+             py::arg("selection") = "cyclic", py::arg("random_state") = -1)
+        .def("fit", [](ingenuityml::linear_model::ElasticNet& self, const Eigen::MatrixXd& X,
+                       const Eigen::VectorXd& y, py::object sample_weight) -> ingenuityml::linear_model::ElasticNet& {
+            if (sample_weight.is_none()) {
+                self.fit(X, y);
+            } else {
+                self.fit(X, y, sample_weight.cast<Eigen::VectorXd>());
+            }
+            return self;
+        }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::linear_model::ElasticNet::predict)
         .def("get_params", &ingenuityml::linear_model::ElasticNet::get_params)
         .def("set_params", &ingenuityml::linear_model::ElasticNet::set_params)
@@ -1321,30 +1370,49 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("intercept", &ingenuityml::linear_model::ElasticNetCV::intercept);
 
     py::class_<ingenuityml::linear_model::BayesianRidge, ingenuityml::Estimator, ingenuityml::Regressor>(linear_module, "BayesianRidge")
-        .def(py::init<double, double, double, double, bool, int, double>(),
+        .def(py::init([](double alpha_1, double alpha_2, double lambda_1, double lambda_2, bool fit_intercept, int max_iter,
+                         double tol, py::object alpha_init, py::object lambda_init, bool compute_score) {
+                 const bool has_alpha = !alpha_init.is_none();
+                 const bool has_lambda = !lambda_init.is_none();
+                 const double alpha_value = has_alpha ? alpha_init.cast<double>() : 1.0;
+                 const double lambda_value = has_lambda ? lambda_init.cast<double>() : 1.0;
+                 return ingenuityml::linear_model::BayesianRidge(
+                     alpha_1, alpha_2, lambda_1, lambda_2, fit_intercept, max_iter, tol, has_alpha, alpha_value,
+                     has_lambda, lambda_value, compute_score);
+             }),
              py::arg("alpha_1") = 1e-6, py::arg("alpha_2") = 1e-6,
              py::arg("lambda_1") = 1e-6, py::arg("lambda_2") = 1e-6,
-             py::arg("fit_intercept") = true, py::arg("max_iter") = 300, py::arg("tol") = 1e-3)
-        .def("fit", &ingenuityml::linear_model::BayesianRidge::fit)
+             py::arg("fit_intercept") = true, py::arg("max_iter") = 300, py::arg("tol") = 1e-3,
+             py::arg("alpha_init") = py::none(), py::arg("lambda_init") = py::none(), py::arg("compute_score") = false)
+        .def("fit", [](ingenuityml::linear_model::BayesianRidge& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, py::object sample_weight) -> ingenuityml::linear_model::BayesianRidge& {
+                 if (sample_weight.is_none()) self.fit(X, y);
+                 else self.fit(X, y, sample_weight.cast<ingenuityml::VectorXd>());
+                 return self;
+             }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::linear_model::BayesianRidge::predict)
         .def("get_params", &ingenuityml::linear_model::BayesianRidge::get_params)
         .def("set_params", &ingenuityml::linear_model::BayesianRidge::set_params)
         .def("is_fitted", &ingenuityml::linear_model::BayesianRidge::is_fitted)
         .def("coef", &ingenuityml::linear_model::BayesianRidge::coef)
-        .def("intercept", &ingenuityml::linear_model::BayesianRidge::intercept);
+        .def("intercept", &ingenuityml::linear_model::BayesianRidge::intercept)
+        .def("scores", &ingenuityml::linear_model::BayesianRidge::scores);
 
     py::class_<ingenuityml::linear_model::ARDRegression, ingenuityml::Estimator, ingenuityml::Regressor>(linear_module, "ARDRegression")
-        .def(py::init<double, double, double, double, bool, int, double>(),
+        .def(py::init<double, double, double, double, bool, int, double, bool, double>(),
              py::arg("alpha_1") = 1e-6, py::arg("alpha_2") = 1e-6,
              py::arg("lambda_1") = 1e-6, py::arg("lambda_2") = 1e-6,
-             py::arg("fit_intercept") = true, py::arg("max_iter") = 300, py::arg("tol") = 1e-3)
+             py::arg("fit_intercept") = true, py::arg("max_iter") = 300, py::arg("tol") = 1e-3,
+             py::arg("compute_score") = false, py::arg("threshold_lambda") = 1.0e4)
         .def("fit", &ingenuityml::linear_model::ARDRegression::fit)
         .def("predict", &ingenuityml::linear_model::ARDRegression::predict)
         .def("get_params", &ingenuityml::linear_model::ARDRegression::get_params)
         .def("set_params", &ingenuityml::linear_model::ARDRegression::set_params)
         .def("is_fitted", &ingenuityml::linear_model::ARDRegression::is_fitted)
         .def("coef", &ingenuityml::linear_model::ARDRegression::coef)
-        .def("intercept", &ingenuityml::linear_model::ARDRegression::intercept);
+        .def("intercept", &ingenuityml::linear_model::ARDRegression::intercept)
+        .def("scores", &ingenuityml::linear_model::ARDRegression::scores)
+        .def("lambda_precision", &ingenuityml::linear_model::ARDRegression::lambda_precision)
+        .def("n_iter", &ingenuityml::linear_model::ARDRegression::n_iter);
 
     py::class_<ingenuityml::linear_model::HuberRegressor, ingenuityml::Estimator, ingenuityml::Regressor>(linear_module, "HuberRegressor")
         .def(py::init<double, double, bool, int, double>(),
@@ -1359,12 +1427,26 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("intercept", &ingenuityml::linear_model::HuberRegressor::intercept);
 
     py::class_<ingenuityml::linear_model::LogisticRegression, ingenuityml::Estimator, ingenuityml::Classifier>(linear_module, "LogisticRegression")
-        .def(py::init<double, bool, int, double, int>(),
-             py::arg("C") = 1.0, py::arg("fit_intercept") = true, py::arg("max_iter") = 100,
-             py::arg("tol") = 1e-4, py::arg("random_state") = -1)
-        .def("fit", &ingenuityml::linear_model::LogisticRegression::fit)
+        .def(py::init([](double C, bool fit_intercept, int max_iter, double tol, int random_state,
+                         const std::string& penalty, py::object class_weight) {
+            const std::string weight = class_weight.is_none() ? "" : class_weight.cast<std::string>();
+            return new ingenuityml::linear_model::LogisticRegression(
+                C, fit_intercept, max_iter, tol, random_state, penalty, weight);
+        }), py::arg("C") = 1.0, py::arg("fit_intercept") = true, py::arg("max_iter") = 100,
+             py::arg("tol") = 1e-4, py::arg("random_state") = -1,
+             py::arg("penalty") = "l2", py::arg("class_weight") = py::none())
+        .def("fit", [](ingenuityml::linear_model::LogisticRegression& self, const Eigen::MatrixXd& X,
+                       const Eigen::VectorXd& y, py::object sample_weight) -> ingenuityml::linear_model::LogisticRegression& {
+            if (sample_weight.is_none()) {
+                self.fit(X, y);
+            } else {
+                self.fit(X, y, sample_weight.cast<Eigen::VectorXd>());
+            }
+            return self;
+        }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::linear_model::LogisticRegression::predict_classes)
         .def("predict_proba", &ingenuityml::linear_model::LogisticRegression::predict_proba)
+        .def("predict_log_proba", &ingenuityml::linear_model::LogisticRegression::predict_log_proba)
         .def("decision_function", &ingenuityml::linear_model::LogisticRegression::decision_function)
         .def("get_params", &ingenuityml::linear_model::LogisticRegression::get_params)
         .def("set_params", &ingenuityml::linear_model::LogisticRegression::set_params)
@@ -1438,9 +1520,18 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("intercept", &ingenuityml::linear_model::LassoLarsIC::intercept);
 
     py::class_<ingenuityml::linear_model::OrthogonalMatchingPursuit, ingenuityml::Estimator, ingenuityml::Regressor>(linear_module, "OrthogonalMatchingPursuit")
-        .def(py::init<int, bool, int, double>(),
+        .def(py::init([](int n_nonzero_coefs, bool fit_intercept, int max_iter, double tol, py::object precompute) {
+                 std::string mode = "auto";
+                 if (py::isinstance<py::bool_>(precompute)) {
+                     mode = precompute.cast<bool>() ? "true" : "false";
+                 } else if (!precompute.is_none()) {
+                     mode = precompute.cast<std::string>();
+                 }
+                 return ingenuityml::linear_model::OrthogonalMatchingPursuit(
+                     n_nonzero_coefs, fit_intercept, max_iter, tol, mode);
+             }),
              py::arg("n_nonzero_coefs") = 0, py::arg("fit_intercept") = true,
-             py::arg("max_iter") = 1000, py::arg("tol") = 1e-4)
+             py::arg("max_iter") = 1000, py::arg("tol") = 1e-4, py::arg("precompute") = "auto")
         .def("fit", &ingenuityml::linear_model::OrthogonalMatchingPursuit::fit)
         .def("predict", &ingenuityml::linear_model::OrthogonalMatchingPursuit::predict)
         .def("get_params", &ingenuityml::linear_model::OrthogonalMatchingPursuit::get_params)
@@ -1453,7 +1544,15 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def(py::init<int, bool, int, double>(),
              py::arg("cv") = 5, py::arg("fit_intercept") = true,
              py::arg("max_iter") = 1000, py::arg("tol") = 1e-4)
-        .def("fit", &ingenuityml::linear_model::OrthogonalMatchingPursuitCV::fit)
+        .def("fit", [](ingenuityml::linear_model::OrthogonalMatchingPursuitCV& self, const ingenuityml::MatrixXd& X,
+                       const ingenuityml::VectorXd& y, py::kwargs fit_params) -> ingenuityml::linear_model::OrthogonalMatchingPursuitCV& {
+                 if (fit_params.size() != 0) {
+                     throw std::invalid_argument(
+                         "Passing extra keyword arguments to OrthogonalMatchingPursuitCV.fit is only supported if enable_metadata_routing=True");
+                 }
+                 self.fit(X, y);
+                 return self;
+             }, py::arg("X"), py::arg("y"), py::return_value_policy::reference)
         .def("predict", &ingenuityml::linear_model::OrthogonalMatchingPursuitCV::predict)
         .def("get_params", &ingenuityml::linear_model::OrthogonalMatchingPursuitCV::get_params)
         .def("set_params", &ingenuityml::linear_model::OrthogonalMatchingPursuitCV::set_params)
@@ -1476,8 +1575,9 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("intercept", &ingenuityml::linear_model::RANSACRegressor::intercept);
 
     py::class_<ingenuityml::linear_model::TheilSenRegressor, ingenuityml::Estimator, ingenuityml::Regressor>(linear_module, "TheilSenRegressor")
-        .def(py::init<int, int, bool>(),
-             py::arg("n_subsamples") = 100, py::arg("random_state") = -1, py::arg("fit_intercept") = true)
+        .def(py::init<int, int, bool, double, int, double>(),
+             py::arg("n_subsamples") = 100, py::arg("random_state") = -1, py::arg("fit_intercept") = true,
+             py::arg("max_subpopulation") = 1.0e4, py::arg("max_iter") = 300, py::arg("tol") = 1.0e-3)
         .def("fit", &ingenuityml::linear_model::TheilSenRegressor::fit)
         .def("predict", &ingenuityml::linear_model::TheilSenRegressor::predict)
         .def("get_params", &ingenuityml::linear_model::TheilSenRegressor::get_params)
@@ -1717,10 +1817,32 @@ PYBIND11_MODULE(ingenuityml, m) {
     // Neighbors module
     py::module_ neighbors_module = m.def_submodule("neighbors", "Nearest neighbors");
     
+    auto configure_neighbor_search = [](auto& model, int leaf_size, py::object metric_params) {
+        bool has_p = false;
+        double metric_p = 2.0;
+        ingenuityml::VectorXd weights;
+        if (!metric_params.is_none()) {
+            py::dict params = metric_params.cast<py::dict>();
+            if (params.contains("p")) {
+                has_p = true;
+                metric_p = params["p"].cast<double>();
+            }
+            if (params.contains("w") && !params["w"].is_none()) {
+                weights = params["w"].cast<ingenuityml::VectorXd>();
+            }
+        }
+        model.configure_search(leaf_size, has_p, metric_p, weights);
+    };
+
     py::class_<ingenuityml::neighbors::KNeighborsClassifier, ingenuityml::Estimator, ingenuityml::Classifier>(neighbors_module, "KNeighborsClassifier")
-        .def(py::init<int, std::string, std::string, std::string, double, int>(),
+        .def(py::init([configure_neighbor_search](int n_neighbors, const std::string& weights, const std::string& algorithm, const std::string& metric, double p, int n_jobs, int leaf_size, py::object metric_params) {
+                 ingenuityml::neighbors::KNeighborsClassifier model(n_neighbors, weights, algorithm, metric, p, n_jobs);
+                 configure_neighbor_search(model, leaf_size, metric_params);
+                 return model;
+             }),
              py::arg("n_neighbors") = 5, py::arg("weights") = "uniform", py::arg("algorithm") = "auto",
-             py::arg("metric") = "euclidean", py::arg("p") = 2, py::arg("n_jobs") = 1)
+             py::arg("metric") = "euclidean", py::arg("p") = 2, py::arg("n_jobs") = 1,
+             py::arg("leaf_size") = 30, py::arg("metric_params") = py::none())
         .def("fit", &ingenuityml::neighbors::KNeighborsClassifier::fit)
         .def("predict", &ingenuityml::neighbors::KNeighborsClassifier::predict_classes)
         .def("predict_proba", &ingenuityml::neighbors::KNeighborsClassifier::predict_proba)
@@ -1747,9 +1869,14 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::neighbors::NeighborhoodComponentsAnalysis::is_fitted);
 
     py::class_<ingenuityml::neighbors::KNeighborsRegressor, ingenuityml::Estimator, ingenuityml::Regressor>(neighbors_module, "KNeighborsRegressor")
-        .def(py::init<int, std::string, std::string, std::string, double, int>(),
+        .def(py::init([configure_neighbor_search](int n_neighbors, const std::string& weights, const std::string& algorithm, const std::string& metric, double p, int n_jobs, int leaf_size, py::object metric_params) {
+                 ingenuityml::neighbors::KNeighborsRegressor model(n_neighbors, weights, algorithm, metric, p, n_jobs);
+                 configure_neighbor_search(model, leaf_size, metric_params);
+                 return model;
+             }),
              py::arg("n_neighbors") = 5, py::arg("weights") = "uniform", py::arg("algorithm") = "auto",
-             py::arg("metric") = "euclidean", py::arg("p") = 2, py::arg("n_jobs") = 1)
+             py::arg("metric") = "euclidean", py::arg("p") = 2, py::arg("n_jobs") = 1,
+             py::arg("leaf_size") = 30, py::arg("metric_params") = py::none())
         .def("fit", &ingenuityml::neighbors::KNeighborsRegressor::fit)
         .def("predict", &ingenuityml::neighbors::KNeighborsRegressor::predict)
         .def("get_params", &ingenuityml::neighbors::KNeighborsRegressor::get_params)
@@ -1768,22 +1895,48 @@ PYBIND11_MODULE(ingenuityml, m) {
     };
 
     py::class_<ingenuityml::neighbors::NearestNeighbors, ingenuityml::Estimator>(neighbors_module, "NearestNeighbors")
-        .def(py::init<int, double, std::string, std::string, double, int>(),
+        .def(py::init([configure_neighbor_search](int n_neighbors, double radius, const std::string& algorithm, const std::string& metric, double p, int n_jobs, int leaf_size, py::object metric_params) {
+                 ingenuityml::neighbors::NearestNeighbors model(n_neighbors, radius, algorithm, metric, p, n_jobs);
+                 configure_neighbor_search(model, leaf_size, metric_params);
+                 return model;
+             }),
              py::arg("n_neighbors") = 5, py::arg("radius") = 1.0, py::arg("algorithm") = "auto",
-             py::arg("metric") = "euclidean", py::arg("p") = 2.0, py::arg("n_jobs") = 1)
+             py::arg("metric") = "euclidean", py::arg("p") = 2.0, py::arg("n_jobs") = 1,
+             py::arg("leaf_size") = 30, py::arg("metric_params") = py::none())
         .def("fit", nearest_neighbors_fit, py::arg("X"), py::arg("y") = py::none())
         .def("kneighbors", &ingenuityml::neighbors::NearestNeighbors::kneighbors,
              py::arg("X"), py::arg("n_neighbors") = -1)
         .def("radius_neighbors", &ingenuityml::neighbors::NearestNeighbors::radius_neighbors,
              py::arg("X"), py::arg("radius") = -1.0)
+        .def("radius_neighbors_graph", [](const ingenuityml::neighbors::NearestNeighbors& self, py::object X, py::object radius, const std::string& mode, bool sort_results) {
+                 (void)sort_results;
+                 ingenuityml::MatrixXd query = X.is_none() ? self.training() : X.cast<ingenuityml::MatrixXd>();
+                 double used_radius = radius.is_none() ? -1.0 : radius.cast<double>();
+                 return self.radius_neighbors_graph(query, used_radius, mode, X.is_none());
+             }, py::arg("X") = py::none(), py::arg("radius") = py::none(), py::arg("mode") = "connectivity", py::arg("sort_results") = false)
         .def("get_params", &ingenuityml::neighbors::NearestNeighbors::get_params)
         .def("set_params", &ingenuityml::neighbors::NearestNeighbors::set_params)
         .def("is_fitted", &ingenuityml::neighbors::NearestNeighbors::is_fitted);
 
     py::class_<ingenuityml::neighbors::RadiusNeighborsClassifier, ingenuityml::Estimator, ingenuityml::Classifier>(neighbors_module, "RadiusNeighborsClassifier")
-        .def(py::init<double, std::string, std::string, std::string, double, int>(),
+        .def(py::init([configure_neighbor_search](double radius, const std::string& weights, const std::string& algorithm, const std::string& metric, double p, int n_jobs, int leaf_size, py::object metric_params, py::object outlier_label) {
+                 ingenuityml::neighbors::RadiusNeighborsClassifier model(radius, weights, algorithm, metric, p, n_jobs);
+                 configure_neighbor_search(model, leaf_size, metric_params);
+                 if (outlier_label.is_none()) {
+                     model.configure_outlier(0, 0.0);
+                 } else if (py::isinstance<py::str>(outlier_label)) {
+                     if (outlier_label.cast<std::string>() != "most_frequent") {
+                         throw std::invalid_argument("outlier_label must be a label, 'most_frequent', or None");
+                     }
+                     model.configure_outlier(1, 0.0);
+                 } else {
+                     model.configure_outlier(2, outlier_label.cast<double>());
+                 }
+                 return model;
+             }),
              py::arg("radius") = 1.0, py::arg("weights") = "uniform", py::arg("algorithm") = "auto",
-             py::arg("metric") = "euclidean", py::arg("p") = 2, py::arg("n_jobs") = 1)
+             py::arg("metric") = "euclidean", py::arg("p") = 2, py::arg("n_jobs") = 1,
+             py::arg("leaf_size") = 30, py::arg("metric_params") = py::none(), py::arg("outlier_label") = py::none())
         .def("fit", &ingenuityml::neighbors::RadiusNeighborsClassifier::fit)
         .def("predict", &ingenuityml::neighbors::RadiusNeighborsClassifier::predict_classes)
         .def("predict_proba", &ingenuityml::neighbors::RadiusNeighborsClassifier::predict_proba)
@@ -1793,9 +1946,14 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::neighbors::RadiusNeighborsClassifier::is_fitted);
 
     py::class_<ingenuityml::neighbors::RadiusNeighborsRegressor, ingenuityml::Estimator, ingenuityml::Regressor>(neighbors_module, "RadiusNeighborsRegressor")
-        .def(py::init<double, std::string, std::string, std::string, double, int>(),
+        .def(py::init([configure_neighbor_search](double radius, const std::string& weights, const std::string& algorithm, const std::string& metric, double p, int n_jobs, int leaf_size, py::object metric_params) {
+                 ingenuityml::neighbors::RadiusNeighborsRegressor model(radius, weights, algorithm, metric, p, n_jobs);
+                 configure_neighbor_search(model, leaf_size, metric_params);
+                 return model;
+             }),
              py::arg("radius") = 1.0, py::arg("weights") = "uniform", py::arg("algorithm") = "auto",
-             py::arg("metric") = "euclidean", py::arg("p") = 2, py::arg("n_jobs") = 1)
+             py::arg("metric") = "euclidean", py::arg("p") = 2, py::arg("n_jobs") = 1,
+             py::arg("leaf_size") = 30, py::arg("metric_params") = py::none())
         .def("fit", &ingenuityml::neighbors::RadiusNeighborsRegressor::fit)
         .def("predict", &ingenuityml::neighbors::RadiusNeighborsRegressor::predict)
         .def("get_params", &ingenuityml::neighbors::RadiusNeighborsRegressor::get_params)
@@ -1819,9 +1977,15 @@ PYBIND11_MODULE(ingenuityml, m) {
     };
 
     py::class_<ingenuityml::neighbors::KNeighborsTransformer, ingenuityml::Estimator, ingenuityml::Transformer>(neighbors_module, "KNeighborsTransformer")
-        .def(py::init<int, std::string, std::string, double, int>(),
+        .def(py::init([configure_neighbor_search](int n_neighbors, const std::string& mode, const std::string& metric, double p, int n_jobs, const std::string& algorithm, int leaf_size, py::object metric_params) {
+                 ingenuityml::neighbors::KNeighborsTransformer model(n_neighbors, mode, metric, p, n_jobs);
+                 model.set_algorithm(algorithm);
+                 configure_neighbor_search(model, leaf_size, metric_params);
+                 return model;
+             }),
              py::arg("n_neighbors") = 5, py::arg("mode") = "distance",
-             py::arg("metric") = "euclidean", py::arg("p") = 2.0, py::arg("n_jobs") = 1)
+             py::arg("metric") = "euclidean", py::arg("p") = 2.0, py::arg("n_jobs") = 1,
+             py::arg("algorithm") = "auto", py::arg("leaf_size") = 30, py::arg("metric_params") = py::none())
         .def("fit", knn_transformer_fit, py::arg("X"), py::arg("y") = py::none())
         .def("transform", &ingenuityml::neighbors::KNeighborsTransformer::transform)
         .def("inverse_transform", &ingenuityml::neighbors::KNeighborsTransformer::inverse_transform)
@@ -1847,9 +2011,15 @@ PYBIND11_MODULE(ingenuityml, m) {
     };
 
     py::class_<ingenuityml::neighbors::RadiusNeighborsTransformer, ingenuityml::Estimator, ingenuityml::Transformer>(neighbors_module, "RadiusNeighborsTransformer")
-        .def(py::init<double, std::string, std::string, double, int>(),
+        .def(py::init([configure_neighbor_search](double radius, const std::string& mode, const std::string& metric, double p, int n_jobs, const std::string& algorithm, int leaf_size, py::object metric_params) {
+                 ingenuityml::neighbors::RadiusNeighborsTransformer model(radius, mode, metric, p, n_jobs);
+                 model.set_algorithm(algorithm);
+                 configure_neighbor_search(model, leaf_size, metric_params);
+                 return model;
+             }),
              py::arg("radius") = 1.0, py::arg("mode") = "distance",
-             py::arg("metric") = "euclidean", py::arg("p") = 2.0, py::arg("n_jobs") = 1)
+             py::arg("metric") = "euclidean", py::arg("p") = 2.0, py::arg("n_jobs") = 1,
+             py::arg("algorithm") = "auto", py::arg("leaf_size") = 30, py::arg("metric_params") = py::none())
         .def("fit", radius_transformer_fit, py::arg("X"), py::arg("y") = py::none())
         .def("transform", &ingenuityml::neighbors::RadiusNeighborsTransformer::transform)
         .def("inverse_transform", &ingenuityml::neighbors::RadiusNeighborsTransformer::inverse_transform)
@@ -1859,10 +2029,26 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::neighbors::RadiusNeighborsTransformer::is_fitted);
 
     py::class_<ingenuityml::neighbors::NearestCentroid, ingenuityml::Estimator, ingenuityml::Classifier>(m, "NearestCentroid")
-        .def(py::init<std::string, double>(), py::arg("metric") = "euclidean", py::arg("p") = 2.0)
+        .def(py::init([](const std::string& metric, double p, py::object shrink_threshold, py::object priors) {
+                 const bool has_shrink = !shrink_threshold.is_none();
+                 const double threshold = has_shrink ? shrink_threshold.cast<double>() : 0.0;
+                 std::string mode = "uniform";
+                 ingenuityml::VectorXd supplied;
+                 if (py::isinstance<py::str>(priors)) {
+                     mode = priors.cast<std::string>();
+                 } else if (!priors.is_none()) {
+                     std::vector<double> values = priors.cast<std::vector<double>>();
+                     supplied = ingenuityml::VectorXd::Map(values.data(), static_cast<Eigen::Index>(values.size()));
+                     mode = "array";
+                 }
+                 return ingenuityml::neighbors::NearestCentroid(metric, p, has_shrink, threshold, mode, supplied);
+             }),
+             py::arg("metric") = "euclidean", py::arg("p") = 2.0,
+             py::arg("shrink_threshold") = py::none(), py::arg("priors") = "uniform")
         .def("fit", &ingenuityml::neighbors::NearestCentroid::fit)
         .def("predict", &ingenuityml::neighbors::NearestCentroid::predict_classes)
         .def("predict_proba", &ingenuityml::neighbors::NearestCentroid::predict_proba)
+        .def("predict_log_proba", &ingenuityml::neighbors::NearestCentroid::predict_log_proba)
         .def("decision_function", &ingenuityml::neighbors::NearestCentroid::decision_function)
         .def("get_params", &ingenuityml::neighbors::NearestCentroid::get_params)
         .def("set_params", &ingenuityml::neighbors::NearestCentroid::set_params)
@@ -1872,13 +2058,25 @@ PYBIND11_MODULE(ingenuityml, m) {
     py::module_ tree_module = m.def_submodule("tree", "Decision trees");
     
     py::class_<ingenuityml::tree::DecisionTreeClassifier, ingenuityml::Estimator, ingenuityml::Classifier>(tree_module, "DecisionTreeClassifier")
-        .def(py::init<std::string, int, int, int, double, int, int>(),
+        .def(py::init<std::string, int, int, int, double, int, int, const std::string&, double, int, const std::string&,
+                      const std::vector<int>&, const std::vector<double>&, double, const std::vector<int>&>(),
              py::arg("criterion") = "gini", py::arg("max_depth") = -1, py::arg("min_samples_split") = 2,
              py::arg("min_samples_leaf") = 1, py::arg("min_impurity_decrease") = 0.0,
-             py::arg("random_state") = -1, py::arg("max_features") = -1)
-        .def("fit", static_cast<ingenuityml::Estimator& (ingenuityml::tree::DecisionTreeClassifier::*)(const ingenuityml::MatrixXd&, const ingenuityml::VectorXd&)>(&ingenuityml::tree::DecisionTreeClassifier::fit))
+             py::arg("random_state") = -1, py::arg("max_features") = -1, py::arg("splitter") = "best",
+             py::arg("min_weight_fraction_leaf") = 0.0, py::arg("max_leaf_nodes") = -1,
+             py::arg("class_weight") = "none", py::arg("class_weight_labels") = std::vector<int>{},
+             py::arg("class_weight_values") = std::vector<double>{}, py::arg("ccp_alpha") = 0.0,
+             py::arg("monotonic_cst") = std::vector<int>{})
+        .def("fit", [](ingenuityml::tree::DecisionTreeClassifier& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, py::object sample_weight) -> ingenuityml::tree::DecisionTreeClassifier& {
+                 if (sample_weight.is_none()) self.fit(X, y);
+                 else self.fit(X, y, sample_weight.cast<ingenuityml::VectorXd>());
+                 return self;
+             }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none())
         .def("predict", &ingenuityml::tree::DecisionTreeClassifier::predict_classes)
         .def("predict_proba", &ingenuityml::tree::DecisionTreeClassifier::predict_proba)
+        .def("predict_log_proba", &ingenuityml::tree::DecisionTreeClassifier::predict_log_proba)
+        .def("apply", &ingenuityml::tree::DecisionTreeClassifier::apply)
+        .def("decision_path", &ingenuityml::tree::DecisionTreeClassifier::decision_path)
         .def("decision_function", &ingenuityml::tree::DecisionTreeClassifier::decision_function)
         .def("get_params", &ingenuityml::tree::DecisionTreeClassifier::get_params)
         .def("set_params", &ingenuityml::tree::DecisionTreeClassifier::set_params)
@@ -1887,12 +2085,20 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("load", &ingenuityml::tree::DecisionTreeClassifier::load);
     
     py::class_<ingenuityml::tree::DecisionTreeRegressor, ingenuityml::Estimator, ingenuityml::Regressor>(tree_module, "DecisionTreeRegressor")
-        .def(py::init<std::string, int, int, int, double, int, int>(),
+        .def(py::init<std::string, int, int, int, double, int, int, const std::string&, double, int, double, const std::vector<int>&>(),
              py::arg("criterion") = "mse", py::arg("max_depth") = -1, py::arg("min_samples_split") = 2,
              py::arg("min_samples_leaf") = 1, py::arg("min_impurity_decrease") = 0.0,
-             py::arg("random_state") = -1, py::arg("max_features") = -1)
-        .def("fit", static_cast<ingenuityml::Estimator& (ingenuityml::tree::DecisionTreeRegressor::*)(const ingenuityml::MatrixXd&, const ingenuityml::VectorXd&)>(&ingenuityml::tree::DecisionTreeRegressor::fit))
+             py::arg("random_state") = -1, py::arg("max_features") = -1, py::arg("splitter") = "best",
+             py::arg("min_weight_fraction_leaf") = 0.0, py::arg("max_leaf_nodes") = -1,
+             py::arg("ccp_alpha") = 0.0, py::arg("monotonic_cst") = std::vector<int>{})
+        .def("fit", [](ingenuityml::tree::DecisionTreeRegressor& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, py::object sample_weight) -> ingenuityml::tree::DecisionTreeRegressor& {
+                 if (sample_weight.is_none()) self.fit(X, y);
+                 else self.fit(X, y, sample_weight.cast<ingenuityml::VectorXd>());
+                 return self;
+             }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none())
         .def("predict", &ingenuityml::tree::DecisionTreeRegressor::predict)
+        .def("apply", &ingenuityml::tree::DecisionTreeRegressor::apply)
+        .def("decision_path", &ingenuityml::tree::DecisionTreeRegressor::decision_path)
         .def("get_params", &ingenuityml::tree::DecisionTreeRegressor::get_params)
         .def("set_params", &ingenuityml::tree::DecisionTreeRegressor::set_params)
         .def("is_fitted", &ingenuityml::tree::DecisionTreeRegressor::is_fitted)
@@ -1988,7 +2194,7 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::feature_extraction::CountVectorizer::is_fitted);
 
     py::class_<ingenuityml::feature_extraction::TfidfTransformer, ingenuityml::Estimator, ingenuityml::Transformer>(text_module, "TfidfTransformer")
-        .def(py::init<bool, bool, bool, bool>(), py::arg("norm_l2") = true, py::arg("use_idf") = true,
+        .def(py::init<const std::string&, bool, bool, bool>(), py::arg("norm") = "l2", py::arg("use_idf") = true,
              py::arg("smooth_idf") = true, py::arg("sublinear_tf") = false)
         .def("fit", &ingenuityml::feature_extraction::TfidfTransformer::fit)
         .def("transform", &ingenuityml::feature_extraction::TfidfTransformer::transform)
@@ -2016,18 +2222,71 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("fit_transform", &ingenuityml::feature_extraction::HashingVectorizer::fit_transform_documents)
         .def("transform", &ingenuityml::feature_extraction::HashingVectorizer::transform_documents);
 
+    auto expand_feature_dicts = [](py::handle raw, const std::string& separator) {
+        std::vector<std::map<std::string, double>> rows;
+        for (py::handle row : raw) {
+            std::map<std::string, double> features;
+            for (auto item : row.cast<py::dict>()) {
+                std::string key = py::str(item.first);
+                py::handle value = item.second;
+                auto add_named = [&](const std::string& name, double amount) {
+                    features[name] += amount;
+                };
+                if (py::isinstance<py::str>(value)) {
+                    add_named(key + separator + value.cast<std::string>(), 1.0);
+                } else if (py::isinstance<py::list>(value) || py::isinstance<py::tuple>(value)) {
+                    for (py::handle part : value) {
+                        if (!py::isinstance<py::str>(part)) {
+                            throw std::invalid_argument("DictVectorizer iterable values must contain strings");
+                        }
+                        add_named(key + separator + part.cast<std::string>(), 1.0);
+                    }
+                } else {
+                    add_named(key, value.cast<double>());
+                }
+            }
+            rows.push_back(std::move(features));
+        }
+        return rows;
+    };
+    auto materialize_dict_matrix = [](const ingenuityml::feature_extraction::DictVectorizer& self, const ingenuityml::MatrixXd& encoded) {
+        if (!self.sparse()) {
+            return py::cast(encoded);
+        }
+        return py::module_::import("scipy.sparse").attr("csr_matrix")(py::cast(encoded));
+    };
     py::class_<ingenuityml::feature_extraction::DictVectorizer, ingenuityml::Estimator, ingenuityml::Transformer>(text_module, "DictVectorizer")
-        .def(py::init<bool>(), py::arg("sort") = true)
-        .def("fit", [](ingenuityml::feature_extraction::DictVectorizer& self, const std::vector<std::map<std::string, double>>& rows) {
-            return self.fit_rows(rows);
+        .def(py::init<bool, const std::string&, bool>(), py::arg("sort") = true, py::arg("separator") = "=", py::arg("sparse") = false)
+        .def("fit", [expand_feature_dicts](ingenuityml::feature_extraction::DictVectorizer& self, py::handle rows) {
+            return self.fit_rows(expand_feature_dicts(rows, self.separator()));
         })
-        .def("transform", &ingenuityml::feature_extraction::DictVectorizer::transform_rows)
-        .def("fit_transform", &ingenuityml::feature_extraction::DictVectorizer::fit_transform_rows)
+        .def("transform", [expand_feature_dicts, materialize_dict_matrix](const ingenuityml::feature_extraction::DictVectorizer& self, py::handle rows) {
+            return materialize_dict_matrix(self, self.transform_rows(expand_feature_dicts(rows, self.separator())));
+        })
+        .def("fit_transform", [expand_feature_dicts, materialize_dict_matrix](ingenuityml::feature_extraction::DictVectorizer& self, py::handle rows) {
+            self.fit_rows(expand_feature_dicts(rows, self.separator()));
+            return materialize_dict_matrix(self, self.transform_rows(expand_feature_dicts(rows, self.separator())));
+        })
+        .def("inverse_transform", [](const ingenuityml::feature_extraction::DictVectorizer& self, py::object encoded) {
+            ingenuityml::MatrixXd dense = py::hasattr(encoded, "toarray")
+                ? encoded.attr("toarray")().cast<ingenuityml::MatrixXd>()
+                : encoded.cast<ingenuityml::MatrixXd>();
+            return self.inverse_rows(dense);
+        })
         .def("feature_names", &ingenuityml::feature_extraction::DictVectorizer::feature_names);
 
     py::class_<ingenuityml::feature_extraction::FeatureHasher, ingenuityml::Estimator, ingenuityml::Transformer>(text_module, "FeatureHasher")
-        .def(py::init<int, bool>(), py::arg("n_features") = 1048576, py::arg("alternate_sign") = true)
-        .def("transform", &ingenuityml::feature_extraction::FeatureHasher::transform_rows)
+        .def(py::init<int, bool, const std::string&>(), py::arg("n_features") = 1048576,
+             py::arg("alternate_sign") = true, py::arg("input_type") = "dict")
+        .def("transform", [](const ingenuityml::feature_extraction::FeatureHasher& self, py::object raw) {
+            if (self.input_type() == "dict") {
+                return self.transform_rows(raw.cast<std::vector<std::map<std::string, double>>>());
+            }
+            if (self.input_type() == "pair") {
+                return self.transform_pairs(raw.cast<std::vector<std::vector<std::pair<std::string, double>>>>());
+            }
+            return self.transform_tokens(raw.cast<std::vector<std::vector<std::string>>>());
+        })
         .def("fit_transform", [](ingenuityml::feature_extraction::FeatureHasher& self, const std::vector<std::map<std::string, double>>& rows) {
             self.fit(ingenuityml::MatrixXd(), ingenuityml::VectorXd());
             return self.transform_rows(rows);
@@ -2113,7 +2372,18 @@ PYBIND11_MODULE(ingenuityml, m) {
     
     py::class_<ingenuityml::preprocessing::StandardScaler, ingenuityml::Estimator, ingenuityml::Transformer>(preprocessing_module, "StandardScaler")
         .def(py::init<bool, bool>(), py::arg("with_mean") = true, py::arg("with_std") = true)
-        .def("fit", &ingenuityml::preprocessing::StandardScaler::fit)
+        .def("fit", [](ingenuityml::preprocessing::StandardScaler& self, const ingenuityml::MatrixXd& X, py::object y, py::object sample_weight) -> ingenuityml::preprocessing::StandardScaler& {
+                 ingenuityml::VectorXd target = y.is_none() ? ingenuityml::VectorXd::Zero(X.rows()) : y.cast<ingenuityml::VectorXd>();
+                 if (sample_weight.is_none()) self.fit(X, target);
+                 else self.fit(X, target, sample_weight.cast<ingenuityml::VectorXd>());
+                 return self;
+             }, py::arg("X"), py::arg("y") = py::none(), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
+        .def("partial_fit", [](ingenuityml::preprocessing::StandardScaler& self, const ingenuityml::MatrixXd& X, py::object y, py::object sample_weight) -> ingenuityml::preprocessing::StandardScaler& {
+                 ingenuityml::VectorXd target = y.is_none() ? ingenuityml::VectorXd::Zero(X.rows()) : y.cast<ingenuityml::VectorXd>();
+                 ingenuityml::VectorXd weight = sample_weight.is_none() ? ingenuityml::VectorXd() : sample_weight.cast<ingenuityml::VectorXd>();
+                 self.partial_fit(X, target, weight);
+                 return self;
+             }, py::arg("X"), py::arg("y") = py::none(), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("transform", &ingenuityml::preprocessing::StandardScaler::transform)
         .def("transform", [](ingenuityml::preprocessing::StandardScaler& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y) {
             (void)y;
@@ -2135,8 +2405,20 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("load", &ingenuityml::preprocessing::StandardScaler::load);
     
     py::class_<ingenuityml::preprocessing::MinMaxScaler, ingenuityml::Estimator, ingenuityml::Transformer>(preprocessing_module, "MinMaxScaler")
-        .def(py::init<double, double>(), py::arg("feature_range_min") = 0.0, py::arg("feature_range_max") = 1.0)
+        .def(py::init([](py::object feature_range, double feature_range_min, double feature_range_max, bool clip) {
+            double lower = feature_range_min;
+            double upper = feature_range_max;
+            if (!feature_range.is_none()) {
+                std::vector<double> bounds = feature_range.cast<std::vector<double>>();
+                if (bounds.size() != 2) throw std::invalid_argument("feature_range must contain two values");
+                lower = bounds[0];
+                upper = bounds[1];
+            }
+            return ingenuityml::preprocessing::MinMaxScaler(lower, upper, clip);
+        }), py::arg("feature_range") = py::none(), py::arg("feature_range_min") = 0.0,
+            py::arg("feature_range_max") = 1.0, py::arg("clip") = false)
         .def("fit", &ingenuityml::preprocessing::MinMaxScaler::fit)
+        .def("partial_fit", &ingenuityml::preprocessing::MinMaxScaler::partial_fit, py::arg("X"), py::arg("y"))
         .def("transform", &ingenuityml::preprocessing::MinMaxScaler::transform)
         .def("inverse_transform", &ingenuityml::preprocessing::MinMaxScaler::inverse_transform)
         .def("fit_transform", &ingenuityml::preprocessing::MinMaxScaler::fit_transform)
@@ -2152,8 +2434,18 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("min", &ingenuityml::preprocessing::MinMaxScaler::min);
 
     py::class_<ingenuityml::preprocessing::TargetEncoder, ingenuityml::Estimator, ingenuityml::Transformer>(preprocessing_module, "TargetEncoder")
-        .def(py::init<double, int, bool, bool, int>(), py::arg("smooth") = 1.0, py::arg("cv") = 5,
-             py::arg("auto_smooth") = false, py::arg("shuffle") = false, py::arg("random_state") = -1)
+        .def(py::init([](double smooth, int cv, bool auto_smooth, bool shuffle, int random_state, py::object categories, const std::string& target_type) {
+                 std::vector<std::vector<double>> supplied;
+                 if (!categories.is_none()) {
+                     for (py::handle column : categories) {
+                         supplied.push_back(column.cast<std::vector<double>>());
+                     }
+                 }
+                 return ingenuityml::preprocessing::TargetEncoder(
+                     smooth, cv, auto_smooth, shuffle, random_state, supplied, target_type);
+             }), py::arg("smooth") = 1.0, py::arg("cv") = 5,
+             py::arg("auto_smooth") = false, py::arg("shuffle") = false, py::arg("random_state") = -1,
+             py::arg("categories") = py::none(), py::arg("target_type") = "auto")
         .def("fit", &ingenuityml::preprocessing::TargetEncoder::fit)
         .def("transform", &ingenuityml::preprocessing::TargetEncoder::transform)
         .def("fit_transform", &ingenuityml::preprocessing::TargetEncoder::fit_transform)
@@ -2163,7 +2455,18 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::preprocessing::TargetEncoder::is_fitted);
 
     py::class_<ingenuityml::preprocessing::RobustScaler, ingenuityml::Estimator, ingenuityml::Transformer>(preprocessing_module, "RobustScaler")
-        .def(py::init<bool, bool>(), py::arg("with_centering") = true, py::arg("with_scaling") = true)
+        .def(py::init([](bool with_centering, bool with_scaling, py::object quantile_range, bool unit_variance) {
+            double lower = 25.0;
+            double upper = 75.0;
+            if (!quantile_range.is_none()) {
+                std::vector<double> bounds = quantile_range.cast<std::vector<double>>();
+                if (bounds.size() != 2) throw std::invalid_argument("quantile_range must contain two values");
+                lower = bounds[0];
+                upper = bounds[1];
+            }
+            return ingenuityml::preprocessing::RobustScaler(with_centering, with_scaling, lower, upper, unit_variance);
+        }), py::arg("with_centering") = true, py::arg("with_scaling") = true,
+            py::arg("quantile_range") = py::none(), py::arg("unit_variance") = false)
         .def("fit", &ingenuityml::preprocessing::RobustScaler::fit)
         .def("transform", &ingenuityml::preprocessing::RobustScaler::transform)
         .def("inverse_transform", &ingenuityml::preprocessing::RobustScaler::inverse_transform)
@@ -2184,17 +2487,57 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("n_classes", &ingenuityml::preprocessing::LabelEncoder::n_classes);
 
     py::class_<ingenuityml::preprocessing::OneHotEncoder, ingenuityml::Estimator, ingenuityml::Transformer>(preprocessing_module, "OneHotEncoder")
-        .def(py::init<>())
+        .def(py::init([](const std::vector<std::vector<double>>& categories, const std::string& drop, bool sparse_output,
+                         const std::string& handle_unknown, double min_frequency, int max_categories,
+                         py::object feature_name_combiner, const std::vector<double>& drop_values) {
+                 auto* encoder = new ingenuityml::preprocessing::OneHotEncoder(
+                     categories, drop, sparse_output, handle_unknown, min_frequency, max_categories, "concat", drop_values);
+                 if (py::isinstance<py::str>(feature_name_combiner)) {
+                     if (feature_name_combiner.cast<std::string>() != "concat") {
+                         throw std::invalid_argument("feature_name_combiner must be 'concat' or a callable");
+                     }
+                 } else if (py::hasattr(feature_name_combiner, "__call__")) {
+                     encoder->set_feature_name_combiner(
+                         [feature_name_combiner](const std::string& feature, const std::string& category) {
+                             return feature_name_combiner(feature, category).cast<std::string>();
+                         });
+                 } else {
+                     throw std::invalid_argument("feature_name_combiner must be 'concat' or a callable");
+                 }
+                 return encoder;
+             }),
+             py::arg("categories") = std::vector<std::vector<double>>{},
+             py::arg("drop") = "",
+             py::arg("sparse_output") = true,
+             py::arg("handle_unknown") = "error",
+             py::arg("min_frequency") = std::numeric_limits<double>::quiet_NaN(),
+             py::arg("max_categories") = -1,
+             py::arg("feature_name_combiner") = "concat",
+             py::arg("drop_values") = std::vector<double>{})
         .def("fit", &ingenuityml::preprocessing::OneHotEncoder::fit)
         .def("transform", &ingenuityml::preprocessing::OneHotEncoder::transform)
         .def("inverse_transform", &ingenuityml::preprocessing::OneHotEncoder::inverse_transform)
         .def("fit_transform", &ingenuityml::preprocessing::OneHotEncoder::fit_transform)
+        .def("get_feature_names_out", &ingenuityml::preprocessing::OneHotEncoder::get_feature_names_out,
+             py::arg("input_features") = std::vector<std::string>{})
         .def("get_params", &ingenuityml::preprocessing::OneHotEncoder::get_params)
         .def("set_params", &ingenuityml::preprocessing::OneHotEncoder::set_params)
         .def("is_fitted", &ingenuityml::preprocessing::OneHotEncoder::is_fitted);
 
     py::class_<ingenuityml::preprocessing::OrdinalEncoder, ingenuityml::Estimator, ingenuityml::Transformer>(preprocessing_module, "OrdinalEncoder")
-        .def(py::init<>())
+        .def(py::init([](const std::vector<std::vector<double>>& categories, const std::string& handle_unknown,
+                         py::object unknown_value, double encoded_missing_value, double min_frequency, int max_categories) {
+            std::optional<double> unknown;
+            if (!unknown_value.is_none()) {
+                unknown = unknown_value.cast<double>();
+            }
+            return new ingenuityml::preprocessing::OrdinalEncoder(
+                categories, handle_unknown, unknown, encoded_missing_value, min_frequency, max_categories);
+        }), py::arg("categories") = std::vector<std::vector<double>>{},
+             py::arg("handle_unknown") = "error", py::arg("unknown_value") = py::none(),
+             py::arg("encoded_missing_value") = std::numeric_limits<double>::quiet_NaN(),
+             py::arg("min_frequency") = std::numeric_limits<double>::quiet_NaN(),
+             py::arg("max_categories") = -1)
         .def("fit", &ingenuityml::preprocessing::OrdinalEncoder::fit)
         .def("transform", &ingenuityml::preprocessing::OrdinalEncoder::transform)
         .def("inverse_transform", &ingenuityml::preprocessing::OrdinalEncoder::inverse_transform)
@@ -2215,9 +2558,25 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::preprocessing::Normalizer::is_fitted);
     
     py::class_<ingenuityml::preprocessing::PolynomialFeatures, ingenuityml::Estimator, ingenuityml::Transformer>(preprocessing_module, "PolynomialFeatures")
-        .def(py::init<int, bool, bool>(), py::arg("degree") = 2, py::arg("interaction_only") = false, py::arg("include_bias") = true)
+        .def(py::init<int, bool, bool, const std::string&>(), py::arg("degree") = 2,
+             py::arg("interaction_only") = false, py::arg("include_bias") = true, py::arg("order") = "C")
         .def("fit", &ingenuityml::preprocessing::PolynomialFeatures::fit)
-        .def("transform", &ingenuityml::preprocessing::PolynomialFeatures::transform)
+        .def("transform", [](const ingenuityml::preprocessing::PolynomialFeatures& self, const ingenuityml::MatrixXd& X) {
+            ingenuityml::MatrixXd transformed = self.transform(X);
+            const py::ssize_t rows = transformed.rows();
+            const py::ssize_t cols = transformed.cols();
+            if (self.order() == "F") {
+                py::array_t<double> array({rows, cols}, {static_cast<py::ssize_t>(sizeof(double)), rows * static_cast<py::ssize_t>(sizeof(double))});
+                std::memcpy(array.mutable_data(), transformed.data(), sizeof(double) * static_cast<size_t>(rows * cols));
+                return array;
+            }
+            py::array_t<double> array({rows, cols});
+            auto view = array.mutable_unchecked<2>();
+            for (py::ssize_t i = 0; i < rows; ++i) {
+                for (py::ssize_t j = 0; j < cols; ++j) view(i, j) = transformed(i, j);
+            }
+            return array;
+        })
         .def("inverse_transform", &ingenuityml::preprocessing::PolynomialFeatures::inverse_transform)
         .def("fit_transform", &ingenuityml::preprocessing::PolynomialFeatures::fit_transform)
         .def("get_params", &ingenuityml::preprocessing::PolynomialFeatures::get_params)
@@ -2227,7 +2586,10 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("n_output_features", &ingenuityml::preprocessing::PolynomialFeatures::n_output_features);
     
     py::class_<ingenuityml::preprocessing::SimpleImputer, ingenuityml::Estimator, ingenuityml::Transformer>(preprocessing_module, "SimpleImputer")
-        .def(py::init<const std::string&, double>(), py::arg("strategy") = "mean", py::arg("fill_value") = 0.0)
+        .def(py::init<const std::string&, double, double, bool, bool>(),
+             py::arg("strategy") = "mean", py::arg("fill_value") = 0.0,
+             py::arg("missing_values") = std::numeric_limits<double>::quiet_NaN(),
+             py::arg("add_indicator") = false, py::arg("keep_empty_features") = false)
         .def("fit", &ingenuityml::preprocessing::SimpleImputer::fit)
         .def("transform", &ingenuityml::preprocessing::SimpleImputer::transform)
         .def("inverse_transform", &ingenuityml::preprocessing::SimpleImputer::inverse_transform)
@@ -2483,9 +2845,28 @@ PYBIND11_MODULE(ingenuityml, m) {
     // Naive Bayes submodule
     py::module_ nb_module = m.def_submodule("naive_bayes", "Naive Bayes algorithms");
     py::class_<ingenuityml::naive_bayes::GaussianNB, ingenuityml::Classifier, ingenuityml::Estimator>(nb_module, "GaussianNB")
-        .def(py::init<double>(), py::arg("var_smoothing") = 1e-9)
-        .def("fit", &ingenuityml::naive_bayes::GaussianNB::fit)
+        .def(py::init([](double var_smoothing, py::object priors) {
+            ingenuityml::naive_bayes::GaussianNB model(var_smoothing);
+            if (!priors.is_none()) model.set_priors(priors.cast<ingenuityml::VectorXd>());
+            return model;
+        }), py::arg("var_smoothing") = 1e-9, py::arg("priors") = py::none())
+        .def("fit", [](ingenuityml::naive_bayes::GaussianNB& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, py::object sample_weight) -> ingenuityml::naive_bayes::GaussianNB& {
+            if (sample_weight.is_none()) self.fit(X, y);
+            else self.fit(X, y, sample_weight.cast<ingenuityml::VectorXd>());
+            return self;
+        }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
+        .def("partial_fit", [](ingenuityml::naive_bayes::GaussianNB& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, py::object classes, py::object sample_weight) -> ingenuityml::naive_bayes::GaussianNB& {
+            std::vector<int> declared;
+            if (!classes.is_none()) {
+                for (double label : classes.cast<std::vector<double>>()) declared.push_back(static_cast<int>(label));
+            }
+            ingenuityml::VectorXd weight;
+            if (!sample_weight.is_none()) weight = sample_weight.cast<ingenuityml::VectorXd>();
+            self.partial_fit(X, y, weight, declared);
+            return self;
+        }, py::arg("X"), py::arg("y"), py::arg("classes") = py::none(), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::naive_bayes::GaussianNB::predict_classes)
+        .def("predict_log_proba", &ingenuityml::naive_bayes::GaussianNB::predict_log_proba)
         .def("predict_classes", &ingenuityml::naive_bayes::GaussianNB::predict_classes)
         .def("predict_proba", &ingenuityml::naive_bayes::GaussianNB::predict_proba)
         .def("decision_function", &ingenuityml::naive_bayes::GaussianNB::decision_function)
@@ -2498,11 +2879,28 @@ PYBIND11_MODULE(ingenuityml, m) {
     // Clustering
     py::module_ cluster_module = m.def_submodule("cluster", "Clustering algorithms");
     py::class_<ingenuityml::cluster::KMeans, ingenuityml::Estimator, ingenuityml::Transformer>(cluster_module, "KMeans")
-        .def(py::init<int,int,double,const std::string&,int>(), py::arg("n_clusters")=8, py::arg("max_iter")=300, py::arg("tol")=1e-4, py::arg("init")="k-means++", py::arg("random_state")=-1)
-        .def("fit", &ingenuityml::cluster::KMeans::fit)
+        .def(py::init<int, int, double, const std::string&, int, int, const std::string&, const ingenuityml::VectorXd&>(),
+             py::arg("n_clusters") = 8, py::arg("max_iter") = 300, py::arg("tol") = 1e-4,
+             py::arg("init") = "k-means++", py::arg("random_state") = -1, py::arg("n_init") = -1,
+             py::arg("algorithm") = "lloyd", py::arg("sample_weight") = ingenuityml::VectorXd())
+        .def("fit", [](ingenuityml::cluster::KMeans& self, const ingenuityml::MatrixXd& X, py::object y,
+                       py::object sample_weight) -> ingenuityml::Estimator& {
+            ingenuityml::VectorXd target = y.is_none() ? ingenuityml::VectorXd() : y.cast<ingenuityml::VectorXd>();
+            if (sample_weight.is_none()) {
+                return self.fit(X, target);
+            }
+            return self.fit(X, target, sample_weight.cast<ingenuityml::VectorXd>());
+        }, py::arg("X"), py::arg("y") = py::none(), py::arg("sample_weight") = py::none(),
+             py::return_value_policy::reference)
         .def("transform", &ingenuityml::cluster::KMeans::transform)
         .def("inverse_transform", &ingenuityml::cluster::KMeans::inverse_transform)
         .def("fit_transform", &ingenuityml::cluster::KMeans::fit_transform)
+        .def("predict", &ingenuityml::cluster::KMeans::predict_labels)
+        .def("fit_predict", [](ingenuityml::cluster::KMeans& self, const ingenuityml::MatrixXd& X, py::object y) {
+            if (y.is_none()) self.fit(X, ingenuityml::VectorXd());
+            else self.fit(X, y.cast<ingenuityml::VectorXd>());
+            return self.labels();
+        }, py::arg("X"), py::arg("y") = py::none())
         .def("predict_labels", &ingenuityml::cluster::KMeans::predict_labels)
         .def("cluster_centers", &ingenuityml::cluster::KMeans::cluster_centers)
         .def("inertia", &ingenuityml::cluster::KMeans::inertia)
@@ -2511,8 +2909,31 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::cluster::KMeans::is_fitted);
 
     py::class_<ingenuityml::cluster::HDBSCAN, ingenuityml::Estimator>(cluster_module, "HDBSCAN")
-        .def(py::init<int, int, double>(), py::arg("min_cluster_size") = 5, py::arg("min_samples") = -1,
-             py::arg("alpha") = 1.0)
+        .def(py::init([](int min_cluster_size, int min_samples, double alpha, double cluster_selection_epsilon,
+                         int max_cluster_size, const std::string& metric, double p, py::object metric_params,
+                         const std::string& algorithm, int leaf_size, const std::string& cluster_selection_method,
+                         bool allow_single_cluster, py::object store_centers) {
+                 ingenuityml::VectorXd weights;
+                 double effective_p = p;
+                 if (!metric_params.is_none()) {
+                     py::dict params = metric_params.cast<py::dict>();
+                     if (params.contains("p")) effective_p = params["p"].cast<double>();
+                     if (params.contains("w")) {
+                         const std::vector<double> values = params["w"].cast<std::vector<double>>();
+                         weights = ingenuityml::VectorXd::Map(values.data(), static_cast<Eigen::Index>(values.size()));
+                     }
+                 }
+                 std::string centers = store_centers.is_none() ? "" : store_centers.cast<std::string>();
+                 return ingenuityml::cluster::HDBSCAN(
+                     min_cluster_size, min_samples, alpha, cluster_selection_epsilon, max_cluster_size, metric,
+                     effective_p, weights, algorithm, leaf_size, cluster_selection_method, allow_single_cluster, centers);
+             }),
+             py::arg("min_cluster_size") = 5, py::arg("min_samples") = -1, py::arg("alpha") = 1.0,
+             py::arg("cluster_selection_epsilon") = 0.0, py::arg("max_cluster_size") = -1,
+             py::arg("metric") = "euclidean", py::arg("p") = 2.0, py::arg("metric_params") = py::none(),
+             py::arg("algorithm") = "auto", py::arg("leaf_size") = 40,
+             py::arg("cluster_selection_method") = "eom", py::arg("allow_single_cluster") = false,
+             py::arg("store_centers") = py::none())
         .def("fit", &ingenuityml::cluster::HDBSCAN::fit, py::arg("X"), py::arg("y") = ingenuityml::VectorXd())
         .def("get_params", &ingenuityml::cluster::HDBSCAN::get_params)
         .def("set_params", &ingenuityml::cluster::HDBSCAN::set_params)
@@ -2521,8 +2942,32 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("probabilities", &ingenuityml::cluster::HDBSCAN::probabilities);
 
     py::class_<ingenuityml::cluster::DBSCAN, ingenuityml::Estimator>(cluster_module, "DBSCAN")
-        .def(py::init<double,int>(), py::arg("eps")=0.5, py::arg("min_samples")=5)
-        .def("fit", &ingenuityml::cluster::DBSCAN::fit)
+        .def(py::init([](double eps, int min_samples, const std::string& metric, double p, py::object metric_params,
+                         const std::string& algorithm, int leaf_size) {
+                 ingenuityml::VectorXd weights;
+                 double effective_p = p;
+                 if (!metric_params.is_none()) {
+                     py::dict params = metric_params.cast<py::dict>();
+                     if (params.contains("p")) {
+                         effective_p = params["p"].cast<double>();
+                     }
+                     if (params.contains("w")) {
+                         const std::vector<double> values = params["w"].cast<std::vector<double>>();
+                         weights = ingenuityml::VectorXd::Map(values.data(), static_cast<Eigen::Index>(values.size()));
+                     }
+                 }
+                 return ingenuityml::cluster::DBSCAN(eps, min_samples, metric, effective_p, weights, algorithm, leaf_size);
+             }),
+             py::arg("eps") = 0.5, py::arg("min_samples") = 5, py::arg("metric") = "euclidean", py::arg("p") = 2.0,
+             py::arg("metric_params") = py::none(), py::arg("algorithm") = "auto", py::arg("leaf_size") = 30)
+        .def("fit", [](ingenuityml::cluster::DBSCAN& self, const ingenuityml::MatrixXd& X, py::object y,
+                       py::object sample_weight) -> ingenuityml::cluster::DBSCAN& {
+                 ingenuityml::VectorXd target = y.is_none() ? ingenuityml::VectorXd() : y.cast<ingenuityml::VectorXd>();
+                 if (sample_weight.is_none()) self.fit(X, target);
+                 else self.fit(X, target, sample_weight.cast<ingenuityml::VectorXd>());
+                 return self;
+             }, py::arg("X"), py::arg("y") = py::none(), py::arg("sample_weight") = py::none(),
+             py::return_value_policy::reference)
         .def("fit_predict", &ingenuityml::cluster::DBSCAN::fit_predict)
         .def("get_params", &ingenuityml::cluster::DBSCAN::get_params)
         .def("set_params", &ingenuityml::cluster::DBSCAN::set_params)
@@ -2530,8 +2975,22 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("labels", &ingenuityml::cluster::DBSCAN::labels);
 
     py::class_<ingenuityml::cluster::AgglomerativeClustering, ingenuityml::Estimator>(cluster_module, "AgglomerativeClustering")
-        .def(py::init<int,const std::string&,const std::string&>(), py::arg("n_clusters")=2, py::arg("linkage")="ward", py::arg("affinity")="euclidean")
+        .def(py::init([](py::object n_clusters, const std::string& linkage, const std::string& affinity,
+                         const std::string& metric, const ingenuityml::MatrixXd& connectivity,
+                         const std::string& compute_full_tree, py::object distance_threshold, bool compute_distances) {
+                 int clusters = n_clusters.is_none() ? 0 : n_clusters.cast<int>();
+                 double threshold = distance_threshold.is_none()
+                                        ? std::numeric_limits<double>::quiet_NaN()
+                                        : distance_threshold.cast<double>();
+                 return ingenuityml::cluster::AgglomerativeClustering(
+                     clusters, linkage, affinity, metric, connectivity, compute_full_tree, threshold, compute_distances);
+             }),
+             py::arg("n_clusters") = 2, py::arg("linkage") = "ward", py::arg("affinity") = "euclidean",
+             py::arg("metric") = "", py::arg("connectivity") = ingenuityml::MatrixXd(),
+             py::arg("compute_full_tree") = "auto", py::arg("distance_threshold") = py::none(),
+             py::arg("compute_distances") = false)
         .def("fit", &ingenuityml::cluster::AgglomerativeClustering::fit)
+        .def("distances", &ingenuityml::cluster::AgglomerativeClustering::distances)
         .def("get_params", &ingenuityml::cluster::AgglomerativeClustering::get_params)
         .def("set_params", &ingenuityml::cluster::AgglomerativeClustering::set_params)
         .def("is_fitted", &ingenuityml::cluster::AgglomerativeClustering::is_fitted)
@@ -2540,10 +2999,21 @@ PYBIND11_MODULE(ingenuityml, m) {
     // Decomposition
     py::module_ kernel_ridge_module = m.def_submodule("kernel_ridge", "Kernel ridge regression");
     py::class_<ingenuityml::kernel_ridge::KernelRidge, ingenuityml::Estimator, ingenuityml::Regressor>(kernel_ridge_module, "KernelRidge")
-        .def(py::init<double, std::string, double, double, double>(),
-             py::arg("alpha") = 1.0, py::arg("kernel") = "linear", py::arg("gamma") = -1.0,
-             py::arg("degree") = 3.0, py::arg("coef0") = 1.0)
-        .def("fit", &ingenuityml::kernel_ridge::KernelRidge::fit)
+        .def(py::init([](double alpha, const std::string& kernel, double gamma, double degree, double coef0, py::object kernel_params) {
+                 std::map<std::string, double> params;
+                 if (!kernel_params.is_none()) {
+                     for (auto item : kernel_params.cast<py::dict>()) {
+                         params[py::str(item.first)] = item.second.cast<double>();
+                     }
+                 }
+                 return ingenuityml::kernel_ridge::KernelRidge(alpha, kernel, gamma, degree, coef0, params);
+             }), py::arg("alpha") = 1.0, py::arg("kernel") = "linear", py::arg("gamma") = -1.0,
+             py::arg("degree") = 3.0, py::arg("coef0") = 1.0, py::arg("kernel_params") = py::none())
+        .def("fit", [](ingenuityml::kernel_ridge::KernelRidge& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, py::object sample_weight) -> ingenuityml::kernel_ridge::KernelRidge& {
+                 if (sample_weight.is_none()) self.fit(X, y);
+                 else self.fit(X, y, sample_weight.cast<ingenuityml::VectorXd>());
+                 return self;
+             }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::kernel_ridge::KernelRidge::predict)
         .def("get_params", &ingenuityml::kernel_ridge::KernelRidge::get_params)
         .def("set_params", &ingenuityml::kernel_ridge::KernelRidge::set_params)
@@ -2591,9 +3061,18 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("set_hashes", &ingenuityml::kernel_approximation::PolynomialCountSketch::set_hashes)
         .def("is_fitted", &ingenuityml::kernel_approximation::PolynomialCountSketch::is_fitted);
     py::class_<ingenuityml::kernel_approximation::Nystroem, ingenuityml::Estimator, ingenuityml::Transformer>(kernel_approx_module, "Nystroem")
-        .def(py::init<std::string, double, double, double, int, int>(),
+        .def(py::init([](const std::string& kernel, double gamma, double coef0, double degree, int n_components,
+                         int random_state, py::object kernel_params) {
+                 std::map<std::string, double> params;
+                 if (!kernel_params.is_none()) {
+                     params = kernel_params.cast<std::map<std::string, double>>();
+                 }
+                 return ingenuityml::kernel_approximation::Nystroem(
+                     kernel, gamma, coef0, degree, n_components, random_state, params);
+             }),
              py::arg("kernel") = "rbf", py::arg("gamma") = -1.0, py::arg("coef0") = 1.0,
-             py::arg("degree") = 3.0, py::arg("n_components") = 100, py::arg("random_state") = -1)
+             py::arg("degree") = 3.0, py::arg("n_components") = 100, py::arg("random_state") = -1,
+             py::arg("kernel_params") = py::none())
         .def("fit", &ingenuityml::kernel_approximation::Nystroem::fit)
         .def("transform", &ingenuityml::kernel_approximation::Nystroem::transform)
         .def("fit_transform", &ingenuityml::kernel_approximation::Nystroem::fit_transform)
@@ -2601,11 +3080,28 @@ PYBIND11_MODULE(ingenuityml, m) {
 
     py::module_ decomp_module = m.def_submodule("decomposition", "Decomposition algorithms");
     py::class_<ingenuityml::decomposition::PCA, ingenuityml::Estimator, ingenuityml::Transformer>(decomp_module, "PCA")
-        .def(py::init<int,bool>(), py::arg("n_components")=-1, py::arg("whiten")=false)
-        .def("fit", &ingenuityml::decomposition::PCA::fit)
+        .def(py::init<int, bool, const std::string&, double, int, int, const std::string&, int>(),
+             py::arg("n_components") = -1, py::arg("whiten") = false, py::arg("svd_solver") = "auto",
+             py::arg("tol") = 0.0, py::arg("iterated_power") = -1, py::arg("n_oversamples") = 10,
+             py::arg("power_iteration_normalizer") = "auto", py::arg("random_state") = -1)
+        .def("fit", [](ingenuityml::decomposition::PCA& self, const ingenuityml::MatrixXd& X, py::object y) -> ingenuityml::decomposition::PCA& {
+            ingenuityml::VectorXd target = y.is_none() ? ingenuityml::VectorXd() : y.cast<ingenuityml::VectorXd>();
+            self.fit(X, target);
+            return self;
+        }, py::arg("X"), py::arg("y") = py::none(), py::return_value_policy::reference)
         .def("transform", &ingenuityml::decomposition::PCA::transform)
         .def("inverse_transform", &ingenuityml::decomposition::PCA::inverse_transform)
-        .def("fit_transform", &ingenuityml::decomposition::PCA::fit_transform)
+        .def("fit_transform", [](ingenuityml::decomposition::PCA& self, const ingenuityml::MatrixXd& X, py::object y) {
+            ingenuityml::VectorXd target = y.is_none() ? ingenuityml::VectorXd() : y.cast<ingenuityml::VectorXd>();
+            return self.fit_transform(X, target);
+        }, py::arg("X"), py::arg("y") = py::none())
+        .def("score_samples", &ingenuityml::decomposition::PCA::score_samples)
+        .def("components", &ingenuityml::decomposition::PCA::components)
+        .def("explained_variance", &ingenuityml::decomposition::PCA::explained_variance)
+        .def("explained_variance_ratio", &ingenuityml::decomposition::PCA::explained_variance_ratio)
+        .def("singular_values", &ingenuityml::decomposition::PCA::singular_values)
+        .def("noise_variance", &ingenuityml::decomposition::PCA::noise_variance)
+        .def("mean", &ingenuityml::decomposition::PCA::mean)
         .def("get_params", &ingenuityml::decomposition::PCA::get_params)
         .def("set_params", &ingenuityml::decomposition::PCA::set_params)
         .def("set_params", [](ingenuityml::decomposition::PCA& self, py::kwargs kwargs) -> void {
@@ -2614,9 +3110,24 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::decomposition::PCA::is_fitted);
 
     py::class_<ingenuityml::decomposition::KernelPCA, ingenuityml::Estimator, ingenuityml::Transformer>(decomp_module, "KernelPCA")
-        .def(py::init<int, std::string, double, double, double>(),
-             py::arg("n_components") = -1, py::arg("kernel") = "rbf",
-             py::arg("gamma") = 1.0, py::arg("degree") = 3.0, py::arg("coef0") = 1.0)
+        .def(py::init([](int n_components, const std::string& kernel, double gamma, double degree, double coef0,
+                         py::object kernel_params, double alpha, bool fit_inverse_transform, const std::string& eigen_solver,
+                         double tol, int max_iter, int iterated_power, bool remove_zero_eig, int random_state) {
+                 std::map<std::string, double> params;
+                 if (!kernel_params.is_none()) {
+                     for (auto item : kernel_params.cast<py::dict>()) {
+                         params[py::str(item.first)] = item.second.cast<double>();
+                     }
+                 }
+                 return ingenuityml::decomposition::KernelPCA(
+                     n_components, kernel, gamma, degree, coef0, params, alpha, fit_inverse_transform, eigen_solver,
+                     tol, max_iter, iterated_power, remove_zero_eig, random_state);
+             }),
+             py::arg("n_components") = -1, py::arg("kernel") = "linear", py::arg("gamma") = 1.0,
+             py::arg("degree") = 3.0, py::arg("coef0") = 1.0, py::arg("kernel_params") = py::none(),
+             py::arg("alpha") = 1.0, py::arg("fit_inverse_transform") = false, py::arg("eigen_solver") = "auto",
+             py::arg("tol") = 0.0, py::arg("max_iter") = -1, py::arg("iterated_power") = -1,
+             py::arg("remove_zero_eig") = false, py::arg("random_state") = -1)
         .def("fit", &ingenuityml::decomposition::KernelPCA::fit)
         .def("transform", &ingenuityml::decomposition::KernelPCA::transform)
         .def("inverse_transform", &ingenuityml::decomposition::KernelPCA::inverse_transform)
@@ -2681,9 +3192,37 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("components", &ingenuityml::decomposition::MiniBatchSparsePCA::components);
 
     py::class_<ingenuityml::decomposition::FastICA, ingenuityml::Estimator, ingenuityml::Transformer>(decomp_module, "FastICA")
-        .def(py::init<int, std::string, std::string, int, double, int>(),
+        .def(py::init([](int n_components, const std::string& algorithm, const std::string& fun, int max_iter,
+                         double tol, int random_state, py::object whiten, py::object fun_args, py::object w_init,
+                         const std::string& whiten_solver) {
+                 std::string whiten_text = "unit-variance";
+                 if (py::isinstance<py::bool_>(whiten)) {
+                     if (whiten.cast<bool>()) {
+                         throw std::invalid_argument("whiten=True is not a valid FastICA setting");
+                     }
+                     whiten_text = "false";
+                 } else if (!whiten.is_none()) {
+                     whiten_text = whiten.cast<std::string>();
+                 }
+                 double alpha = 1.0;
+                 if (!fun_args.is_none()) {
+                     py::dict args = fun_args.cast<py::dict>();
+                     if (args.contains("alpha")) {
+                         alpha = args["alpha"].cast<double>();
+                     }
+                 }
+                 ingenuityml::MatrixXd initial;
+                 const bool has_initial = !w_init.is_none();
+                 if (has_initial) {
+                     initial = w_init.cast<ingenuityml::MatrixXd>();
+                 }
+                 return ingenuityml::decomposition::FastICA(n_components, algorithm, fun, max_iter, tol, random_state,
+                                                            whiten_text, alpha, has_initial, initial, whiten_solver);
+             }),
              py::arg("n_components") = -1, py::arg("algorithm") = "parallel", py::arg("fun") = "logcosh",
-             py::arg("max_iter") = 200, py::arg("tol") = 1e-4, py::arg("random_state") = -1)
+             py::arg("max_iter") = 200, py::arg("tol") = 1e-4, py::arg("random_state") = -1,
+             py::arg("whiten") = "unit-variance", py::arg("fun_args") = py::none(), py::arg("w_init") = py::none(),
+             py::arg("whiten_solver") = "svd")
         .def("fit", &ingenuityml::decomposition::FastICA::fit)
         .def("transform", &ingenuityml::decomposition::FastICA::transform)
         .def("inverse_transform", &ingenuityml::decomposition::FastICA::inverse_transform)
@@ -2695,9 +3234,22 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("mixing", &ingenuityml::decomposition::FastICA::mixing);
 
     py::class_<ingenuityml::decomposition::FactorAnalysis, ingenuityml::Estimator, ingenuityml::Transformer>(decomp_module, "FactorAnalysis")
-        .def(py::init<int, double, int, int>(),
-             py::arg("n_components") = -1, py::arg("tol") = 1e-2, py::arg("max_iter") = 1000, py::arg("random_state") = -1)
+        .def(py::init([](int n_components, double tol, int max_iter, int random_state, py::object noise_variance_init,
+                         const std::string& svd_method, int iterated_power, py::object rotation) {
+                 ingenuityml::VectorXd noise;
+                 const bool has_noise = !noise_variance_init.is_none();
+                 if (has_noise) {
+                     noise = noise_variance_init.cast<ingenuityml::VectorXd>();
+                 }
+                 const std::string rotation_text = rotation.is_none() ? "" : rotation.cast<std::string>();
+                 return ingenuityml::decomposition::FactorAnalysis(n_components, tol, max_iter, random_state, has_noise,
+                                                                   noise, svd_method, iterated_power, rotation_text);
+             }),
+             py::arg("n_components") = -1, py::arg("tol") = 1e-2, py::arg("max_iter") = 1000,
+             py::arg("random_state") = -1, py::arg("noise_variance_init") = py::none(),
+             py::arg("svd_method") = "randomized", py::arg("iterated_power") = 3, py::arg("rotation") = py::none())
         .def("fit", &ingenuityml::decomposition::FactorAnalysis::fit)
+        .def("score_samples", &ingenuityml::decomposition::FactorAnalysis::score_samples)
         .def("transform", &ingenuityml::decomposition::FactorAnalysis::transform)
         .def("inverse_transform", &ingenuityml::decomposition::FactorAnalysis::inverse_transform)
         .def("fit_transform", &ingenuityml::decomposition::FactorAnalysis::fit_transform)
@@ -2709,11 +3261,21 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("loglike", &ingenuityml::decomposition::FactorAnalysis::loglike);
 
     py::class_<ingenuityml::decomposition::TruncatedSVD, ingenuityml::Estimator, ingenuityml::Transformer>(decomp_module, "TruncatedSVD")
-        .def(py::init<int>(), py::arg("n_components"))
-        .def("fit", &ingenuityml::decomposition::TruncatedSVD::fit)
+        .def(py::init<int, const std::string&, int, int, int, const std::string&, double>(),
+             py::arg("n_components"), py::arg("algorithm") = "randomized", py::arg("random_state") = -1,
+             py::arg("n_iter") = 5, py::arg("n_oversamples") = 10,
+             py::arg("power_iteration_normalizer") = "auto", py::arg("tol") = 0.0)
+        .def("fit", [](ingenuityml::decomposition::TruncatedSVD& self, const ingenuityml::MatrixXd& X, py::object y) -> ingenuityml::decomposition::TruncatedSVD& {
+            ingenuityml::VectorXd target = y.is_none() ? ingenuityml::VectorXd() : y.cast<ingenuityml::VectorXd>();
+            self.fit(X, target);
+            return self;
+        }, py::arg("X"), py::arg("y") = py::none(), py::return_value_policy::reference)
         .def("transform", &ingenuityml::decomposition::TruncatedSVD::transform)
         .def("inverse_transform", &ingenuityml::decomposition::TruncatedSVD::inverse_transform)
-        .def("fit_transform", &ingenuityml::decomposition::TruncatedSVD::fit_transform)
+        .def("fit_transform", [](ingenuityml::decomposition::TruncatedSVD& self, const ingenuityml::MatrixXd& X, py::object y) {
+            ingenuityml::VectorXd target = y.is_none() ? ingenuityml::VectorXd() : y.cast<ingenuityml::VectorXd>();
+            return self.fit_transform(X, target);
+        }, py::arg("X"), py::arg("y") = py::none())
         .def("get_params", &ingenuityml::decomposition::TruncatedSVD::get_params)
         .def("set_params", &ingenuityml::decomposition::TruncatedSVD::set_params)
         .def("set_params", [](ingenuityml::decomposition::TruncatedSVD& self, py::kwargs kwargs) -> void {
@@ -2722,13 +3284,27 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::decomposition::TruncatedSVD::is_fitted)
         .def("components", &ingenuityml::decomposition::TruncatedSVD::components)
         .def("singular_values", &ingenuityml::decomposition::TruncatedSVD::singular_values)
-        .def("explained_variance", &ingenuityml::decomposition::TruncatedSVD::explained_variance);
+        .def("explained_variance", &ingenuityml::decomposition::TruncatedSVD::explained_variance)
+        .def("explained_variance_ratio", &ingenuityml::decomposition::TruncatedSVD::explained_variance_ratio);
 
     py::class_<ingenuityml::decomposition::NMF, ingenuityml::Estimator, ingenuityml::Transformer>(decomp_module, "NMF")
-        .def(py::init<int, int, double, double, int>(),
+        .def(py::init<int, int, double, double, int, const std::string&, const std::string&, const std::string&, double, double, double, bool>(),
              py::arg("n_components") = 2, py::arg("max_iter") = 200, py::arg("tol") = 1e-4,
-             py::arg("alpha") = 0.0, py::arg("random_state") = -1)
-        .def("fit", &ingenuityml::decomposition::NMF::fit)
+             py::arg("alpha") = 0.0, py::arg("random_state") = -1, py::arg("init") = "",
+             py::arg("solver") = "cd", py::arg("beta_loss") = "frobenius", py::arg("alpha_W") = 0.0,
+             py::arg("alpha_H") = -1.0, py::arg("l1_ratio") = 0.0, py::arg("shuffle") = false)
+        .def("fit", [](ingenuityml::decomposition::NMF& self, const ingenuityml::MatrixXd& X, py::object y, py::object W,
+                       py::object H) -> ingenuityml::Estimator& {
+                 ingenuityml::VectorXd target = y.is_none() ? ingenuityml::VectorXd() : y.cast<ingenuityml::VectorXd>();
+                 if (W.is_none() && H.is_none()) {
+                     return self.fit(X, target);
+                 }
+                 if (W.is_none() || H.is_none()) {
+                     throw std::invalid_argument("W and H must both be provided when init='custom'");
+                 }
+                 return self.fit(X, target, W.cast<ingenuityml::MatrixXd>(), H.cast<ingenuityml::MatrixXd>());
+             }, py::arg("X"), py::arg("y") = py::none(), py::arg("W") = py::none(), py::arg("H") = py::none(),
+             py::return_value_policy::reference)
         .def("transform", &ingenuityml::decomposition::NMF::transform)
         .def("inverse_transform", &ingenuityml::decomposition::NMF::inverse_transform)
         .def("fit_transform", &ingenuityml::decomposition::NMF::fit_transform)
@@ -2738,13 +3314,50 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("components", &ingenuityml::decomposition::NMF::components);
 
     py::class_<ingenuityml::decomposition::MiniBatchNMF, ingenuityml::Estimator, ingenuityml::Transformer>(decomp_module, "MiniBatchNMF")
-        .def(py::init<int, int, int, double, double, int>(),
+        .def(py::init<int, int, int, double, double, int, const std::string&, const std::string&, double, double, double, double, bool, int, int, int>(),
              py::arg("n_components") = 2, py::arg("max_iter") = 200, py::arg("batch_size") = 100,
-             py::arg("tol") = 1e-4, py::arg("alpha") = 0.0, py::arg("random_state") = -1)
-        .def("fit", &ingenuityml::decomposition::MiniBatchNMF::fit)
+             py::arg("tol") = 1e-4, py::arg("alpha") = 0.0, py::arg("random_state") = -1, py::arg("init") = "",
+             py::arg("beta_loss") = "frobenius", py::arg("alpha_W") = 0.0, py::arg("alpha_H") = -1.0,
+             py::arg("l1_ratio") = 0.0, py::arg("forget_factor") = 0.7, py::arg("fresh_restarts") = false,
+             py::arg("fresh_restarts_max_iter") = 30, py::arg("max_no_improvement") = 10,
+             py::arg("transform_max_iter") = -1)
+        .def("partial_fit", [](ingenuityml::decomposition::MiniBatchNMF& self, const ingenuityml::MatrixXd& X,
+                               py::object y, py::object W, py::object H) -> ingenuityml::Estimator& {
+                 ingenuityml::VectorXd target = y.is_none() ? ingenuityml::VectorXd() : y.cast<ingenuityml::VectorXd>();
+                 if (W.is_none() && H.is_none()) {
+                     return self.partial_fit(X, target);
+                 }
+                 if (W.is_none() || H.is_none()) {
+                     throw std::invalid_argument("W and H must both be provided when init='custom'");
+                 }
+                 return self.partial_fit(X, target, W.cast<ingenuityml::MatrixXd>(), H.cast<ingenuityml::MatrixXd>());
+             }, py::arg("X"), py::arg("y") = py::none(), py::arg("W") = py::none(), py::arg("H") = py::none(),
+             py::return_value_policy::reference)
+        .def("fit", [](ingenuityml::decomposition::MiniBatchNMF& self, const ingenuityml::MatrixXd& X, py::object y,
+                       py::object W, py::object H) -> ingenuityml::Estimator& {
+                 ingenuityml::VectorXd target = y.is_none() ? ingenuityml::VectorXd() : y.cast<ingenuityml::VectorXd>();
+                 if (W.is_none() && H.is_none()) {
+                     return self.fit(X, target);
+                 }
+                 if (W.is_none() || H.is_none()) {
+                     throw std::invalid_argument("W and H must both be provided when init='custom'");
+                 }
+                 return self.fit(X, target, W.cast<ingenuityml::MatrixXd>(), H.cast<ingenuityml::MatrixXd>());
+             }, py::arg("X"), py::arg("y") = py::none(), py::arg("W") = py::none(), py::arg("H") = py::none(),
+             py::return_value_policy::reference)
         .def("transform", &ingenuityml::decomposition::MiniBatchNMF::transform)
         .def("inverse_transform", &ingenuityml::decomposition::MiniBatchNMF::inverse_transform)
-        .def("fit_transform", &ingenuityml::decomposition::MiniBatchNMF::fit_transform)
+        .def("fit_transform", [](ingenuityml::decomposition::MiniBatchNMF& self, const ingenuityml::MatrixXd& X, py::object y,
+                                 py::object W, py::object H) {
+                 ingenuityml::VectorXd target = y.is_none() ? ingenuityml::VectorXd() : y.cast<ingenuityml::VectorXd>();
+                 if (W.is_none() && H.is_none()) {
+                     return self.fit_transform(X, target);
+                 }
+                 if (W.is_none() || H.is_none()) {
+                     throw std::invalid_argument("W and H must both be provided when init='custom'");
+                 }
+                 return self.fit_transform(X, target, W.cast<ingenuityml::MatrixXd>(), H.cast<ingenuityml::MatrixXd>());
+             }, py::arg("X"), py::arg("y") = py::none(), py::arg("W") = py::none(), py::arg("H") = py::none())
         .def("get_params", &ingenuityml::decomposition::MiniBatchNMF::get_params)
         .def("set_params", &ingenuityml::decomposition::MiniBatchNMF::set_params)
         .def("is_fitted", &ingenuityml::decomposition::MiniBatchNMF::is_fitted)
@@ -2808,10 +3421,14 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("classes", &ingenuityml::decomposition::LDA::classes);
 
     py::class_<ingenuityml::decomposition::LatentDirichletAllocation, ingenuityml::Estimator, ingenuityml::Transformer>(decomp_module, "LatentDirichletAllocation")
-        .def(py::init<int, int, double, double, int>(),
+        .def(py::init<int, int, double, double, int, const std::string&, double, double, int, int, double, double, double, int>(),
              py::arg("n_components") = 10, py::arg("max_iter") = 10,
              py::arg("doc_topic_prior") = 0.1, py::arg("topic_word_prior") = 0.01,
-             py::arg("random_state") = -1)
+             py::arg("random_state") = -1, py::arg("learning_method") = "batch",
+             py::arg("learning_decay") = 0.7, py::arg("learning_offset") = 10.0, py::arg("batch_size") = 128,
+             py::arg("evaluate_every") = -1, py::arg("total_samples") = 1.0e6, py::arg("perp_tol") = 1e-1,
+             py::arg("mean_change_tol") = 1e-3, py::arg("max_doc_update_iter") = 100)
+        .def("partial_fit", &ingenuityml::decomposition::LatentDirichletAllocation::partial_fit)
         .def("fit", &ingenuityml::decomposition::LatentDirichletAllocation::fit)
         .def("transform", &ingenuityml::decomposition::LatentDirichletAllocation::transform)
         .def("inverse_transform", &ingenuityml::decomposition::LatentDirichletAllocation::inverse_transform)
@@ -2825,11 +3442,16 @@ PYBIND11_MODULE(ingenuityml, m) {
     // Cross-Decomposition
     py::module_ cross_module = m.def_submodule("cross_decomposition", "Cross-decomposition algorithms");
     py::class_<ingenuityml::cross_decomposition::PLSCanonical, ingenuityml::Estimator, ingenuityml::Transformer>(cross_module, "PLSCanonical")
-        .def(py::init<int, bool, int, double>(),
-             py::arg("n_components") = 2, py::arg("scale") = true, py::arg("max_iter") = 500, py::arg("tol") = 1e-6)
+        .def(py::init<int, bool, int, double, const std::string&>(),
+             py::arg("n_components") = 2, py::arg("scale") = true, py::arg("max_iter") = 500, py::arg("tol") = 1e-6,
+             py::arg("algorithm") = "nipals")
         .def("fit", py::overload_cast<const ingenuityml::MatrixXd&, const ingenuityml::VectorXd&>(&ingenuityml::cross_decomposition::PLSCanonical::fit))
         .def("fit", py::overload_cast<const ingenuityml::MatrixXd&, const ingenuityml::MatrixXd&>(&ingenuityml::cross_decomposition::PLSCanonical::fit))
+        .def("predict", [](const ingenuityml::cross_decomposition::PLSCanonical& self, const ingenuityml::MatrixXd& X) {
+            return self.predict_multi(X);
+        })
         .def("transform", &ingenuityml::cross_decomposition::PLSCanonical::transform)
+        .def("inverse_transform", &ingenuityml::cross_decomposition::PLSCanonical::inverse_transform)
         .def("transform_y", &ingenuityml::cross_decomposition::PLSCanonical::transform_y)
         .def("fit_transform", py::overload_cast<const ingenuityml::MatrixXd&, const ingenuityml::VectorXd&>(&ingenuityml::cross_decomposition::PLSCanonical::fit_transform))
         .def("fit_transform", py::overload_cast<const ingenuityml::MatrixXd&, const ingenuityml::MatrixXd&>(&ingenuityml::cross_decomposition::PLSCanonical::fit_transform))
@@ -2853,6 +3475,7 @@ PYBIND11_MODULE(ingenuityml, m) {
         })
         .def("predict_multi", &ingenuityml::cross_decomposition::PLSRegression::predict_multi)
         .def("transform", &ingenuityml::cross_decomposition::PLSRegression::transform)
+        .def("inverse_transform", &ingenuityml::cross_decomposition::PLSRegression::inverse_transform)
         .def("transform_y", &ingenuityml::cross_decomposition::PLSRegression::transform_y)
         .def("fit_transform", py::overload_cast<const ingenuityml::MatrixXd&, const ingenuityml::VectorXd&>(&ingenuityml::cross_decomposition::PLSRegression::fit_transform))
         .def("fit_transform", py::overload_cast<const ingenuityml::MatrixXd&, const ingenuityml::MatrixXd&>(&ingenuityml::cross_decomposition::PLSRegression::fit_transform))
@@ -2873,7 +3496,11 @@ PYBIND11_MODULE(ingenuityml, m) {
              py::arg("n_components") = 2, py::arg("scale") = true, py::arg("max_iter") = 500, py::arg("tol") = 1e-6)
         .def("fit", py::overload_cast<const ingenuityml::MatrixXd&, const ingenuityml::VectorXd&>(&ingenuityml::cross_decomposition::CCA::fit))
         .def("fit", py::overload_cast<const ingenuityml::MatrixXd&, const ingenuityml::MatrixXd&>(&ingenuityml::cross_decomposition::CCA::fit))
+        .def("predict", [](const ingenuityml::cross_decomposition::CCA& self, const ingenuityml::MatrixXd& X) {
+            return self.predict_multi(X);
+        })
         .def("transform", &ingenuityml::cross_decomposition::CCA::transform)
+        .def("inverse_transform", &ingenuityml::cross_decomposition::CCA::inverse_transform)
         .def("transform_y", &ingenuityml::cross_decomposition::CCA::transform_y)
         .def("fit_transform", py::overload_cast<const ingenuityml::MatrixXd&, const ingenuityml::VectorXd&>(&ingenuityml::cross_decomposition::CCA::fit_transform))
         .def("fit_transform", py::overload_cast<const ingenuityml::MatrixXd&, const ingenuityml::MatrixXd&>(&ingenuityml::cross_decomposition::CCA::fit_transform))
@@ -2905,10 +3532,12 @@ PYBIND11_MODULE(ingenuityml, m) {
     // Random Projection
     py::module_ random_projection_module = m.def_submodule("random_projection", "Random projection algorithms");
     py::class_<ingenuityml::random_projection::GaussianRandomProjection, ingenuityml::Estimator, ingenuityml::Transformer>(random_projection_module, "GaussianRandomProjection")
-        .def(py::init<int, int>(), py::arg("n_components") = -1, py::arg("random_state") = -1)
+        .def(py::init<int, int, double, bool>(), py::arg("n_components") = -1, py::arg("random_state") = -1,
+             py::arg("eps") = 0.1, py::arg("compute_inverse_components") = false)
         .def("fit", &ingenuityml::random_projection::GaussianRandomProjection::fit)
         .def("transform", &ingenuityml::random_projection::GaussianRandomProjection::transform)
         .def("inverse_transform", &ingenuityml::random_projection::GaussianRandomProjection::inverse_transform)
+        .def("inverse_components", &ingenuityml::random_projection::GaussianRandomProjection::inverse_components)
         .def("fit_transform", &ingenuityml::random_projection::GaussianRandomProjection::fit_transform)
         .def("get_params", &ingenuityml::random_projection::GaussianRandomProjection::get_params)
         .def("set_params", &ingenuityml::random_projection::GaussianRandomProjection::set_params)
@@ -2916,10 +3545,19 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("components", &ingenuityml::random_projection::GaussianRandomProjection::components);
 
     py::class_<ingenuityml::random_projection::SparseRandomProjection, ingenuityml::Estimator, ingenuityml::Transformer>(random_projection_module, "SparseRandomProjection")
-        .def(py::init<int, double, int>(), py::arg("n_components") = -1, py::arg("density") = -1.0, py::arg("random_state") = -1)
+        .def(py::init<int, double, int, double, bool, bool>(),
+             py::arg("n_components") = -1, py::arg("density") = -1.0, py::arg("random_state") = -1,
+             py::arg("eps") = 0.1, py::arg("dense_output") = false, py::arg("compute_inverse_components") = false)
         .def("fit", &ingenuityml::random_projection::SparseRandomProjection::fit)
-        .def("transform", &ingenuityml::random_projection::SparseRandomProjection::transform)
+        .def("transform", [](const ingenuityml::random_projection::SparseRandomProjection& self, const ingenuityml::MatrixXd& X) {
+            ingenuityml::MatrixXd projected = self.transform(X);
+            if (self.dense_output()) {
+                return py::cast(projected);
+            }
+            return py::module_::import("scipy.sparse").attr("csr_matrix")(py::cast(projected));
+        })
         .def("inverse_transform", &ingenuityml::random_projection::SparseRandomProjection::inverse_transform)
+        .def("inverse_components", &ingenuityml::random_projection::SparseRandomProjection::inverse_components)
         .def("fit_transform", &ingenuityml::random_projection::SparseRandomProjection::fit_transform)
         .def("get_params", &ingenuityml::random_projection::SparseRandomProjection::get_params)
         .def("set_params", &ingenuityml::random_projection::SparseRandomProjection::set_params)
@@ -2950,8 +3588,15 @@ PYBIND11_MODULE(ingenuityml, m) {
     // Density Estimation
     py::module_ density_module = m.def_submodule("density", "Density estimation");
     py::class_<ingenuityml::density::KernelDensity, ingenuityml::Estimator>(density_module, "KernelDensity")
-        .def(py::init<double, const std::string&>(), py::arg("bandwidth") = 1.0, py::arg("kernel") = "gaussian")
-        .def("fit", &ingenuityml::density::KernelDensity::fit)
+        .def(py::init<double, const std::string&, const std::string&, const std::string&, double, double, bool, int, double>(),
+             py::arg("bandwidth") = 1.0, py::arg("kernel") = "gaussian", py::arg("algorithm") = "auto",
+             py::arg("metric") = "euclidean", py::arg("atol") = 0.0, py::arg("rtol") = 0.0,
+             py::arg("breadth_first") = true, py::arg("leaf_size") = 40, py::arg("metric_params_p") = 2.0)
+        .def(py::init<const std::string&, const std::string&, const std::string&, const std::string&, double, double, bool, int, double>(),
+             py::arg("bandwidth"), py::arg("kernel") = "gaussian", py::arg("algorithm") = "auto",
+             py::arg("metric") = "euclidean", py::arg("atol") = 0.0, py::arg("rtol") = 0.0,
+             py::arg("breadth_first") = true, py::arg("leaf_size") = 40, py::arg("metric_params_p") = 2.0)
+        .def("fit", &fit_with_sample_weight<ingenuityml::density::KernelDensity>, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("score_samples", &ingenuityml::density::KernelDensity::score_samples)
         .def("score", &ingenuityml::density::KernelDensity::score)
         .def("get_params", &ingenuityml::density::KernelDensity::get_params)
@@ -2993,7 +3638,7 @@ PYBIND11_MODULE(ingenuityml, m) {
     };
 
     py::class_<ingenuityml::covariance::EmpiricalCovariance, ingenuityml::Estimator>(covariance_module, "EmpiricalCovariance")
-        .def(py::init<bool>(), py::arg("assume_centered") = false)
+        .def(py::init<bool, bool>(), py::arg("assume_centered") = false, py::arg("store_precision") = true)
         .def("fit", empirical_cov_fit, py::arg("X"), py::arg("y") = py::none())
         .def("mahalanobis", &ingenuityml::covariance::EmpiricalCovariance::mahalanobis)
         .def("score_samples", &ingenuityml::covariance::EmpiricalCovariance::score_samples)
@@ -3005,7 +3650,7 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::covariance::EmpiricalCovariance::is_fitted);
 
     py::class_<ingenuityml::covariance::ShrunkCovariance, ingenuityml::Estimator>(covariance_module, "ShrunkCovariance")
-        .def(py::init<double, bool>(), py::arg("shrinkage") = 0.1, py::arg("assume_centered") = false)
+        .def(py::init<double, bool, bool>(), py::arg("shrinkage") = 0.1, py::arg("assume_centered") = false, py::arg("store_precision") = true)
         .def("fit", shrunk_cov_fit, py::arg("X"), py::arg("y") = py::none())
         .def("mahalanobis", &ingenuityml::covariance::ShrunkCovariance::mahalanobis)
         .def("score_samples", &ingenuityml::covariance::ShrunkCovariance::score_samples)
@@ -3018,7 +3663,8 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::covariance::ShrunkCovariance::is_fitted);
 
     py::class_<ingenuityml::covariance::LedoitWolf, ingenuityml::Estimator>(covariance_module, "LedoitWolf")
-        .def(py::init<bool>(), py::arg("assume_centered") = false)
+        .def(py::init<bool, bool, int>(), py::arg("assume_centered") = false,
+             py::arg("store_precision") = true, py::arg("block_size") = 1000)
         .def("fit", ledoit_cov_fit, py::arg("X"), py::arg("y") = py::none())
         .def("mahalanobis", &ingenuityml::covariance::LedoitWolf::mahalanobis)
         .def("score_samples", &ingenuityml::covariance::LedoitWolf::score_samples)
@@ -3031,7 +3677,7 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::covariance::LedoitWolf::is_fitted);
 
     py::class_<ingenuityml::covariance::OAS, ingenuityml::Estimator>(covariance_module, "OAS")
-        .def(py::init<bool>(), py::arg("assume_centered") = false)
+        .def(py::init<bool, bool>(), py::arg("assume_centered") = false, py::arg("store_precision") = true)
         .def("fit", oas_cov_fit, py::arg("X"), py::arg("y") = py::none())
         .def("mahalanobis", &ingenuityml::covariance::OAS::mahalanobis)
         .def("score_samples", &ingenuityml::covariance::OAS::score_samples)
@@ -3044,9 +3690,10 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::covariance::OAS::is_fitted);
 
     py::class_<ingenuityml::covariance::MinCovDet, ingenuityml::Estimator>(covariance_module, "MinCovDet")
-        .def(py::init<double, bool, int, double, int>(),
+        .def(py::init<double, bool, int, double, int, bool>(),
              py::arg("support_fraction") = 0.75, py::arg("assume_centered") = false,
-             py::arg("max_iter") = 100, py::arg("tol") = 1e-3, py::arg("random_state") = -1)
+             py::arg("max_iter") = 100, py::arg("tol") = 1e-3, py::arg("random_state") = -1,
+             py::arg("store_precision") = true)
         .def("fit", mcd_fit, py::arg("X"), py::arg("y") = py::none())
         .def("mahalanobis", &ingenuityml::covariance::MinCovDet::mahalanobis)
         .def("score_samples", &ingenuityml::covariance::MinCovDet::score_samples)
@@ -3059,9 +3706,10 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::covariance::MinCovDet::is_fitted);
 
     py::class_<ingenuityml::covariance::EllipticEnvelope, ingenuityml::Estimator>(covariance_module, "EllipticEnvelope")
-        .def(py::init<double, double, int, double, int>(),
+        .def(py::init<double, double, int, double, int, bool, bool>(),
              py::arg("contamination") = 0.1, py::arg("support_fraction") = 0.75,
-             py::arg("max_iter") = 100, py::arg("tol") = 1e-3, py::arg("random_state") = -1)
+             py::arg("max_iter") = 100, py::arg("tol") = 1e-3, py::arg("random_state") = -1,
+             py::arg("assume_centered") = false, py::arg("store_precision") = true)
         .def("fit", envelope_fit, py::arg("X"), py::arg("y") = py::none())
         .def("predict", &ingenuityml::covariance::EllipticEnvelope::predict)
         .def("decision_function", &ingenuityml::covariance::EllipticEnvelope::decision_function)
@@ -3087,9 +3735,18 @@ PYBIND11_MODULE(ingenuityml, m) {
         return self;
     };
     py::class_<ingenuityml::covariance::GraphicalLasso, ingenuityml::Estimator>(covariance_module, "GraphicalLasso")
-        .def(py::init<double, double, double, int, bool>(),
+        .def(py::init([](double alpha, double tol, double enet_tol, int max_iter, bool assume_centered,
+                         const std::string& mode, py::object covariance, double eps) {
+                 std::string covariance_input;
+                 if (!covariance.is_none()) {
+                     covariance_input = covariance.cast<std::string>();
+                 }
+                 return ingenuityml::covariance::GraphicalLasso(alpha, tol, enet_tol, max_iter, assume_centered, mode,
+                                                                covariance_input, eps);
+             }),
              py::arg("alpha") = 0.01, py::arg("tol") = 1e-4, py::arg("enet_tol") = 1e-4,
-             py::arg("max_iter") = 100, py::arg("assume_centered") = false)
+             py::arg("max_iter") = 100, py::arg("assume_centered") = false, py::arg("mode") = "cd",
+             py::arg("covariance") = py::none(), py::arg("eps") = 2.2204460492503131e-16)
         .def("fit", glasso_fit, py::arg("X"), py::arg("y") = py::none())
         .def("covariance", &ingenuityml::covariance::GraphicalLasso::covariance)
         .def("precision", &ingenuityml::covariance::GraphicalLasso::precision)
@@ -3164,12 +3821,12 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("load", &ingenuityml::svm::LinearSVC::load);
 
     py::class_<ingenuityml::svm::SVR, ingenuityml::Estimator, ingenuityml::Regressor>(svm_module, "SVR")
-        .def(py::init<double,double,int,double,int,const std::string&,double,double,double,double>(),
+        .def(py::init<double,double,int,double,int,const std::string&,double,double,double,double,bool,double>(),
              py::arg("C")=1.0, py::arg("epsilon")=0.1, py::arg("max_iter")=1000,
              py::arg("lr")=0.01, py::arg("random_state")=-1,
              py::arg("kernel")="linear", py::arg("gamma")=0.0, py::arg("degree")=3.0, py::arg("coef0")=0.0,
-             py::arg("tol")=1e-3)
-        .def("fit", &ingenuityml::svm::SVR::fit)
+             py::arg("tol")=1e-3, py::arg("shrinking")=true, py::arg("cache_size")=200.0)
+        .def("fit", &fit_with_sample_weight<ingenuityml::svm::SVR>, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::svm::SVR::predict)
         .def("get_params", &ingenuityml::svm::SVR::get_params)
         .def("set_params", &ingenuityml::svm::SVR::set_params)
@@ -3183,7 +3840,14 @@ PYBIND11_MODULE(ingenuityml, m) {
              py::arg("lr")=0.01, py::arg("random_state")=-1, py::arg("tol")=1e-4,
              py::arg("fit_intercept")=true, py::arg("loss")="epsilon_insensitive",
              py::arg("dual")="auto", py::arg("intercept_scaling")=1.0)
-        .def("fit", &ingenuityml::svm::LinearSVR::fit)
+        .def("fit", [](ingenuityml::svm::LinearSVR& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, py::object sample_weight) -> ingenuityml::svm::LinearSVR& {
+                 if (sample_weight.is_none()) {
+                     self.fit(X, y);
+                 } else {
+                     self.fit(X, y, sample_weight.cast<ingenuityml::VectorXd>());
+                 }
+                 return self;
+             }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none())
         .def("predict", &ingenuityml::svm::LinearSVR::predict)
         .def("get_params", &ingenuityml::svm::LinearSVR::get_params)
         .def("set_params", &ingenuityml::svm::LinearSVR::set_params)
@@ -3192,14 +3856,39 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("intercept", &ingenuityml::svm::LinearSVR::intercept);
 
     py::class_<ingenuityml::svm::NuSVC, ingenuityml::Estimator, ingenuityml::Classifier>(svm_module, "NuSVC")
-        .def(py::init<double,int,double,int,const std::string&,double,double,double,double,bool>(),
+        .def(py::init([](double nu, int max_iter, double lr, int random_state, const std::string& kernel, double gamma,
+                         double degree, double coef0, double tol, bool probability, bool shrinking, double cache_size,
+                         py::object class_weight, const std::string& decision_function_shape, bool break_ties) {
+                 std::string mode = "none";
+                 std::vector<int> labels;
+                 std::vector<double> values;
+                 if (class_weight.is_none()) {
+                     mode = "none";
+                 } else if (py::isinstance<py::str>(class_weight)) {
+                     mode = class_weight.cast<std::string>();
+                 } else if (py::isinstance<py::dict>(class_weight)) {
+                     mode = "dict";
+                     for (const auto& item : class_weight.cast<py::dict>()) {
+                         labels.push_back(item.first.cast<int>());
+                         values.push_back(item.second.cast<double>());
+                     }
+                 } else {
+                     throw std::invalid_argument("class_weight must be None, 'balanced', or a dict");
+                 }
+                 return ingenuityml::svm::NuSVC(nu, max_iter, lr, random_state, kernel, gamma, degree, coef0, tol,
+                                                probability, shrinking, cache_size, mode, labels, values,
+                                                decision_function_shape, break_ties);
+             }),
              py::arg("nu")=0.5, py::arg("max_iter")=1000,
              py::arg("lr")=0.01, py::arg("random_state")=-1,
              py::arg("kernel")="rbf", py::arg("gamma")=0.0, py::arg("degree")=3.0,
-             py::arg("coef0")=0.0, py::arg("tol")=1e-3, py::arg("probability")=false)
-        .def("fit", &ingenuityml::svm::NuSVC::fit)
+             py::arg("coef0")=0.0, py::arg("tol")=1e-3, py::arg("probability")=false,
+             py::arg("shrinking")=true, py::arg("cache_size")=200.0, py::arg("class_weight")=py::none(),
+             py::arg("decision_function_shape")="ovr", py::arg("break_ties")=false)
+        .def("fit", &fit_with_sample_weight<ingenuityml::svm::NuSVC>, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::svm::NuSVC::predict_classes)
         .def("predict_proba", &ingenuityml::svm::NuSVC::predict_proba)
+        .def("predict_log_proba", &ingenuityml::svm::NuSVC::predict_log_proba)
         .def("decision_function", &ingenuityml::svm::NuSVC::decision_function)
         .def("get_params", &ingenuityml::svm::NuSVC::get_params)
         .def("set_params", &ingenuityml::svm::NuSVC::set_params)
@@ -3207,12 +3896,12 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("classes", &ingenuityml::svm::NuSVC::classes);
 
     py::class_<ingenuityml::svm::NuSVR, ingenuityml::Estimator, ingenuityml::Regressor>(svm_module, "NuSVR")
-        .def(py::init<double,double,int,double,int,const std::string&,double,double,double,double>(),
+        .def(py::init<double,double,int,double,int,const std::string&,double,double,double,double,bool,double>(),
              py::arg("nu")=0.5, py::arg("C")=1.0, py::arg("max_iter")=1000,
              py::arg("lr")=0.01, py::arg("random_state")=-1,
              py::arg("kernel")="linear", py::arg("gamma")=0.0, py::arg("degree")=3.0,
-             py::arg("coef0")=0.0, py::arg("tol")=1e-3)
-        .def("fit", &ingenuityml::svm::NuSVR::fit)
+             py::arg("coef0")=0.0, py::arg("tol")=1e-3, py::arg("shrinking")=true, py::arg("cache_size")=200.0)
+        .def("fit", &fit_with_sample_weight<ingenuityml::svm::NuSVR>, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::svm::NuSVR::predict)
         .def("get_params", &ingenuityml::svm::NuSVR::get_params)
         .def("set_params", &ingenuityml::svm::NuSVR::set_params)
@@ -3221,11 +3910,12 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("intercept", &ingenuityml::svm::NuSVR::intercept);
 
     py::class_<ingenuityml::svm::OneClassSVM, ingenuityml::Estimator>(svm_module, "OneClassSVM")
-        .def(py::init<double,double,const std::string&,int,double,int,double>(),
+        .def(py::init<double,double,const std::string&,int,double,int,double,double,double,bool,double>(),
              py::arg("nu")=0.5, py::arg("gamma")=0.0, py::arg("kernel")="rbf",
              py::arg("max_iter")=1000, py::arg("lr")=0.01, py::arg("random_state")=-1,
-             py::arg("tol")=1e-3)
-        .def("fit", &ingenuityml::svm::OneClassSVM::fit, py::arg("X"), py::arg("y")=ingenuityml::VectorXd())
+             py::arg("tol")=1e-3, py::arg("degree")=3.0, py::arg("coef0")=0.0,
+             py::arg("shrinking")=true, py::arg("cache_size")=200.0)
+        .def("fit", &fit_with_sample_weight<ingenuityml::svm::OneClassSVM>, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::svm::OneClassSVM::predict)
         .def("decision_function", &ingenuityml::svm::OneClassSVM::decision_function)
         .def("score_samples", &ingenuityml::svm::OneClassSVM::score_samples)
@@ -3235,14 +3925,39 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("get_threshold", &ingenuityml::svm::OneClassSVM::get_threshold);
 
     py::class_<ingenuityml::svm::SVC, ingenuityml::Estimator, ingenuityml::Classifier>(svm_module, "SVC")
-        .def(py::init<const std::string&, double, int, double, int, double, double, double, double, bool>(),
+        .def(py::init([](const std::string& kernel, double C, int max_iter, double lr, int random_state, double gamma,
+                         double degree, double coef0, double tol, bool probability, bool shrinking, double cache_size,
+                         py::object class_weight, const std::string& decision_function_shape, bool break_ties) {
+                 std::string mode = "none";
+                 std::vector<int> labels;
+                 std::vector<double> values;
+                 if (class_weight.is_none()) {
+                     mode = "none";
+                 } else if (py::isinstance<py::str>(class_weight)) {
+                     mode = class_weight.cast<std::string>();
+                 } else if (py::isinstance<py::dict>(class_weight)) {
+                     mode = "dict";
+                     for (const auto& item : class_weight.cast<py::dict>()) {
+                         labels.push_back(item.first.cast<int>());
+                         values.push_back(item.second.cast<double>());
+                     }
+                 } else {
+                     throw std::invalid_argument("class_weight must be None, 'balanced', or a dict");
+                 }
+                 return ingenuityml::svm::SVC(kernel, C, max_iter, lr, random_state, gamma, degree, coef0, tol,
+                                              probability, shrinking, cache_size, mode, labels, values,
+                                              decision_function_shape, break_ties);
+             }),
              py::arg("kernel") = "rbf", py::arg("C") = 1.0, py::arg("max_iter") = 1000,
              py::arg("lr") = 0.01, py::arg("random_state") = -1,
              py::arg("gamma") = 0.0, py::arg("degree") = 3.0, py::arg("coef0") = 0.0,
-             py::arg("tol") = 1e-3, py::arg("probability") = false)
-        .def("fit", &ingenuityml::svm::SVC::fit)
+             py::arg("tol") = 1e-3, py::arg("probability") = false, py::arg("shrinking") = true,
+             py::arg("cache_size") = 200.0, py::arg("class_weight") = py::none(),
+             py::arg("decision_function_shape") = "ovr", py::arg("break_ties") = false)
+        .def("fit", &fit_with_sample_weight<ingenuityml::svm::SVC>, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::svm::SVC::predict_classes)
         .def("predict_proba", &ingenuityml::svm::SVC::predict_proba)
+        .def("predict_log_proba", &ingenuityml::svm::SVC::predict_log_proba)
         .def("decision_function", &ingenuityml::svm::SVC::decision_function)
         .def("get_params", &ingenuityml::svm::SVC::get_params)
         .def("set_params", &ingenuityml::svm::SVC::set_params)
@@ -3252,10 +3967,22 @@ PYBIND11_MODULE(ingenuityml, m) {
     // RandomForest
     py::module_ rf_module = m.def_submodule("ensemble", "Ensemble methods");
     py::class_<ingenuityml::ensemble::RandomForestClassifier, ingenuityml::Estimator, ingenuityml::Classifier>(rf_module, "RandomForestClassifier")
-        .def(py::init<int,int,int,int>(), py::arg("n_estimators")=100, py::arg("max_depth")=-1, py::arg("max_features")=-1, py::arg("random_state")=-1)
-        .def("fit", &ingenuityml::ensemble::RandomForestClassifier::fit)
+        .def(py::init<int, int, int, int, const std::string&, int, int, double, int, double, bool, bool, bool, const std::string&,
+                      const std::vector<int>&, const std::vector<double>&, double, double, const std::vector<int>&>(),
+             py::arg("n_estimators")=100, py::arg("max_depth")=-1, py::arg("max_features")=-1, py::arg("random_state")=-1,
+             py::arg("criterion")="gini", py::arg("min_samples_split")=2, py::arg("min_samples_leaf")=1,
+             py::arg("min_weight_fraction_leaf")=0.0, py::arg("max_leaf_nodes")=-1, py::arg("min_impurity_decrease")=0.0,
+             py::arg("bootstrap")=true, py::arg("oob_score")=false, py::arg("warm_start")=false,
+             py::arg("class_weight")="none", py::arg("class_weight_labels")=std::vector<int>{},
+             py::arg("class_weight_values")=std::vector<double>{}, py::arg("ccp_alpha")=0.0,
+             py::arg("max_samples")=-1.0, py::arg("monotonic_cst")=std::vector<int>{})
+        .def("fit", [](ingenuityml::ensemble::RandomForestClassifier& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, py::object sample_weight) -> ingenuityml::Estimator& {
+            if (sample_weight.is_none()) return self.fit(X, y);
+            return self.fit(X, y, sample_weight.cast<ingenuityml::VectorXd>());
+        }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::ensemble::RandomForestClassifier::predict_classes)
         .def("predict_proba", &ingenuityml::ensemble::RandomForestClassifier::predict_proba)
+        .def("predict_log_proba", &ingenuityml::ensemble::RandomForestClassifier::predict_log_proba)
         .def("decision_function", &ingenuityml::ensemble::RandomForestClassifier::decision_function)
         .def("get_params", &ingenuityml::ensemble::RandomForestClassifier::get_params)
         .def("set_params", &ingenuityml::ensemble::RandomForestClassifier::set_params)
@@ -3264,8 +3991,16 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("load", &ingenuityml::ensemble::RandomForestClassifier::load);
 
     py::class_<ingenuityml::ensemble::RandomForestRegressor, ingenuityml::Estimator, ingenuityml::Regressor>(rf_module, "RandomForestRegressor")
-        .def(py::init<int,int,int,int>(), py::arg("n_estimators")=100, py::arg("max_depth")=-1, py::arg("max_features")=-1, py::arg("random_state")=-1)
-        .def("fit", &ingenuityml::ensemble::RandomForestRegressor::fit)
+        .def(py::init<int, int, int, int, const std::string&, int, int, double, int, double, bool, bool, bool, double, double, const std::vector<int>&>(),
+             py::arg("n_estimators")=100, py::arg("max_depth")=-1, py::arg("max_features")=-1, py::arg("random_state")=-1,
+             py::arg("criterion")="mse", py::arg("min_samples_split")=2, py::arg("min_samples_leaf")=1,
+             py::arg("min_weight_fraction_leaf")=0.0, py::arg("max_leaf_nodes")=-1, py::arg("min_impurity_decrease")=0.0,
+             py::arg("bootstrap")=true, py::arg("oob_score")=false, py::arg("warm_start")=false,
+             py::arg("ccp_alpha")=0.0, py::arg("max_samples")=-1.0, py::arg("monotonic_cst")=std::vector<int>{})
+        .def("fit", [](ingenuityml::ensemble::RandomForestRegressor& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, py::object sample_weight) -> ingenuityml::Estimator& {
+            if (sample_weight.is_none()) return self.fit(X, y);
+            return self.fit(X, y, sample_weight.cast<ingenuityml::VectorXd>());
+        }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::ensemble::RandomForestRegressor::predict)
         .def("get_params", &ingenuityml::ensemble::RandomForestRegressor::get_params)
         .def("set_params", &ingenuityml::ensemble::RandomForestRegressor::set_params)
@@ -3274,11 +4009,20 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("load", &ingenuityml::ensemble::RandomForestRegressor::load);
 
     py::class_<ingenuityml::ensemble::ExtraTreesClassifier, ingenuityml::Estimator, ingenuityml::Classifier>(rf_module, "ExtraTreesClassifier")
-        .def(py::init<int,int,int,int,int,bool,int>(),
+        .def(py::init<int, int, int, int, int, bool, int, const std::string&, double, int, double, const std::string&,
+                      const std::vector<int>&, const std::vector<double>&, double, const std::vector<int>&, bool, bool, double>(),
              py::arg("n_estimators")=100, py::arg("max_depth")=-1, py::arg("min_samples_split")=2,
              py::arg("min_samples_leaf")=1, py::arg("max_features")=-1,
-             py::arg("bootstrap")=false, py::arg("random_state")=-1)
-        .def("fit", &ingenuityml::ensemble::ExtraTreesClassifier::fit)
+             py::arg("bootstrap")=false, py::arg("random_state")=-1, py::arg("criterion")="gini",
+             py::arg("min_weight_fraction_leaf")=0.0, py::arg("max_leaf_nodes")=-1,
+             py::arg("min_impurity_decrease")=0.0, py::arg("class_weight")="none",
+             py::arg("class_weight_labels")=std::vector<int>{}, py::arg("class_weight_values")=std::vector<double>{},
+             py::arg("ccp_alpha")=0.0, py::arg("monotonic_cst")=std::vector<int>{},
+             py::arg("oob_score")=false, py::arg("warm_start")=false, py::arg("max_samples")=-1.0)
+        .def("fit", [](ingenuityml::ensemble::ExtraTreesClassifier& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, py::object sample_weight) -> ingenuityml::Estimator& {
+            if (sample_weight.is_none()) return self.fit(X, y);
+            return self.fit(X, y, sample_weight.cast<ingenuityml::VectorXd>());
+        }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::ensemble::ExtraTreesClassifier::predict_classes)
         .def("predict_proba", &ingenuityml::ensemble::ExtraTreesClassifier::predict_proba)
         .def("decision_function", &ingenuityml::ensemble::ExtraTreesClassifier::decision_function)
@@ -3287,21 +4031,30 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::ensemble::ExtraTreesClassifier::is_fitted);
 
     py::class_<ingenuityml::ensemble::ExtraTreesRegressor, ingenuityml::Estimator, ingenuityml::Regressor>(rf_module, "ExtraTreesRegressor")
-        .def(py::init<int,int,int,int,int,bool,int>(),
+        .def(py::init<int, int, int, int, int, bool, int, const std::string&, double, int, double, double, const std::vector<int>&, bool, bool, double>(),
              py::arg("n_estimators")=100, py::arg("max_depth")=-1, py::arg("min_samples_split")=2,
              py::arg("min_samples_leaf")=1, py::arg("max_features")=-1,
-             py::arg("bootstrap")=false, py::arg("random_state")=-1)
-        .def("fit", &ingenuityml::ensemble::ExtraTreesRegressor::fit)
+             py::arg("bootstrap")=false, py::arg("random_state")=-1, py::arg("criterion")="mse",
+             py::arg("min_weight_fraction_leaf")=0.0, py::arg("max_leaf_nodes")=-1,
+             py::arg("min_impurity_decrease")=0.0, py::arg("ccp_alpha")=0.0,
+             py::arg("monotonic_cst")=std::vector<int>{}, py::arg("oob_score")=false,
+             py::arg("warm_start")=false, py::arg("max_samples")=-1.0)
+        .def("fit", [](ingenuityml::ensemble::ExtraTreesRegressor& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, py::object sample_weight) -> ingenuityml::Estimator& {
+            if (sample_weight.is_none()) return self.fit(X, y);
+            return self.fit(X, y, sample_weight.cast<ingenuityml::VectorXd>());
+        }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::ensemble::ExtraTreesRegressor::predict)
         .def("get_params", &ingenuityml::ensemble::ExtraTreesRegressor::get_params)
         .def("set_params", &ingenuityml::ensemble::ExtraTreesRegressor::set_params)
         .def("is_fitted", &ingenuityml::ensemble::ExtraTreesRegressor::is_fitted);
 
     py::class_<ingenuityml::ensemble::RandomTreesEmbedding, ingenuityml::Estimator, ingenuityml::Transformer>(rf_module, "RandomTreesEmbedding")
-        .def(py::init<int,int,int,int,int,bool,int>(),
+        .def(py::init<int, int, int, int, int, bool, int, double, int, double, bool, bool>(),
              py::arg("n_estimators")=100, py::arg("max_depth")=5, py::arg("min_samples_split")=2,
              py::arg("min_samples_leaf")=1, py::arg("max_features")=1,
-             py::arg("bootstrap")=false, py::arg("random_state")=-1)
+             py::arg("bootstrap")=false, py::arg("random_state")=-1,
+             py::arg("min_weight_fraction_leaf")=0.0, py::arg("max_leaf_nodes")=-1,
+             py::arg("min_impurity_decrease")=0.0, py::arg("warm_start")=false, py::arg("sparse_output")=true)
         .def("fit", &ingenuityml::ensemble::RandomTreesEmbedding::fit)
         .def("transform", &ingenuityml::ensemble::RandomTreesEmbedding::transform)
         .def("inverse_transform", &ingenuityml::ensemble::RandomTreesEmbedding::inverse_transform)
@@ -3311,10 +4064,21 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::ensemble::RandomTreesEmbedding::is_fitted);
 
     py::class_<ingenuityml::ensemble::DummyClassifier, ingenuityml::Estimator, ingenuityml::Classifier>(rf_module, "DummyClassifier")
-        .def(py::init<const std::string&>(), py::arg("strategy") = "most_frequent")
-        .def("fit", &ingenuityml::ensemble::DummyClassifier::fit)
+        .def(py::init([](const std::string& strategy, int random_state, py::object constant) {
+                 const bool has_constant = !constant.is_none();
+                 const double value = has_constant ? constant.cast<double>() : 0.0;
+                 return ingenuityml::ensemble::DummyClassifier(strategy, random_state, has_constant, value);
+             }),
+             py::arg("strategy") = "prior", py::arg("random_state") = -1, py::arg("constant") = py::none())
+        .def("fit", [](ingenuityml::ensemble::DummyClassifier& self, const ingenuityml::MatrixXd& X,
+                       const ingenuityml::VectorXd& y, py::object sample_weight) -> ingenuityml::ensemble::DummyClassifier& {
+                 if (sample_weight.is_none()) self.fit(X, y);
+                 else self.fit(X, y, sample_weight.cast<ingenuityml::VectorXd>());
+                 return self;
+             }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none())
         .def("predict", &ingenuityml::ensemble::DummyClassifier::predict_classes)
         .def("predict_proba", &ingenuityml::ensemble::DummyClassifier::predict_proba)
+        .def("predict_log_proba", &ingenuityml::ensemble::DummyClassifier::predict_log_proba)
         .def("decision_function", &ingenuityml::ensemble::DummyClassifier::decision_function)
         .def("get_params", &ingenuityml::ensemble::DummyClassifier::get_params)
         .def("set_params", &ingenuityml::ensemble::DummyClassifier::set_params)
@@ -3327,7 +4091,11 @@ PYBIND11_MODULE(ingenuityml, m) {
     py::class_<ingenuityml::ensemble::DummyRegressor, ingenuityml::Estimator, ingenuityml::Regressor>(rf_module, "DummyRegressor")
         .def(py::init<const std::string&, double, double>(),
              py::arg("strategy") = "mean", py::arg("quantile") = 0.5, py::arg("constant") = 0.0)
-        .def("fit", &ingenuityml::ensemble::DummyRegressor::fit)
+        .def("fit", [](ingenuityml::ensemble::DummyRegressor& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, py::object sample_weight) -> ingenuityml::ensemble::DummyRegressor& {
+                 if (sample_weight.is_none()) self.fit(X, y);
+                 else self.fit(X, y, sample_weight.cast<ingenuityml::VectorXd>());
+                 return self;
+             }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::ensemble::DummyRegressor::predict)
         .def("get_params", &ingenuityml::ensemble::DummyRegressor::get_params)
         .def("set_params", &ingenuityml::ensemble::DummyRegressor::set_params)
@@ -3457,7 +4225,10 @@ PYBIND11_MODULE(ingenuityml, m) {
     py::class_<ingenuityml::ensemble::AdaBoostClassifier, ingenuityml::Estimator, ingenuityml::Classifier>(adaboost_module, "AdaBoostClassifier")
         .def(py::init<int, double, int>(),
              py::arg("n_estimators") = 50, py::arg("learning_rate") = 1.0, py::arg("random_state") = -1)
-        .def("fit", &ingenuityml::ensemble::AdaBoostClassifier::fit)
+        .def("fit", [](ingenuityml::ensemble::AdaBoostClassifier& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, py::object sample_weight) -> ingenuityml::Estimator& {
+            if (sample_weight.is_none()) return self.fit(X, y);
+            return self.fit(X, y, sample_weight.cast<ingenuityml::VectorXd>());
+        }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::ensemble::AdaBoostClassifier::predict_classes)
         .def("predict_proba", &ingenuityml::ensemble::AdaBoostClassifier::predict_proba)
         .def("decision_function", &ingenuityml::ensemble::AdaBoostClassifier::decision_function)
@@ -3473,7 +4244,10 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def(py::init<int, double, std::string, int>(),
              py::arg("n_estimators") = 50, py::arg("learning_rate") = 1.0,
              py::arg("loss") = "linear", py::arg("random_state") = -1)
-        .def("fit", &ingenuityml::ensemble::AdaBoostRegressor::fit)
+        .def("fit", [](ingenuityml::ensemble::AdaBoostRegressor& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, py::object sample_weight) -> ingenuityml::Estimator& {
+            if (sample_weight.is_none()) return self.fit(X, y);
+            return self.fit(X, y, sample_weight.cast<ingenuityml::VectorXd>());
+        }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::ensemble::AdaBoostRegressor::predict)
         .def("get_params", &ingenuityml::ensemble::AdaBoostRegressor::get_params)
         .def("set_params", &ingenuityml::ensemble::AdaBoostRegressor::set_params)
@@ -3655,7 +4429,7 @@ PYBIND11_MODULE(ingenuityml, m) {
     
     py::class_<ingenuityml::pipeline::Pipeline>(pipeline_module, "Pipeline")
         .def(py::init(pipeline_init), py::arg("steps"))
-        .def("fit", &ingenuityml::pipeline::Pipeline::fit, py::arg("X"), py::arg("y"))
+        .def("fit", static_cast<ingenuityml::Estimator& (ingenuityml::pipeline::Pipeline::*)(const ingenuityml::MatrixXd&, const ingenuityml::VectorXd&)>(&ingenuityml::pipeline::Pipeline::fit), py::arg("X"), py::arg("y"))
         .def("transform", &ingenuityml::pipeline::Pipeline::transform, py::arg("X"))
         .def("predict", &ingenuityml::pipeline::Pipeline::predict, py::arg("X"))
         .def("predict_classes", &ingenuityml::pipeline::Pipeline::predict_classes, py::arg("X"))
@@ -3675,13 +4449,23 @@ PYBIND11_MODULE(ingenuityml, m) {
             return ingenuityml::meta::FrozenEstimator(
                 std::shared_ptr<ingenuityml::Estimator>(pointer, [keeper](ingenuityml::Estimator*) {}));
         }), py::arg("estimator"))
-        .def("fit", &ingenuityml::meta::FrozenEstimator::fit)
+        .def("fit", [](ingenuityml::meta::FrozenEstimator& self, py::args args, py::kwargs) -> ingenuityml::Estimator& {
+                 ingenuityml::MatrixXd X;
+                 ingenuityml::VectorXd y;
+                 if (args.size() >= 1 && !args[0].is_none()) {
+                     X = args[0].cast<ingenuityml::MatrixXd>();
+                 }
+                 if (args.size() >= 2 && !args[1].is_none()) {
+                     y = args[1].cast<ingenuityml::VectorXd>();
+                 }
+                 return self.fit(X, y);
+             }, py::return_value_policy::reference)
         .def("predict", &ingenuityml::meta::FrozenEstimator::predict)
         .def("transform", &ingenuityml::meta::FrozenEstimator::transform)
         .def("is_fitted", &ingenuityml::meta::FrozenEstimator::is_fitted);
 
     py::class_<ingenuityml::meta::FixedThresholdClassifier, ingenuityml::Estimator, ingenuityml::Classifier>(model_selection_module, "FixedThresholdClassifier")
-        .def(py::init([](py::object estimator, double threshold, int pos_label) {
+        .def(py::init([](py::object estimator, double threshold, int pos_label, const std::string& response_method) {
             ingenuityml::Classifier* classifier = estimator.cast<ingenuityml::Classifier*>();
             ingenuityml::Estimator* pointer = dynamic_cast<ingenuityml::Estimator*>(classifier);
             if (pointer == nullptr) {
@@ -3690,11 +4474,21 @@ PYBIND11_MODULE(ingenuityml, m) {
             py::object keeper = estimator;
             return ingenuityml::meta::FixedThresholdClassifier(
                 std::shared_ptr<ingenuityml::Estimator>(pointer, [keeper](ingenuityml::Estimator*) {}),
-                threshold, pos_label);
-        }), py::arg("estimator"), py::arg("threshold") = 0.5, py::arg("pos_label") = -1)
-        .def("fit", &ingenuityml::meta::FixedThresholdClassifier::fit)
+                threshold, pos_label, response_method);
+        }), py::arg("estimator"), py::arg("threshold") = 0.5, py::arg("pos_label") = -1,
+           py::arg("response_method") = "auto")
+        .def("fit", [](ingenuityml::meta::FixedThresholdClassifier& self, const ingenuityml::MatrixXd& X,
+                       const ingenuityml::VectorXd& y, py::kwargs fit_params) -> ingenuityml::meta::FixedThresholdClassifier& {
+                 if (fit_params.size() != 0) {
+                     throw std::invalid_argument(
+                         "Passing extra keyword arguments to FixedThresholdClassifier.fit is only supported if enable_metadata_routing=True");
+                 }
+                 self.fit(X, y);
+                 return self;
+             }, py::arg("X"), py::arg("y"), py::return_value_policy::reference)
         .def("predict", &ingenuityml::meta::FixedThresholdClassifier::predict_classes)
         .def("predict_proba", &ingenuityml::meta::FixedThresholdClassifier::predict_proba)
+        .def("predict_log_proba", &ingenuityml::meta::FixedThresholdClassifier::predict_log_proba)
         .def("decision_function", &ingenuityml::meta::FixedThresholdClassifier::decision_function)
         .def("set_params", &ingenuityml::meta::FixedThresholdClassifier::set_params)
         .def("is_fitted", &ingenuityml::meta::FixedThresholdClassifier::is_fitted);
@@ -3720,7 +4514,7 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::meta::TunedThresholdClassifierCV::is_fitted);
     
     // Helper lambda to create FeatureUnion from Python list of (name, transformer) tuples
-    auto featureunion_init = [](py::list transformers_py) {
+    auto featureunion_init = [](py::list transformers_py, py::object transformer_weights, bool verbose_feature_names_out) {
         std::vector<std::pair<std::string, std::shared_ptr<ingenuityml::Transformer>>> transformers;
         for (auto item : transformers_py) {
             py::tuple transformer_tuple = py::cast<py::tuple>(item);
@@ -3729,30 +4523,62 @@ PYBIND11_MODULE(ingenuityml, m) {
             }
             std::string name = py::cast<std::string>(transformer_tuple[0]);
             py::object transformer_obj = transformer_tuple[1];
-            // Extract raw pointer and wrap in shared_ptr with no-op deleter (Python manages lifetime)
             ingenuityml::Transformer* transformer_ptr = transformer_obj.cast<ingenuityml::Transformer*>();
-            std::shared_ptr<ingenuityml::Transformer> transformer(transformer_ptr, [](ingenuityml::Transformer*) {});
+            py::object keeper = transformer_obj;
+            std::shared_ptr<ingenuityml::Transformer> transformer(transformer_ptr, [keeper](ingenuityml::Transformer*) {});
             transformers.push_back({name, transformer});
         }
-        return new ingenuityml::pipeline::FeatureUnion(transformers);
+        std::unordered_map<std::string, double> weights;
+        if (!transformer_weights.is_none()) {
+            py::dict weight_dict = transformer_weights.cast<py::dict>();
+            for (auto item : weight_dict) {
+                weights[item.first.cast<std::string>()] = item.second.cast<double>();
+            }
+        }
+        return new ingenuityml::pipeline::FeatureUnion(transformers, weights, false, verbose_feature_names_out);
     };
     
     py::class_<ingenuityml::pipeline::FeatureUnion>(pipeline_module, "FeatureUnion")
-        .def(py::init(featureunion_init), py::arg("transformers"))
-        .def("fit", &ingenuityml::pipeline::FeatureUnion::fit, py::arg("X"), py::arg("y"))
+        .def(py::init(featureunion_init), py::arg("transformer_list"), py::arg("transformer_weights") = py::none(),
+             py::arg("verbose_feature_names_out") = true)
+        .def("fit", [](ingenuityml::pipeline::FeatureUnion& self, const ingenuityml::MatrixXd& X,
+                       const ingenuityml::VectorXd& y, py::kwargs fit_params) -> ingenuityml::pipeline::FeatureUnion& {
+                 if (fit_params.size() == 0) {
+                     self.fit(X, y);
+                     return self;
+                 }
+                 if (fit_params.size() == 1 && fit_params.contains("sample_weight")) {
+                     self.fit(X, y, fit_params["sample_weight"].cast<ingenuityml::VectorXd>());
+                     return self;
+                 }
+                 throw std::invalid_argument("FeatureUnion fit_params could not be routed");
+             }, py::arg("X"), py::arg("y"), py::return_value_policy::reference)
         .def("transform", &ingenuityml::pipeline::FeatureUnion::transform, py::arg("X"))
-        .def("fit_transform", &ingenuityml::pipeline::FeatureUnion::fit_transform, py::arg("X"), py::arg("y"))
+        .def("fit_transform", [](ingenuityml::pipeline::FeatureUnion& self, const ingenuityml::MatrixXd& X,
+                                 const ingenuityml::VectorXd& y, py::kwargs fit_params) {
+                 if (fit_params.size() == 0) {
+                     self.fit(X, y);
+                 } else if (fit_params.size() == 1 && fit_params.contains("sample_weight")) {
+                     self.fit(X, y, fit_params["sample_weight"].cast<ingenuityml::VectorXd>());
+                 } else {
+                     throw std::invalid_argument("FeatureUnion fit_params could not be routed");
+                 }
+                 return self.transform(X);
+             }, py::arg("X"), py::arg("y"))
         .def("get_params", &ingenuityml::pipeline::FeatureUnion::get_params)
         .def("set_params", &ingenuityml::pipeline::FeatureUnion::set_params)
         .def("is_fitted", &ingenuityml::pipeline::FeatureUnion::is_fitted)
         .def("get_transformer", &ingenuityml::pipeline::FeatureUnion::get_transformer, py::arg("name"))
-        .def("get_transformer_names", &ingenuityml::pipeline::FeatureUnion::get_transformer_names);
+        .def("get_transformer_names", &ingenuityml::pipeline::FeatureUnion::get_transformer_names)
+        .def("get_feature_names_out", &ingenuityml::pipeline::FeatureUnion::get_feature_names_out,
+             py::arg("input_features") = std::vector<std::string>{});
     
     // Compose module
     py::module_ compose_module = m.def_submodule("compose", "Composition utilities");
     
     // Helper lambda to create ColumnTransformer from Python list
-    auto columntransformer_init = [](py::list transformers_py, const std::string& remainder = "drop", double sparse_threshold = 0.3) {
+    auto columntransformer_init = [](py::list transformers_py, const std::string& remainder, double sparse_threshold,
+                                     py::object transformer_weights, bool verbose_feature_names_out) {
         std::vector<std::tuple<std::string, std::shared_ptr<ingenuityml::Transformer>, std::vector<int>>> transformers;
         for (auto item : transformers_py) {
             py::tuple transformer_tuple = py::cast<py::tuple>(item);
@@ -3762,7 +4588,8 @@ PYBIND11_MODULE(ingenuityml, m) {
             std::string name = py::cast<std::string>(transformer_tuple[0]);
             py::object transformer_obj = transformer_tuple[1];
             ingenuityml::Transformer* transformer_ptr = transformer_obj.cast<ingenuityml::Transformer*>();
-            std::shared_ptr<ingenuityml::Transformer> transformer(transformer_ptr, [](ingenuityml::Transformer*) {});
+            py::object keeper = transformer_obj;
+            std::shared_ptr<ingenuityml::Transformer> transformer(transformer_ptr, [keeper](ingenuityml::Transformer*) {});
             py::list columns_py = py::cast<py::list>(transformer_tuple[2]);
             std::vector<int> column_indices;
             for (auto col : columns_py) {
@@ -3770,37 +4597,96 @@ PYBIND11_MODULE(ingenuityml, m) {
             }
             transformers.push_back(std::make_tuple(name, transformer, column_indices));
         }
-        return new ingenuityml::compose::ColumnTransformer(transformers, remainder, sparse_threshold);
+        std::unordered_map<std::string, double> weights;
+        if (!transformer_weights.is_none()) {
+            py::dict weight_dict = transformer_weights.cast<py::dict>();
+            for (auto item : weight_dict) {
+                weights[item.first.cast<std::string>()] = item.second.cast<double>();
+            }
+        }
+        return new ingenuityml::compose::ColumnTransformer(transformers, remainder, sparse_threshold, weights, verbose_feature_names_out);
     };
     
     py::class_<ingenuityml::compose::ColumnTransformer>(compose_module, "ColumnTransformer")
-        .def(py::init(columntransformer_init), 
-             py::arg("transformers"), py::arg("remainder") = "drop", py::arg("sparse_threshold") = 0.3)
-        .def("fit", &ingenuityml::compose::ColumnTransformer::fit, py::arg("X"), py::arg("y"))
+        .def(py::init(columntransformer_init),
+             py::arg("transformers"), py::arg("remainder") = "drop", py::arg("sparse_threshold") = 0.3,
+             py::arg("transformer_weights") = py::none(), py::arg("verbose_feature_names_out") = true)
+        .def("fit", [](ingenuityml::compose::ColumnTransformer& self, const ingenuityml::MatrixXd& X,
+                       const ingenuityml::VectorXd& y, py::kwargs fit_params) -> ingenuityml::compose::ColumnTransformer& {
+                 if (fit_params.size() != 0) {
+                     throw std::invalid_argument(
+                         "Passing extra keyword arguments to ColumnTransformer.fit is only supported if enable_metadata_routing=True");
+                 }
+                 self.fit(X, y);
+                 return self;
+             }, py::arg("X"), py::arg("y"), py::return_value_policy::reference)
         .def("transform", &ingenuityml::compose::ColumnTransformer::transform, py::arg("X"))
-        .def("fit_transform", &ingenuityml::compose::ColumnTransformer::fit_transform, py::arg("X"), py::arg("y"))
+        .def("fit_transform", [](ingenuityml::compose::ColumnTransformer& self, const ingenuityml::MatrixXd& X,
+                                 const ingenuityml::VectorXd& y, py::kwargs fit_params) {
+                 if (fit_params.size() != 0) {
+                     throw std::invalid_argument(
+                         "Passing extra keyword arguments to ColumnTransformer.fit_transform is only supported if enable_metadata_routing=True");
+                 }
+                 self.fit(X, y);
+                 return self.transform(X);
+             }, py::arg("X"), py::arg("y"))
         .def("get_params", &ingenuityml::compose::ColumnTransformer::get_params)
         .def("set_params", &ingenuityml::compose::ColumnTransformer::set_params)
         .def("is_fitted", &ingenuityml::compose::ColumnTransformer::is_fitted)
         .def("get_transformer", &ingenuityml::compose::ColumnTransformer::get_transformer, py::arg("name"))
-        .def("get_transformer_names", &ingenuityml::compose::ColumnTransformer::get_transformer_names);
+        .def("get_transformer_names", &ingenuityml::compose::ColumnTransformer::get_transformer_names)
+        .def("get_feature_names_out", &ingenuityml::compose::ColumnTransformer::get_feature_names_out,
+             py::arg("input_features") = std::vector<std::string>{});
     
     // Helper lambda to create TransformedTargetRegressor
-    auto transformedtargetregressor_init = [](py::object regressor_py, py::object transformer_py = py::none()) {
+    auto transformedtargetregressor_init = [](py::object regressor_py, py::object transformer_py, py::object func,
+                                              py::object inverse_func, bool check_inverse) {
         ingenuityml::Regressor* regressor_ptr = regressor_py.cast<ingenuityml::Regressor*>();
-        std::shared_ptr<ingenuityml::Regressor> regressor(regressor_ptr, [](ingenuityml::Regressor*) {});
+        py::object regressor_keeper = regressor_py;
+        std::shared_ptr<ingenuityml::Regressor> regressor(regressor_ptr, [regressor_keeper](ingenuityml::Regressor*) {});
         std::shared_ptr<ingenuityml::Transformer> transformer = nullptr;
         if (!transformer_py.is_none()) {
             ingenuityml::Transformer* transformer_ptr = transformer_py.cast<ingenuityml::Transformer*>();
-            transformer = std::shared_ptr<ingenuityml::Transformer>(transformer_ptr, [](ingenuityml::Transformer*) {});
+            py::object transformer_keeper = transformer_py;
+            transformer = std::shared_ptr<ingenuityml::Transformer>(transformer_ptr, [transformer_keeper](ingenuityml::Transformer*) {});
         }
-        return new ingenuityml::compose::TransformedTargetRegressor(regressor, transformer);
+        std::function<ingenuityml::VectorXd(const ingenuityml::VectorXd&)> func_fn;
+        std::function<ingenuityml::VectorXd(const ingenuityml::VectorXd&)> inverse_fn;
+        auto apply_vector = [](const py::object& function, const ingenuityml::VectorXd& values) {
+            py::gil_scoped_acquire gil;
+            py::object result = function(py::cast(values));
+            py::array_t<double> array = result.cast<py::array_t<double>>();
+            auto view = array.unchecked<1>();
+            ingenuityml::VectorXd output(view.shape(0));
+            for (py::ssize_t index = 0; index < view.shape(0); ++index) {
+                output(static_cast<Eigen::Index>(index)) = view(index);
+            }
+            return output;
+        };
+        if (!func.is_none()) {
+            func_fn = [func, apply_vector](const ingenuityml::VectorXd& values) { return apply_vector(func, values); };
+        }
+        if (!inverse_func.is_none()) {
+            inverse_fn = [inverse_func, apply_vector](const ingenuityml::VectorXd& values) {
+                return apply_vector(inverse_func, values);
+            };
+        }
+        return new ingenuityml::compose::TransformedTargetRegressor(regressor, transformer, func_fn, inverse_fn, check_inverse);
     };
     
     py::class_<ingenuityml::compose::TransformedTargetRegressor>(compose_module, "TransformedTargetRegressor")
-        .def(py::init(transformedtargetregressor_init), 
-             py::arg("regressor"), py::arg("transformer") = py::none())
-        .def("fit", &ingenuityml::compose::TransformedTargetRegressor::fit, py::arg("X"), py::arg("y"))
+        .def(py::init(transformedtargetregressor_init),
+             py::arg("regressor"), py::arg("transformer") = py::none(), py::arg("func") = py::none(),
+             py::arg("inverse_func") = py::none(), py::arg("check_inverse") = true)
+        .def("fit", [](ingenuityml::compose::TransformedTargetRegressor& self, const ingenuityml::MatrixXd& X,
+                       const ingenuityml::VectorXd& y, py::object sample_weight) -> ingenuityml::compose::TransformedTargetRegressor& {
+                 if (sample_weight.is_none()) {
+                     self.fit(X, y);
+                 } else {
+                     self.fit(X, y, sample_weight.cast<ingenuityml::VectorXd>());
+                 }
+                 return self;
+             }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::compose::TransformedTargetRegressor::predict, py::arg("X"))
         .def("get_params", &ingenuityml::compose::TransformedTargetRegressor::get_params)
         .def("set_params", &ingenuityml::compose::TransformedTargetRegressor::set_params)
@@ -3953,9 +4839,22 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("get_support", &ingenuityml::feature_selection::RFECV::get_support);
 
     py::class_<ingenuityml::feature_selection::SequentialFeatureSelector, ingenuityml::Estimator, ingenuityml::Transformer>(feature_selection_module, "SequentialFeatureSelector")
-        .def(py::init<ingenuityml::Estimator&, ingenuityml::model_selection::BaseCrossValidator&, int, std::string, std::string>(),
-             py::arg("estimator"), py::arg("cv"), py::arg("n_features_to_select") = -1,
-             py::arg("direction") = "forward", py::arg("scoring") = "accuracy")
+        .def(py::init([](ingenuityml::Estimator& estimator, ingenuityml::model_selection::BaseCrossValidator& cv,
+                         py::object n_features_to_select, const std::string& direction, const std::string& scoring,
+                         py::object tol) {
+                 int count = -1;
+                 if (!n_features_to_select.is_none()) {
+                     if (!(py::isinstance<py::str>(n_features_to_select) &&
+                           n_features_to_select.cast<std::string>() == "auto")) {
+                         count = n_features_to_select.cast<int>();
+                     }
+                 }
+                 const double tolerance = tol.is_none() ? std::numeric_limits<double>::quiet_NaN() : tol.cast<double>();
+                 return new ingenuityml::feature_selection::SequentialFeatureSelector(
+                     estimator, cv, count, direction, scoring, tolerance);
+             }),
+             py::arg("estimator"), py::arg("cv"), py::arg("n_features_to_select") = py::none(),
+             py::arg("direction") = "forward", py::arg("scoring") = "accuracy", py::arg("tol") = py::none())
         .def("fit", &ingenuityml::feature_selection::SequentialFeatureSelector::fit)
         .def("transform", &ingenuityml::feature_selection::SequentialFeatureSelector::transform)
         .def("fit_transform", &ingenuityml::feature_selection::SequentialFeatureSelector::fit_transform)
@@ -4000,7 +4899,11 @@ PYBIND11_MODULE(ingenuityml, m) {
     };
     
     py::class_<ingenuityml::impute::KNNImputer, ingenuityml::Estimator, ingenuityml::Transformer>(impute_module, "KNNImputer")
-        .def(py::init<int, const std::string&>(), py::arg("n_neighbors") = 5, py::arg("metric") = "euclidean")
+        .def(py::init<int, const std::string&, double, const std::string&, bool, bool>(),
+             py::arg("n_neighbors") = 5, py::arg("metric") = "euclidean",
+             py::arg("missing_values") = std::numeric_limits<double>::quiet_NaN(),
+             py::arg("weights") = "uniform", py::arg("add_indicator") = false,
+             py::arg("keep_empty_features") = false)
         .def("fit", knn_imputer_fit, py::arg("X"), py::arg("y") = py::none())
         .def("transform", &ingenuityml::impute::KNNImputer::transform)
         .def("fit_transform", knn_imputer_fit_transform, py::arg("X"), py::arg("y") = py::none())
@@ -4022,16 +4925,35 @@ PYBIND11_MODULE(ingenuityml, m) {
         self.fit(X, y);
         return self;
     };
-    auto missing_indicator_fit_transform = [](ingenuityml::impute::MissingIndicator& self, const ingenuityml::MatrixXd& X, py::object y_py = py::none()) {
-        ingenuityml::VectorXd y = y_py.is_none() ? ingenuityml::VectorXd::Zero(X.rows()) : py::cast<ingenuityml::VectorXd>(y_py);
-        return self.fit_transform(X, y);
+    auto materialize_indicator = [](const ingenuityml::impute::MissingIndicator& self, const ingenuityml::MatrixXd& dense) -> py::object {
+        if (!self.wants_sparse()) {
+            return py::cast(dense);
+        }
+        return py::module_::import("scipy.sparse").attr("csc_matrix")(py::cast(dense));
     };
-
     py::class_<ingenuityml::impute::MissingIndicator, ingenuityml::Estimator, ingenuityml::Transformer>(impute_module, "MissingIndicator")
-        .def(py::init<const std::string&>(), py::arg("features") = "missing-only")
+        .def(py::init([](const std::string& features, double missing_values, py::object sparse, bool error_on_new) {
+                 std::string sparse_mode = "auto";
+                 if (py::isinstance<py::bool_>(sparse)) {
+                     sparse_mode = sparse.cast<bool>() ? "true" : "false";
+                 } else if (py::isinstance<py::str>(sparse)) {
+                     sparse_mode = sparse.cast<std::string>();
+                 } else {
+                     throw std::invalid_argument("sparse must be 'auto', True, or False");
+                 }
+                 return ingenuityml::impute::MissingIndicator(features, missing_values, sparse_mode, error_on_new);
+             }),
+             py::arg("features") = "missing-only",
+             py::arg("missing_values") = std::numeric_limits<double>::quiet_NaN(),
+             py::arg("sparse") = "auto", py::arg("error_on_new") = true)
         .def("fit", missing_indicator_fit, py::arg("X"), py::arg("y") = py::none())
-        .def("transform", &ingenuityml::impute::MissingIndicator::transform)
-        .def("fit_transform", missing_indicator_fit_transform, py::arg("X"), py::arg("y") = py::none())
+        .def("transform", [materialize_indicator](const ingenuityml::impute::MissingIndicator& self, const ingenuityml::MatrixXd& X) {
+                 return materialize_indicator(self, self.transform(X));
+             }, py::arg("X"))
+        .def("fit_transform", [materialize_indicator](ingenuityml::impute::MissingIndicator& self, const ingenuityml::MatrixXd& X, py::object y_py) {
+                 ingenuityml::VectorXd y = y_py.is_none() ? ingenuityml::VectorXd::Zero(X.rows()) : py::cast<ingenuityml::VectorXd>(y_py);
+                 return materialize_indicator(self, self.fit_transform(X, y));
+             }, py::arg("X"), py::arg("y") = py::none())
         .def("get_params", &ingenuityml::impute::MissingIndicator::get_params)
         .def("set_params", &ingenuityml::impute::MissingIndicator::set_params)
         .def("is_fitted", &ingenuityml::impute::MissingIndicator::is_fitted)
@@ -4166,35 +5088,97 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("fit", &ingenuityml::ensemble::BaggingRegressor::fit)
         .def("predict", &ingenuityml::ensemble::BaggingRegressor::predict);
     
-    auto votingclassifier_init = [keep_classifier](py::list estimators_py, const std::string& voting = "hard") {
+    auto voting_transform = [](ingenuityml::ensemble::VotingClassifier& self, const ingenuityml::MatrixXd& X) {
+        if (self.voting() == "soft" && !self.flatten_transform()) {
+            const std::vector<ingenuityml::MatrixXd> parts = self.collected_probabilities_public(X);
+            const py::ssize_t n_estimators = static_cast<py::ssize_t>(parts.size());
+            const py::ssize_t n_samples = parts.empty() ? 0 : static_cast<py::ssize_t>(parts[0].rows());
+            const py::ssize_t n_classes = parts.empty() ? 0 : static_cast<py::ssize_t>(parts[0].cols());
+            py::array_t<double> output({n_estimators, n_samples, n_classes});
+            auto view = output.mutable_unchecked<3>();
+            for (py::ssize_t estimator = 0; estimator < n_estimators; ++estimator) {
+                for (py::ssize_t sample = 0; sample < n_samples; ++sample) {
+                    for (py::ssize_t cls = 0; cls < n_classes; ++cls) {
+                        view(estimator, sample, cls) = parts[static_cast<size_t>(estimator)](sample, cls);
+                    }
+                }
+            }
+            return py::object(output);
+        }
+        return py::cast(self.transform(X));
+    };
+    auto votingclassifier_init = [keep_classifier](py::list estimators_py, const std::string& voting, py::object weights, bool flatten_transform) {
         std::vector<std::pair<std::string, std::shared_ptr<ingenuityml::Classifier>>> estimators;
         for (auto item : estimators_py) {
             py::tuple est_tuple = py::cast<py::tuple>(item);
             estimators.push_back({py::cast<std::string>(est_tuple[0]), keep_classifier(est_tuple[1])});
         }
-        return new ingenuityml::ensemble::VotingClassifier(estimators, voting);
+        ingenuityml::VectorXd weight_values;
+        if (!weights.is_none()) {
+            weight_values = weights.cast<ingenuityml::VectorXd>();
+        }
+        return new ingenuityml::ensemble::VotingClassifier(estimators, voting, weight_values, flatten_transform);
     };
     
     py::class_<ingenuityml::ensemble::VotingClassifier, ingenuityml::Estimator, ingenuityml::Classifier>(rf_module, "VotingClassifier")
-        .def(py::init(votingclassifier_init), py::arg("estimators"), py::arg("voting") = "hard")
-        .def("fit", &ingenuityml::ensemble::VotingClassifier::fit)
+        .def(py::init(votingclassifier_init), py::arg("estimators"), py::arg("voting") = "hard",
+             py::arg("weights") = py::none(), py::arg("flatten_transform") = true)
+        .def("fit", [](ingenuityml::ensemble::VotingClassifier& self, const ingenuityml::MatrixXd& X,
+                       const ingenuityml::VectorXd& y, py::object sample_weight) -> ingenuityml::ensemble::VotingClassifier& {
+                 if (sample_weight.is_none()) {
+                     self.fit(X, y);
+                 } else {
+                     self.fit(X, y, sample_weight.cast<ingenuityml::VectorXd>());
+                 }
+                 return self;
+             }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::ensemble::VotingClassifier::predict_classes)
         .def("predict_proba", &ingenuityml::ensemble::VotingClassifier::predict_proba)
-        .def("classes", &ingenuityml::ensemble::VotingClassifier::classes);
+        .def("classes", &ingenuityml::ensemble::VotingClassifier::classes)
+        .def("transform", voting_transform, py::arg("X"))
+        .def("fit_transform", [voting_transform](ingenuityml::ensemble::VotingClassifier& self, const ingenuityml::MatrixXd& X,
+                                                 const ingenuityml::VectorXd& y, py::object sample_weight) {
+                 if (sample_weight.is_none()) {
+                     self.fit(X, y);
+                 } else {
+                     self.fit(X, y, sample_weight.cast<ingenuityml::VectorXd>());
+                 }
+                 return voting_transform(self, X);
+             }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none());
     
-    auto votingregressor_init = [keep_regressor](py::list estimators_py) {
+    auto votingregressor_init = [keep_regressor](py::list estimators_py, py::object weights) {
         std::vector<std::pair<std::string, std::shared_ptr<ingenuityml::Regressor>>> estimators;
         for (auto item : estimators_py) {
             py::tuple est_tuple = py::cast<py::tuple>(item);
             estimators.push_back({py::cast<std::string>(est_tuple[0]), keep_regressor(est_tuple[1])});
         }
-        return new ingenuityml::ensemble::VotingRegressor(estimators);
+        ingenuityml::VectorXd weight_values;
+        if (!weights.is_none()) {
+            weight_values = weights.cast<ingenuityml::VectorXd>();
+        }
+        return new ingenuityml::ensemble::VotingRegressor(estimators, weight_values);
     };
     
     py::class_<ingenuityml::ensemble::VotingRegressor, ingenuityml::Estimator, ingenuityml::Regressor>(rf_module, "VotingRegressor")
-        .def(py::init(votingregressor_init), py::arg("estimators"))
-        .def("fit", &ingenuityml::ensemble::VotingRegressor::fit)
-        .def("predict", &ingenuityml::ensemble::VotingRegressor::predict);
+        .def(py::init(votingregressor_init), py::arg("estimators"), py::arg("weights") = py::none())
+        .def("fit", [](ingenuityml::ensemble::VotingRegressor& self, const ingenuityml::MatrixXd& X,
+                       const ingenuityml::VectorXd& y, py::object sample_weight) -> ingenuityml::ensemble::VotingRegressor& {
+                 if (sample_weight.is_none()) {
+                     self.fit(X, y);
+                 } else {
+                     self.fit(X, y, sample_weight.cast<ingenuityml::VectorXd>());
+                 }
+                 return self;
+             }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
+        .def("predict", &ingenuityml::ensemble::VotingRegressor::predict)
+        .def("transform", &ingenuityml::ensemble::VotingRegressor::transform)
+        .def("fit_transform", [](ingenuityml::ensemble::VotingRegressor& self, const ingenuityml::MatrixXd& X,
+                                 const ingenuityml::VectorXd& y, py::object sample_weight) {
+                 if (sample_weight.is_none()) {
+                     return self.fit_transform(X, y);
+                 }
+                 return self.fit_transform(X, y, sample_weight.cast<ingenuityml::VectorXd>());
+             }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none());
     
     auto stackingclassifier_init = [keep_classifier](py::list base_estimators_py, py::object meta_classifier_py) {
         std::vector<std::pair<std::string, std::shared_ptr<ingenuityml::Classifier>>> base_estimators;
@@ -4239,7 +5223,7 @@ PYBIND11_MODULE(ingenuityml, m) {
     
     py::class_<ingenuityml::calibration::CalibratedClassifierCV, ingenuityml::Estimator, ingenuityml::Classifier>(calibration_module, "CalibratedClassifierCV")
         .def(py::init(calibratedclassifiercv_init), py::arg("base_estimator"), py::arg("method") = "sigmoid", py::arg("cv") = 5, py::arg("ensemble") = true)
-        .def("fit", &ingenuityml::calibration::CalibratedClassifierCV::fit)
+        .def("fit", &fit_with_sample_weight<ingenuityml::calibration::CalibratedClassifierCV>, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::calibration::CalibratedClassifierCV::predict_classes)
         .def("predict_proba", &ingenuityml::calibration::CalibratedClassifierCV::predict_proba)
         .def("classes", &ingenuityml::calibration::CalibratedClassifierCV::classes);
@@ -4248,59 +5232,262 @@ PYBIND11_MODULE(ingenuityml, m) {
     py::module_ isotonic_module = m.def_submodule("isotonic", "Isotonic regression");
     
     py::class_<ingenuityml::isotonic::IsotonicRegression, ingenuityml::Estimator, ingenuityml::Regressor>(isotonic_module, "IsotonicRegression")
-        .def(py::init<bool>(), py::arg("increasing") = true)
-        .def("fit", &ingenuityml::isotonic::IsotonicRegression::fit)
+        .def(py::init([](bool increasing, py::object y_min, py::object y_max, const std::string& out_of_bounds) {
+                 const double lower = y_min.is_none() ? std::numeric_limits<double>::quiet_NaN() : y_min.cast<double>();
+                 const double upper = y_max.is_none() ? std::numeric_limits<double>::quiet_NaN() : y_max.cast<double>();
+                 return ingenuityml::isotonic::IsotonicRegression(increasing, lower, upper, out_of_bounds);
+             }),
+             py::arg("increasing") = true, py::arg("y_min") = py::none(), py::arg("y_max") = py::none(),
+             py::arg("out_of_bounds") = "nan")
+        .def("fit", [](ingenuityml::isotonic::IsotonicRegression& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, py::object sample_weight) -> ingenuityml::isotonic::IsotonicRegression& {
+                 if (sample_weight.is_none()) {
+                     self.fit(X, y);
+                 } else {
+                     self.fit(X, y, sample_weight.cast<ingenuityml::VectorXd>());
+                 }
+                 return self;
+             }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
+        .def("fit_transform", [](ingenuityml::isotonic::IsotonicRegression& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, py::object sample_weight) {
+                 if (sample_weight.is_none()) {
+                     return self.fit_transform(X, y);
+                 }
+                 return self.fit_transform(X, y, sample_weight.cast<ingenuityml::VectorXd>());
+             }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none())
         .def("predict", &ingenuityml::isotonic::IsotonicRegression::predict)
         .def("transform", &ingenuityml::isotonic::IsotonicRegression::transform);
     
     // Discriminant analysis module
     py::module_ discriminant_module = m.def_submodule("discriminant_analysis", "Discriminant analysis");
     
+    auto covariance_callback = [](py::object estimator) {
+        return [estimator](const ingenuityml::MatrixXd& data) {
+            py::object fitted = estimator.attr("fit")(data);
+            if (!py::hasattr(fitted, "covariance_")) {
+                throw std::invalid_argument("covariance estimator does not have a covariance_ attribute");
+            }
+            return fitted.attr("covariance_").cast<ingenuityml::MatrixXd>();
+        };
+    };
+    auto shrinkage_of = [](py::object shrinkage, int& mode, double& value) {
+        mode = 0;
+        value = 0.0;
+        if (shrinkage.is_none()) {
+            return;
+        }
+        if (py::isinstance<py::str>(shrinkage)) {
+            if (shrinkage.cast<std::string>() != "auto") {
+                throw std::invalid_argument("shrinkage must be 'auto', a float, or None");
+            }
+            mode = 1;
+            return;
+        }
+        mode = 2;
+        value = shrinkage.cast<double>();
+    };
+
     py::class_<ingenuityml::discriminant_analysis::LinearDiscriminantAnalysis, ingenuityml::Estimator, ingenuityml::Classifier>(discriminant_module, "LinearDiscriminantAnalysis")
-        .def(py::init<double>(), py::arg("regularization") = 0.0)
+        .def(py::init([shrinkage_of, covariance_callback](const std::string& solver, py::object shrinkage, py::object priors, py::object n_components, bool store_covariance, double tol, py::object covariance_estimator) {
+            int mode = 0;
+            double shrinkage_value = 0.0;
+            shrinkage_of(shrinkage, mode, shrinkage_value);
+            ingenuityml::VectorXd prior;
+            const bool has_prior = !priors.is_none();
+            if (has_prior) {
+                prior = priors.cast<ingenuityml::VectorXd>();
+            }
+            const int components = n_components.is_none() ? -1 : n_components.cast<int>();
+            auto model = ingenuityml::discriminant_analysis::LinearDiscriminantAnalysis(
+                solver, mode, shrinkage_value, prior, has_prior, components, store_covariance, tol);
+            if (!covariance_estimator.is_none()) {
+                model.set_covariance_estimator(covariance_callback(covariance_estimator));
+            }
+            return model;
+        }), py::arg("solver") = "svd", py::arg("shrinkage") = py::none(), py::arg("priors") = py::none(), py::arg("n_components") = py::none(), py::arg("store_covariance") = false, py::arg("tol") = 1e-4, py::arg("covariance_estimator") = py::none())
         .def("fit", &ingenuityml::discriminant_analysis::LinearDiscriminantAnalysis::fit)
+        .def("transform", &ingenuityml::discriminant_analysis::LinearDiscriminantAnalysis::transform)
+        .def("fit_transform", &ingenuityml::discriminant_analysis::LinearDiscriminantAnalysis::fit_transform)
         .def("predict", &ingenuityml::discriminant_analysis::LinearDiscriminantAnalysis::predict_classes)
         .def("predict_proba", &ingenuityml::discriminant_analysis::LinearDiscriminantAnalysis::predict_proba)
-        .def("decision_function", &ingenuityml::discriminant_analysis::LinearDiscriminantAnalysis::decision_function)
-        .def("get_params", &ingenuityml::discriminant_analysis::LinearDiscriminantAnalysis::get_params)
-        .def("set_params", &ingenuityml::discriminant_analysis::LinearDiscriminantAnalysis::set_params)
-        .def("is_fitted", &ingenuityml::discriminant_analysis::LinearDiscriminantAnalysis::is_fitted)
+        .def("predict_log_proba", &ingenuityml::discriminant_analysis::LinearDiscriminantAnalysis::predict_log_proba)
+        .def("decision_function", [](const ingenuityml::discriminant_analysis::LinearDiscriminantAnalysis& self, const ingenuityml::MatrixXd& X) {
+            ingenuityml::MatrixXd scores = self.decision_scores(X);
+            if (scores.cols() == 1) {
+                return py::cast(ingenuityml::VectorXd(scores.col(0)));
+            }
+            return py::cast(scores);
+        })
+        .def("means", &ingenuityml::discriminant_analysis::LinearDiscriminantAnalysis::means)
+        .def("priors", &ingenuityml::discriminant_analysis::LinearDiscriminantAnalysis::priors)
+        .def("covariance", &ingenuityml::discriminant_analysis::LinearDiscriminantAnalysis::covariance)
+        .def("explained_variance_ratio", &ingenuityml::discriminant_analysis::LinearDiscriminantAnalysis::explained_variance_ratio)
         .def("classes", &ingenuityml::discriminant_analysis::LinearDiscriminantAnalysis::classes);
 
     py::class_<ingenuityml::discriminant_analysis::QuadraticDiscriminantAnalysis, ingenuityml::Estimator, ingenuityml::Classifier>(discriminant_module, "QuadraticDiscriminantAnalysis")
-        .def(py::init<double>(), py::arg("regularization") = 0.0)
+        .def(py::init([shrinkage_of, covariance_callback](const std::string& solver, py::object shrinkage, py::object priors, double reg_param, bool store_covariance, double tol, py::object covariance_estimator) {
+            int mode = 0;
+            double shrinkage_value = 0.0;
+            shrinkage_of(shrinkage, mode, shrinkage_value);
+            ingenuityml::VectorXd prior;
+            const bool has_prior = !priors.is_none();
+            if (has_prior) {
+                prior = priors.cast<ingenuityml::VectorXd>();
+            }
+            auto model = ingenuityml::discriminant_analysis::QuadraticDiscriminantAnalysis(
+                solver, mode, shrinkage_value, prior, has_prior, reg_param, store_covariance, tol);
+            if (!covariance_estimator.is_none()) {
+                model.set_covariance_estimator(covariance_callback(covariance_estimator));
+            }
+            return model;
+        }), py::arg("solver") = "svd", py::arg("shrinkage") = py::none(), py::arg("priors") = py::none(), py::arg("reg_param") = 0.0, py::arg("store_covariance") = false, py::arg("tol") = 1e-4, py::arg("covariance_estimator") = py::none())
         .def("fit", &ingenuityml::discriminant_analysis::QuadraticDiscriminantAnalysis::fit)
         .def("predict", &ingenuityml::discriminant_analysis::QuadraticDiscriminantAnalysis::predict_classes)
         .def("predict_proba", &ingenuityml::discriminant_analysis::QuadraticDiscriminantAnalysis::predict_proba)
+        .def("predict_log_proba", &ingenuityml::discriminant_analysis::QuadraticDiscriminantAnalysis::predict_log_proba)
+        .def("decision_function", [](const ingenuityml::discriminant_analysis::QuadraticDiscriminantAnalysis& self, const ingenuityml::MatrixXd& X) {
+            ingenuityml::MatrixXd scores = self.decision_scores(X);
+            if (scores.cols() == 2) {
+                return py::cast(ingenuityml::VectorXd(scores.col(1) - scores.col(0)));
+            }
+            return py::cast(scores);
+        })
+        .def("means", &ingenuityml::discriminant_analysis::QuadraticDiscriminantAnalysis::means)
+        .def("priors", &ingenuityml::discriminant_analysis::QuadraticDiscriminantAnalysis::priors)
+        .def("covariance", [](const ingenuityml::discriminant_analysis::QuadraticDiscriminantAnalysis& self) {
+            py::list matrices;
+            for (const auto& matrix : self.covariance()) {
+                matrices.append(matrix);
+            }
+            return matrices;
+        })
         .def("classes", &ingenuityml::discriminant_analysis::QuadraticDiscriminantAnalysis::classes);
     
     // Additional Naive Bayes variants
+    auto class_prior_of = [](py::object prior, ingenuityml::VectorXd& values) {
+        if (prior.is_none()) {
+            return false;
+        }
+        values = prior.cast<ingenuityml::VectorXd>();
+        return true;
+    };
+    auto sample_weight_of = [](py::object weight, ingenuityml::VectorXd& values) {
+        if (weight.is_none()) {
+            return false;
+        }
+        values = weight.cast<ingenuityml::VectorXd>();
+        return true;
+    };
+
     py::class_<ingenuityml::naive_bayes::MultinomialNB, ingenuityml::Estimator, ingenuityml::Classifier>(nb_module, "MultinomialNB")
-        .def(py::init<double, bool>(), py::arg("alpha") = 1.0, py::arg("fit_prior") = true)
-        .def("fit", &ingenuityml::naive_bayes::MultinomialNB::fit)
+        .def(py::init([class_prior_of](double alpha, bool fit_prior, bool force_alpha, py::object class_prior) {
+            ingenuityml::VectorXd prior;
+            const bool has_prior = class_prior_of(class_prior, prior);
+            return ingenuityml::naive_bayes::MultinomialNB(alpha, fit_prior, force_alpha, prior, has_prior);
+        }), py::arg("alpha") = 1.0, py::arg("fit_prior") = true, py::arg("force_alpha") = true, py::arg("class_prior") = py::none())
+        .def("fit", [sample_weight_of](ingenuityml::naive_bayes::MultinomialNB& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, py::object sample_weight) -> ingenuityml::naive_bayes::MultinomialNB& {
+            ingenuityml::VectorXd weight;
+            self.fit(X, y, weight, sample_weight_of(sample_weight, weight));
+            return self;
+        }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
+        .def("partial_fit", [sample_weight_of](ingenuityml::naive_bayes::MultinomialNB& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, py::object classes, py::object sample_weight) -> ingenuityml::naive_bayes::MultinomialNB& {
+            ingenuityml::VectorXd weight;
+            ingenuityml::VectorXi labels;
+            const bool has_classes = !classes.is_none();
+            if (has_classes) {
+                labels = classes.cast<ingenuityml::VectorXi>();
+            }
+            self.partial_fit(X, y, labels, has_classes, weight, sample_weight_of(sample_weight, weight));
+            return self;
+        }, py::arg("X"), py::arg("y"), py::arg("classes") = py::none(), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::naive_bayes::MultinomialNB::predict_classes)
         .def("predict_proba", &ingenuityml::naive_bayes::MultinomialNB::predict_proba)
+        .def("predict_log_proba", &ingenuityml::naive_bayes::MultinomialNB::predict_log_proba)
         .def("classes", &ingenuityml::naive_bayes::MultinomialNB::classes);
-    
+
     py::class_<ingenuityml::naive_bayes::BernoulliNB, ingenuityml::Estimator, ingenuityml::Classifier>(nb_module, "BernoulliNB")
-        .def(py::init<double, double, bool>(), py::arg("alpha") = 1.0, py::arg("binarize") = 0.0, py::arg("fit_prior") = true)
-        .def("fit", &ingenuityml::naive_bayes::BernoulliNB::fit)
+        .def(py::init([class_prior_of](double alpha, py::object binarize, bool fit_prior, bool force_alpha, py::object class_prior) {
+            ingenuityml::VectorXd prior;
+            const bool has_prior = class_prior_of(class_prior, prior);
+            const bool enabled = !binarize.is_none();
+            const double threshold = enabled ? binarize.cast<double>() : 0.0;
+            return ingenuityml::naive_bayes::BernoulliNB(alpha, threshold, fit_prior, force_alpha, enabled, prior, has_prior);
+        }), py::arg("alpha") = 1.0, py::arg("binarize") = 0.0, py::arg("fit_prior") = true, py::arg("force_alpha") = true, py::arg("class_prior") = py::none())
+        .def("fit", [sample_weight_of](ingenuityml::naive_bayes::BernoulliNB& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, py::object sample_weight) -> ingenuityml::naive_bayes::BernoulliNB& {
+            ingenuityml::VectorXd weight;
+            self.fit(X, y, weight, sample_weight_of(sample_weight, weight));
+            return self;
+        }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
+        .def("partial_fit", [sample_weight_of](ingenuityml::naive_bayes::BernoulliNB& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, py::object classes, py::object sample_weight) -> ingenuityml::naive_bayes::BernoulliNB& {
+            ingenuityml::VectorXd weight;
+            ingenuityml::VectorXi labels;
+            const bool has_classes = !classes.is_none();
+            if (has_classes) {
+                labels = classes.cast<ingenuityml::VectorXi>();
+            }
+            self.partial_fit(X, y, labels, has_classes, weight, sample_weight_of(sample_weight, weight));
+            return self;
+        }, py::arg("X"), py::arg("y"), py::arg("classes") = py::none(), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::naive_bayes::BernoulliNB::predict_classes)
         .def("predict_proba", &ingenuityml::naive_bayes::BernoulliNB::predict_proba)
+        .def("predict_log_proba", &ingenuityml::naive_bayes::BernoulliNB::predict_log_proba)
         .def("classes", &ingenuityml::naive_bayes::BernoulliNB::classes);
-    
+
     py::class_<ingenuityml::naive_bayes::ComplementNB, ingenuityml::Estimator, ingenuityml::Classifier>(nb_module, "ComplementNB")
-        .def(py::init<double, bool>(), py::arg("alpha") = 1.0, py::arg("fit_prior") = true)
-        .def("fit", &ingenuityml::naive_bayes::ComplementNB::fit)
+        .def(py::init([class_prior_of](double alpha, bool fit_prior, bool force_alpha, bool norm, py::object class_prior) {
+            ingenuityml::VectorXd prior;
+            const bool has_prior = class_prior_of(class_prior, prior);
+            return ingenuityml::naive_bayes::ComplementNB(alpha, fit_prior, force_alpha, norm, prior, has_prior);
+        }), py::arg("alpha") = 1.0, py::arg("fit_prior") = true, py::arg("force_alpha") = true, py::arg("norm") = false, py::arg("class_prior") = py::none())
+        .def("fit", [sample_weight_of](ingenuityml::naive_bayes::ComplementNB& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, py::object sample_weight) -> ingenuityml::naive_bayes::ComplementNB& {
+            ingenuityml::VectorXd weight;
+            self.fit(X, y, weight, sample_weight_of(sample_weight, weight));
+            return self;
+        }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
+        .def("partial_fit", [sample_weight_of](ingenuityml::naive_bayes::ComplementNB& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, py::object classes, py::object sample_weight) -> ingenuityml::naive_bayes::ComplementNB& {
+            ingenuityml::VectorXd weight;
+            ingenuityml::VectorXi labels;
+            const bool has_classes = !classes.is_none();
+            if (has_classes) {
+                labels = classes.cast<ingenuityml::VectorXi>();
+            }
+            self.partial_fit(X, y, labels, has_classes, weight, sample_weight_of(sample_weight, weight));
+            return self;
+        }, py::arg("X"), py::arg("y"), py::arg("classes") = py::none(), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::naive_bayes::ComplementNB::predict_classes)
         .def("predict_proba", &ingenuityml::naive_bayes::ComplementNB::predict_proba)
+        .def("predict_log_proba", &ingenuityml::naive_bayes::ComplementNB::predict_log_proba)
         .def("classes", &ingenuityml::naive_bayes::ComplementNB::classes);
 
     py::class_<ingenuityml::naive_bayes::CategoricalNB, ingenuityml::Estimator, ingenuityml::Classifier>(nb_module, "CategoricalNB")
-        .def(py::init<double, bool>(), py::arg("alpha") = 1.0, py::arg("fit_prior") = true)
-        .def("fit", &ingenuityml::naive_bayes::CategoricalNB::fit)
+        .def(py::init([class_prior_of](double alpha, bool fit_prior, bool force_alpha, py::object min_categories, py::object class_prior) {
+            ingenuityml::VectorXd prior;
+            const bool has_prior = class_prior_of(class_prior, prior);
+            int minimum = -1;
+            std::vector<int> per_feature;
+            if (py::isinstance<py::int_>(min_categories)) {
+                minimum = min_categories.cast<int>();
+            } else if (!min_categories.is_none()) {
+                per_feature = min_categories.cast<std::vector<int>>();
+            }
+            return ingenuityml::naive_bayes::CategoricalNB(alpha, fit_prior, force_alpha, minimum, per_feature, prior, has_prior);
+        }), py::arg("alpha") = 1.0, py::arg("fit_prior") = true, py::arg("force_alpha") = true, py::arg("min_categories") = py::none(), py::arg("class_prior") = py::none())
+        .def("fit", [sample_weight_of](ingenuityml::naive_bayes::CategoricalNB& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, py::object sample_weight) -> ingenuityml::naive_bayes::CategoricalNB& {
+            ingenuityml::VectorXd weight;
+            self.fit(X, y, weight, sample_weight_of(sample_weight, weight));
+            return self;
+        }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
+        .def("partial_fit", [sample_weight_of](ingenuityml::naive_bayes::CategoricalNB& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, py::object classes, py::object sample_weight) -> ingenuityml::naive_bayes::CategoricalNB& {
+            ingenuityml::VectorXd weight;
+            ingenuityml::VectorXi labels;
+            const bool has_classes = !classes.is_none();
+            if (has_classes) {
+                labels = classes.cast<ingenuityml::VectorXi>();
+            }
+            self.partial_fit(X, y, labels, has_classes, weight, sample_weight_of(sample_weight, weight));
+            return self;
+        }, py::arg("X"), py::arg("y"), py::arg("classes") = py::none(), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::naive_bayes::CategoricalNB::predict_classes)
         .def("predict_proba", &ingenuityml::naive_bayes::CategoricalNB::predict_proba)
+        .def("predict_log_proba", &ingenuityml::naive_bayes::CategoricalNB::predict_log_proba)
         .def("decision_function", &ingenuityml::naive_bayes::CategoricalNB::decision_function)
         .def("get_params", &ingenuityml::naive_bayes::CategoricalNB::get_params)
         .def("set_params", &ingenuityml::naive_bayes::CategoricalNB::set_params)
@@ -4310,26 +5497,45 @@ PYBIND11_MODULE(ingenuityml, m) {
     
     // ExtraTree variants
     py::class_<ingenuityml::tree::ExtraTreeClassifier, ingenuityml::Estimator, ingenuityml::Classifier>(tree_module, "ExtraTreeClassifier")
-        .def(py::init<int, int, int, int, int>(), 
-             py::arg("max_depth") = -1, py::arg("min_samples_split") = 2, 
-             py::arg("min_samples_leaf") = 1, py::arg("max_features") = -1, py::arg("random_state") = -1)
-        .def("fit", static_cast<ingenuityml::Estimator& (ingenuityml::tree::ExtraTreeClassifier::*)(const ingenuityml::MatrixXd&, const ingenuityml::VectorXd&)>(&ingenuityml::tree::ExtraTreeClassifier::fit))
+        .def(py::init<int, int, int, int, int, const std::string&, const std::string&, double, int, double, const std::string&,
+                      const std::vector<int>&, const std::vector<double>&, double, const std::vector<int>&>(),
+             py::arg("max_depth") = -1, py::arg("min_samples_split") = 2,
+             py::arg("min_samples_leaf") = 1, py::arg("max_features") = -1, py::arg("random_state") = -1,
+             py::arg("criterion") = "gini", py::arg("splitter") = "random",
+             py::arg("min_weight_fraction_leaf") = 0.0, py::arg("max_leaf_nodes") = -1,
+             py::arg("min_impurity_decrease") = 0.0, py::arg("class_weight") = "none",
+             py::arg("class_weight_labels") = std::vector<int>{}, py::arg("class_weight_values") = std::vector<double>{},
+             py::arg("ccp_alpha") = 0.0, py::arg("monotonic_cst") = std::vector<int>{})
+        .def("fit", [](ingenuityml::tree::ExtraTreeClassifier& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, py::object sample_weight) -> ingenuityml::tree::ExtraTreeClassifier& {
+                 if (sample_weight.is_none()) self.fit(X, y);
+                 else self.fit(X, y, sample_weight.cast<ingenuityml::VectorXd>());
+                 return self;
+             }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none())
         .def("predict", &ingenuityml::tree::ExtraTreeClassifier::predict_classes)
         .def("predict_proba", &ingenuityml::tree::ExtraTreeClassifier::predict_proba)
+        .def("predict_log_proba", &ingenuityml::tree::ExtraTreeClassifier::predict_log_proba)
+        .def("apply", &ingenuityml::tree::ExtraTreeClassifier::apply)
+        .def("decision_path", &ingenuityml::tree::ExtraTreeClassifier::decision_path)
         .def("classes", &ingenuityml::tree::ExtraTreeClassifier::classes)
         .def("get_params", &ingenuityml::tree::ExtraTreeClassifier::get_params)
         .def("set_params", &ingenuityml::tree::ExtraTreeClassifier::set_params);
     
     py::class_<ingenuityml::tree::ExtraTreeRegressor, ingenuityml::Estimator, ingenuityml::Regressor>(tree_module, "ExtraTreeRegressor")
-        .def(py::init<int, int, int, int, int>(), 
-             py::arg("max_depth") = -1, py::arg("min_samples_split") = 2, 
-             py::arg("min_samples_leaf") = 1, py::arg("max_features") = -1, py::arg("random_state") = -1)
+        .def(py::init<int, int, int, int, int, const std::string&, const std::string&, double, int, double, double, const std::vector<int>&>(),
+             py::arg("max_depth") = -1, py::arg("min_samples_split") = 2,
+             py::arg("min_samples_leaf") = 1, py::arg("max_features") = -1, py::arg("random_state") = -1,
+             py::arg("criterion") = "mse", py::arg("splitter") = "random",
+             py::arg("min_weight_fraction_leaf") = 0.0, py::arg("max_leaf_nodes") = -1,
+             py::arg("min_impurity_decrease") = 0.0, py::arg("ccp_alpha") = 0.0,
+             py::arg("monotonic_cst") = std::vector<int>{})
         .def("fit", static_cast<ingenuityml::Estimator& (ingenuityml::tree::ExtraTreeRegressor::*)(const ingenuityml::MatrixXd&, const ingenuityml::VectorXd&)>(&ingenuityml::tree::ExtraTreeRegressor::fit))
         .def("fit", [](ingenuityml::tree::ExtraTreeRegressor& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, const ingenuityml::VectorXd& sample_weight) -> ingenuityml::tree::ExtraTreeRegressor& {
             self.fit(X, y, sample_weight);
             return self;
         }, py::arg("X"), py::arg("y"), py::arg("sample_weight"))
         .def("predict", &ingenuityml::tree::ExtraTreeRegressor::predict)
+        .def("apply", &ingenuityml::tree::ExtraTreeRegressor::apply)
+        .def("decision_path", &ingenuityml::tree::ExtraTreeRegressor::decision_path)
         .def("get_params", &ingenuityml::tree::ExtraTreeRegressor::get_params)
         .def("set_params", &ingenuityml::tree::ExtraTreeRegressor::set_params);
     
@@ -4337,18 +5543,23 @@ PYBIND11_MODULE(ingenuityml, m) {
     py::module_ outlier_module = m.def_submodule("outlier_detection", "Outlier detection");
     
     // Helper lambda for optional y parameter in IsolationForest
-    auto isolation_forest_fit = [](ingenuityml::outlier_detection::IsolationForest& self, const ingenuityml::MatrixXd& X, py::object y_py = py::none()) -> ingenuityml::Estimator& {
+    auto isolation_forest_fit = [](ingenuityml::outlier_detection::IsolationForest& self, const ingenuityml::MatrixXd& X,
+                                   py::object y_py, py::object sample_weight) -> ingenuityml::Estimator& {
         ingenuityml::VectorXd y = y_py.is_none() ? ingenuityml::VectorXd::Zero(X.rows()) : py::cast<ingenuityml::VectorXd>(y_py);
-        return self.fit(X, y);
+        if (sample_weight.is_none()) return self.fit(X, y);
+        return self.fit(X, y, sample_weight.cast<ingenuityml::VectorXd>());
     };
     
     py::class_<ingenuityml::outlier_detection::IsolationForest, ingenuityml::Estimator>(outlier_module, "IsolationForest")
-        .def(py::init<int, int, double, int>(), 
+        .def(py::init<int, int, double, int, double, bool, bool>(), 
              py::arg("n_estimators") = 100, py::arg("max_samples") = -1, 
-             py::arg("contamination") = 0.1, py::arg("random_state") = -1)
-        .def("fit", isolation_forest_fit, py::arg("X"), py::arg("y") = py::none(), py::return_value_policy::reference)
+             py::arg("contamination") = 0.1, py::arg("random_state") = -1,
+             py::arg("max_features") = 1.0, py::arg("bootstrap") = false, py::arg("warm_start") = false)
+        .def("fit", isolation_forest_fit, py::arg("X"), py::arg("y") = py::none(),
+             py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::outlier_detection::IsolationForest::predict)
         .def("decision_function", &ingenuityml::outlier_detection::IsolationForest::decision_function)
+        .def("score_samples", &ingenuityml::outlier_detection::IsolationForest::score_samples)
         .def("fit_predict", &ingenuityml::outlier_detection::IsolationForest::fit_predict);
     
     // Helper lambda for optional y parameter in LocalOutlierFactor
@@ -4358,12 +5569,41 @@ PYBIND11_MODULE(ingenuityml, m) {
     };
     
     py::class_<ingenuityml::outlier_detection::LocalOutlierFactor, ingenuityml::Estimator>(outlier_module, "LocalOutlierFactor")
-        .def(py::init<int, const std::string&, double>(), 
-             py::arg("n_neighbors") = 20, py::arg("metric") = "euclidean", py::arg("contamination") = 0.1)
+        .def(py::init([](int n_neighbors, const std::string& metric, py::object contamination, bool novelty, int p, py::object metric_params, const std::string& algorithm, int leaf_size) {
+            bool automatic = false;
+            double amount = 0.1;
+            if (py::isinstance<py::str>(contamination)) {
+                if (contamination.cast<std::string>() != "auto") {
+                    throw std::invalid_argument("contamination must be 'auto' or a float in (0, 0.5]");
+                }
+                automatic = true;
+            } else {
+                amount = contamination.cast<double>();
+            }
+            int minkowski_p = p;
+            std::vector<double> weights;
+            if (!metric_params.is_none()) {
+                py::dict params = metric_params.cast<py::dict>();
+                if (params.contains("p")) {
+                    minkowski_p = params["p"].cast<int>();
+                }
+                if (params.contains("w")) {
+                    weights = params["w"].cast<std::vector<double>>();
+                }
+            }
+            return ingenuityml::outlier_detection::LocalOutlierFactor(
+                n_neighbors, metric, amount, novelty, minkowski_p, weights, algorithm, leaf_size, automatic
+            );
+        }), py::arg("n_neighbors") = 20, py::arg("metric") = "minkowski", py::arg("contamination") = "auto",
+            py::arg("novelty") = false, py::arg("p") = 2, py::arg("metric_params") = py::none(),
+            py::arg("algorithm") = "auto", py::arg("leaf_size") = 30)
         .def("fit", lof_fit, py::arg("X"), py::arg("y") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::outlier_detection::LocalOutlierFactor::predict)
         .def("decision_function", &ingenuityml::outlier_detection::LocalOutlierFactor::decision_function)
-        .def("fit_predict", &ingenuityml::outlier_detection::LocalOutlierFactor::fit_predict);
+        .def("score_samples", &ingenuityml::outlier_detection::LocalOutlierFactor::score_samples)
+        .def("fit_predict", &ingenuityml::outlier_detection::LocalOutlierFactor::fit_predict)
+        .def_property_readonly("negative_outlier_factor_", &ingenuityml::outlier_detection::LocalOutlierFactor::negative_outlier_factor)
+        .def_property_readonly("offset_", &ingenuityml::outlier_detection::LocalOutlierFactor::offset);
 
     outlier_module.attr("EllipticEnvelope") = covariance_module.attr("EllipticEnvelope");
 
@@ -4393,12 +5633,79 @@ PYBIND11_MODULE(ingenuityml, m) {
             });
         };
     };
+    auto clone_classifier_instance = [](py::object prototype) {
+        return [prototype]() -> std::shared_ptr<ingenuityml::Classifier> {
+            py::gil_scoped_acquire gil;
+            py::object cloned = py::type::of(prototype)();
+            if (py::hasattr(prototype, "get_params") && py::hasattr(cloned, "set_params")) {
+                cloned.attr("set_params")(prototype.attr("get_params")());
+            }
+            auto* ptr = cloned.cast<ingenuityml::Classifier*>();
+            return std::shared_ptr<ingenuityml::Classifier>(ptr, [cloned](ingenuityml::Classifier*) mutable {
+                py::gil_scoped_acquire gil;
+                cloned = py::object();
+            });
+        };
+    };
+    auto clone_regressor_instance = [](py::object prototype) {
+        return [prototype]() -> std::shared_ptr<ingenuityml::Regressor> {
+            py::gil_scoped_acquire gil;
+            py::object cloned = py::type::of(prototype)();
+            if (py::hasattr(prototype, "get_params") && py::hasattr(cloned, "set_params")) {
+                cloned.attr("set_params")(prototype.attr("get_params")());
+            }
+            auto* ptr = cloned.cast<ingenuityml::Regressor*>();
+            return std::shared_ptr<ingenuityml::Regressor>(ptr, [cloned](ingenuityml::Regressor*) mutable {
+                py::gil_scoped_acquire gil;
+                cloned = py::object();
+            });
+        };
+    };
+    auto classifier_from_estimator = [classifier_factory_from_py, clone_classifier_instance](py::object estimator)
+        -> std::function<std::shared_ptr<ingenuityml::Classifier>()> {
+        if (py::isinstance<py::function>(estimator)) {
+            return classifier_factory_from_py(estimator.cast<py::function>());
+        }
+        return clone_classifier_instance(estimator);
+    };
+    auto regressor_from_estimator = [regressor_factory_from_py, clone_regressor_instance](py::object estimator)
+        -> std::function<std::shared_ptr<ingenuityml::Regressor>()> {
+        if (py::isinstance<py::function>(estimator)) {
+            return regressor_factory_from_py(estimator.cast<py::function>());
+        }
+        return clone_regressor_instance(estimator);
+    };
 
     py::class_<ingenuityml::meta::OneVsRestClassifier, ingenuityml::Estimator, ingenuityml::Classifier>(meta_module, "OneVsRestClassifier")
-        .def(py::init([classifier_factory_from_py](py::function factory, int n_jobs) {
-            return new ingenuityml::meta::OneVsRestClassifier(classifier_factory_from_py(factory), n_jobs);
-        }), py::arg("estimator_factory"), py::arg("n_jobs") = 1)
-        .def("fit", &ingenuityml::meta::OneVsRestClassifier::fit)
+        .def(py::init([classifier_from_estimator](py::object estimator, int n_jobs) {
+            return new ingenuityml::meta::OneVsRestClassifier(classifier_from_estimator(estimator), n_jobs);
+        }), py::arg("estimator"), py::arg("n_jobs") = 1)
+        .def("fit", [](ingenuityml::meta::OneVsRestClassifier& self, const ingenuityml::MatrixXd& X,
+                       const ingenuityml::VectorXd& y, py::object sample_weight, py::kwargs fit_params) -> ingenuityml::meta::OneVsRestClassifier& {
+                 if (fit_params.size() != 0 || !sample_weight.is_none()) {
+                     throw std::invalid_argument(
+                         "Passing extra keyword arguments to OneVsRestClassifier.fit is only supported if enable_metadata_routing=True");
+                 }
+                 self.fit(X, y);
+                 return self;
+             }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
+        .def("partial_fit", [](ingenuityml::meta::OneVsRestClassifier& self, const ingenuityml::MatrixXd& X,
+                               const ingenuityml::VectorXd& y, py::object classes, py::kwargs fit_params) -> ingenuityml::meta::OneVsRestClassifier& {
+                 if (fit_params.size() != 0) {
+                     throw std::invalid_argument(
+                         "Passing extra keyword arguments to OneVsRestClassifier.partial_fit is only supported if enable_metadata_routing=True");
+                 }
+                 std::vector<int> class_list;
+                 if (!classes.is_none()) {
+                     const ingenuityml::VectorXd values = classes.cast<ingenuityml::VectorXd>();
+                     class_list.reserve(static_cast<size_t>(values.size()));
+                     for (int index = 0; index < values.size(); ++index) {
+                         class_list.push_back(static_cast<int>(std::lround(values(index))));
+                     }
+                 }
+                 self.partial_fit(X, y, class_list);
+                 return self;
+             }, py::arg("X"), py::arg("y"), py::arg("classes") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::meta::OneVsRestClassifier::predict_classes)
         .def("predict_proba", &ingenuityml::meta::OneVsRestClassifier::predict_proba)
         .def("decision_function", &ingenuityml::meta::OneVsRestClassifier::decision_function)
@@ -4408,10 +5715,35 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::meta::OneVsRestClassifier::is_fitted);
 
     py::class_<ingenuityml::meta::OneVsOneClassifier, ingenuityml::Estimator, ingenuityml::Classifier>(meta_module, "OneVsOneClassifier")
-        .def(py::init([classifier_factory_from_py](py::function factory, int n_jobs) {
-            return new ingenuityml::meta::OneVsOneClassifier(classifier_factory_from_py(factory), n_jobs);
-        }), py::arg("estimator_factory"), py::arg("n_jobs") = 1)
-        .def("fit", &ingenuityml::meta::OneVsOneClassifier::fit)
+        .def(py::init([classifier_from_estimator](py::object estimator, int n_jobs) {
+            return new ingenuityml::meta::OneVsOneClassifier(classifier_from_estimator(estimator), n_jobs);
+        }), py::arg("estimator"), py::arg("n_jobs") = 1)
+        .def("fit", [](ingenuityml::meta::OneVsOneClassifier& self, const ingenuityml::MatrixXd& X,
+                       const ingenuityml::VectorXd& y, py::object sample_weight, py::kwargs fit_params) -> ingenuityml::meta::OneVsOneClassifier& {
+                 if (fit_params.size() != 0 || !sample_weight.is_none()) {
+                     throw std::invalid_argument(
+                         "Passing extra keyword arguments to OneVsOneClassifier.fit is only supported if enable_metadata_routing=True");
+                 }
+                 self.fit(X, y);
+                 return self;
+             }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
+        .def("partial_fit", [](ingenuityml::meta::OneVsOneClassifier& self, const ingenuityml::MatrixXd& X,
+                               const ingenuityml::VectorXd& y, py::object classes, py::kwargs fit_params) -> ingenuityml::meta::OneVsOneClassifier& {
+                 if (fit_params.size() != 0) {
+                     throw std::invalid_argument(
+                         "Passing extra keyword arguments to OneVsOneClassifier.partial_fit is only supported if enable_metadata_routing=True");
+                 }
+                 std::vector<int> class_list;
+                 if (!classes.is_none()) {
+                     const ingenuityml::VectorXd values = classes.cast<ingenuityml::VectorXd>();
+                     class_list.reserve(static_cast<size_t>(values.size()));
+                     for (int index = 0; index < values.size(); ++index) {
+                         class_list.push_back(static_cast<int>(std::lround(values(index))));
+                     }
+                 }
+                 self.partial_fit(X, y, class_list);
+                 return self;
+             }, py::arg("X"), py::arg("y"), py::arg("classes") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::meta::OneVsOneClassifier::predict_classes)
         .def("predict_proba", &ingenuityml::meta::OneVsOneClassifier::predict_proba)
         .def("decision_function", &ingenuityml::meta::OneVsOneClassifier::decision_function)
@@ -4424,7 +5756,7 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def(py::init([classifier_factory_from_py](py::function factory, int code_size, int random_state) {
             return new ingenuityml::meta::OutputCodeClassifier(classifier_factory_from_py(factory), code_size, random_state);
         }), py::arg("estimator_factory"), py::arg("code_size") = 0, py::arg("random_state") = -1)
-        .def("fit", &ingenuityml::meta::OutputCodeClassifier::fit)
+        .def("fit", &fit_with_sample_weight<ingenuityml::meta::OutputCodeClassifier>, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::meta::OutputCodeClassifier::predict_classes)
         .def("predict_proba", &ingenuityml::meta::OutputCodeClassifier::predict_proba)
         .def("decision_function", &ingenuityml::meta::OutputCodeClassifier::decision_function)
@@ -4435,11 +5767,38 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::meta::OutputCodeClassifier::is_fitted);
 
     py::class_<ingenuityml::meta::MultiOutputClassifier, ingenuityml::Estimator>(meta_module, "MultiOutputClassifier")
-        .def(py::init([classifier_factory_from_py](py::function factory) {
-            return new ingenuityml::meta::MultiOutputClassifier(classifier_factory_from_py(factory));
-        }), py::arg("estimator_factory"))
-        .def("fit", py::overload_cast<const ingenuityml::MatrixXd&, const ingenuityml::VectorXd&>(&ingenuityml::meta::MultiOutputClassifier::fit))
-        .def("fit", py::overload_cast<const ingenuityml::MatrixXd&, const ingenuityml::MatrixXd&>(&ingenuityml::meta::MultiOutputClassifier::fit))
+        .def(py::init([classifier_from_estimator](py::object estimator) {
+            return new ingenuityml::meta::MultiOutputClassifier(classifier_from_estimator(estimator));
+        }), py::arg("estimator"))
+        .def("fit", [](ingenuityml::meta::MultiOutputClassifier& self, const ingenuityml::MatrixXd& X,
+                       const ingenuityml::MatrixXd& y, py::object sample_weight, py::kwargs fit_params) -> ingenuityml::meta::MultiOutputClassifier& {
+                 if (fit_params.size() != 0) {
+                     throw std::invalid_argument(
+                         "Passing extra keyword arguments to MultiOutputClassifier.fit is only supported if enable_metadata_routing=True");
+                 }
+                 if (sample_weight.is_none()) {
+                     self.fit(X, y);
+                 } else {
+                     self.fit(X, y, sample_weight.cast<ingenuityml::VectorXd>());
+                 }
+                 return self;
+             }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
+        .def("partial_fit", [](ingenuityml::meta::MultiOutputClassifier& self, const ingenuityml::MatrixXd& X,
+                               const ingenuityml::MatrixXd& y, py::object classes, py::object sample_weight) -> ingenuityml::meta::MultiOutputClassifier& {
+                 std::vector<std::vector<int>> class_lists;
+                 if (!classes.is_none()) {
+                     for (auto item : classes.cast<py::list>()) {
+                         class_lists.push_back(item.cast<std::vector<int>>());
+                     }
+                 }
+                 if (sample_weight.is_none()) {
+                     self.partial_fit(X, y, ingenuityml::VectorXd(), class_lists);
+                 } else {
+                     self.partial_fit(X, y, sample_weight.cast<ingenuityml::VectorXd>(), class_lists);
+                 }
+                 return self;
+             }, py::arg("X"), py::arg("y"), py::arg("classes") = py::none(), py::arg("sample_weight") = py::none(),
+                py::return_value_policy::reference)
         .def("predict", &ingenuityml::meta::MultiOutputClassifier::predict)
         .def("predict_proba", &ingenuityml::meta::MultiOutputClassifier::predict_proba)
         .def("get_params", &ingenuityml::meta::MultiOutputClassifier::get_params)
@@ -4448,11 +5807,22 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::meta::MultiOutputClassifier::is_fitted);
 
     py::class_<ingenuityml::meta::MultiOutputRegressor, ingenuityml::Estimator>(meta_module, "MultiOutputRegressor")
-        .def(py::init([regressor_factory_from_py](py::function factory) {
-            return new ingenuityml::meta::MultiOutputRegressor(regressor_factory_from_py(factory));
-        }), py::arg("estimator_factory"))
-        .def("fit", py::overload_cast<const ingenuityml::MatrixXd&, const ingenuityml::VectorXd&>(&ingenuityml::meta::MultiOutputRegressor::fit))
-        .def("fit", py::overload_cast<const ingenuityml::MatrixXd&, const ingenuityml::MatrixXd&>(&ingenuityml::meta::MultiOutputRegressor::fit))
+        .def(py::init([regressor_from_estimator](py::object estimator) {
+            return new ingenuityml::meta::MultiOutputRegressor(regressor_from_estimator(estimator));
+        }), py::arg("estimator"))
+        .def("fit", [](ingenuityml::meta::MultiOutputRegressor& self, const ingenuityml::MatrixXd& X,
+                       const ingenuityml::MatrixXd& y, py::object sample_weight, py::kwargs fit_params) -> ingenuityml::meta::MultiOutputRegressor& {
+                 if (fit_params.size() != 0) {
+                     throw std::invalid_argument(
+                         "Passing extra keyword arguments to MultiOutputRegressor.fit is only supported if enable_metadata_routing=True");
+                 }
+                 if (sample_weight.is_none()) {
+                     self.fit(X, y);
+                 } else {
+                     self.fit(X, y, sample_weight.cast<ingenuityml::VectorXd>());
+                 }
+                 return self;
+             }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::meta::MultiOutputRegressor::predict)
         .def("get_params", &ingenuityml::meta::MultiOutputRegressor::get_params)
         .def("set_params", &ingenuityml::meta::MultiOutputRegressor::set_params)
@@ -4460,24 +5830,92 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::meta::MultiOutputRegressor::is_fitted);
 
     py::class_<ingenuityml::meta::ClassifierChain, ingenuityml::Estimator>(meta_module, "ClassifierChain")
-        .def(py::init([classifier_factory_from_py](py::function factory, const std::vector<int>& order) {
-            return new ingenuityml::meta::ClassifierChain(classifier_factory_from_py(factory), order);
-        }), py::arg("estimator_factory"), py::arg("order") = std::vector<int>{})
-        .def("fit", py::overload_cast<const ingenuityml::MatrixXd&, const ingenuityml::VectorXd&>(&ingenuityml::meta::ClassifierChain::fit))
-        .def("fit", py::overload_cast<const ingenuityml::MatrixXd&, const ingenuityml::MatrixXd&>(&ingenuityml::meta::ClassifierChain::fit))
+        .def(py::init([classifier_from_estimator](py::object estimator, py::object order, py::object cv,
+                                                   const std::string& chain_method, int random_state) {
+            bool random_order = false;
+            std::vector<int> order_values;
+            if (!order.is_none()) {
+                if (py::isinstance<py::str>(order)) {
+                    if (order.cast<std::string>() != "random") {
+                        throw std::invalid_argument("order must be None, 'random', or a permutation");
+                    }
+                    random_order = true;
+                } else {
+                    order_values = order.cast<std::vector<int>>();
+                }
+            }
+            int folds = 0;
+            if (!cv.is_none()) {
+                folds = cv.cast<int>();
+            }
+            return new ingenuityml::meta::ClassifierChain(classifier_from_estimator(estimator), order_values, folds,
+                                                          random_state, chain_method, ingenuityml::Params{}, random_order);
+        }), py::arg("estimator"), py::arg("order") = py::none(), py::arg("cv") = py::none(),
+           py::arg("chain_method") = "predict", py::arg("random_state") = -1)
+        .def("fit", [](ingenuityml::meta::ClassifierChain& self, const ingenuityml::MatrixXd& X,
+                       const ingenuityml::MatrixXd& y, py::object sample_weight, py::kwargs fit_params) -> ingenuityml::meta::ClassifierChain& {
+                 if (fit_params.size() != 0 || !sample_weight.is_none()) {
+                     throw std::invalid_argument(
+                         "Passing extra keyword arguments to ClassifierChain.fit is only supported if enable_metadata_routing=True");
+                 }
+                 self.fit(X, y);
+                 return self;
+             }, py::arg("X"), py::arg("Y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::meta::ClassifierChain::predict)
         .def("predict_proba", &ingenuityml::meta::ClassifierChain::predict_proba)
+        .def("predict_log_proba", [](const ingenuityml::meta::ClassifierChain& self, const ingenuityml::MatrixXd& X) {
+                 const std::vector<ingenuityml::MatrixXd> probabilities = self.predict_proba(X);
+                 ingenuityml::MatrixXd logged(X.rows(), static_cast<int>(probabilities.size()));
+                 for (size_t output = 0; output < probabilities.size(); ++output) {
+                     if (probabilities[output].cols() < 2) {
+                         throw std::runtime_error("predict_log_proba needs a binary predict_proba");
+                     }
+                     for (int row = 0; row < X.rows(); ++row) {
+                         logged(row, static_cast<int>(output)) = std::log(std::max(probabilities[output](row, 1), 1e-300));
+                     }
+                 }
+                 return logged;
+             })
+        .def("decision_function", &ingenuityml::meta::ClassifierChain::decision_function)
         .def("get_params", &ingenuityml::meta::ClassifierChain::get_params)
         .def("set_params", &ingenuityml::meta::ClassifierChain::set_params)
         .def("order", &ingenuityml::meta::ClassifierChain::order)
         .def("is_fitted", &ingenuityml::meta::ClassifierChain::is_fitted);
 
     py::class_<ingenuityml::meta::RegressorChain, ingenuityml::Estimator>(meta_module, "RegressorChain")
-        .def(py::init([regressor_factory_from_py](py::function factory, const std::vector<int>& order) {
-            return new ingenuityml::meta::RegressorChain(regressor_factory_from_py(factory), order);
-        }), py::arg("estimator_factory"), py::arg("order") = std::vector<int>{})
-        .def("fit", py::overload_cast<const ingenuityml::MatrixXd&, const ingenuityml::VectorXd&>(&ingenuityml::meta::RegressorChain::fit))
-        .def("fit", py::overload_cast<const ingenuityml::MatrixXd&, const ingenuityml::MatrixXd&>(&ingenuityml::meta::RegressorChain::fit))
+        .def(py::init([regressor_from_estimator](py::object estimator, py::object order, py::object cv, int random_state) {
+            bool random_order = false;
+            std::vector<int> order_values;
+            if (!order.is_none()) {
+                if (py::isinstance<py::str>(order)) {
+                    if (order.cast<std::string>() != "random") {
+                        throw std::invalid_argument("order must be None, 'random', or a permutation");
+                    }
+                    random_order = true;
+                } else {
+                    order_values = order.cast<std::vector<int>>();
+                }
+            }
+            int folds = 0;
+            if (!cv.is_none()) {
+                folds = cv.cast<int>();
+            }
+            return new ingenuityml::meta::RegressorChain(regressor_from_estimator(estimator), order_values, folds,
+                                                         random_state, ingenuityml::Params{}, random_order);
+        }), py::arg("estimator"), py::arg("order") = py::none(), py::arg("cv") = py::none(), py::arg("random_state") = -1)
+        .def("fit", [](ingenuityml::meta::RegressorChain& self, const ingenuityml::MatrixXd& X,
+                       const ingenuityml::MatrixXd& y, py::object sample_weight, py::kwargs fit_params) -> ingenuityml::meta::RegressorChain& {
+                 if (fit_params.size() != 0) {
+                     throw std::invalid_argument(
+                         "Passing extra keyword arguments to RegressorChain.fit is only supported if enable_metadata_routing=True");
+                 }
+                 if (sample_weight.is_none()) {
+                     self.fit(X, y);
+                 } else {
+                     self.fit(X, y, sample_weight.cast<ingenuityml::VectorXd>());
+                 }
+                 return self;
+             }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::meta::RegressorChain::predict)
         .def("get_params", &ingenuityml::meta::RegressorChain::get_params)
         .def("set_params", &ingenuityml::meta::RegressorChain::set_params)
@@ -4495,9 +5933,14 @@ PYBIND11_MODULE(ingenuityml, m) {
     };
     
     py::class_<ingenuityml::mixture::GaussianMixture, ingenuityml::Estimator>(mixture_module, "GaussianMixture")
-        .def(py::init<int, int, double, int>(), 
-             py::arg("n_components") = 1, py::arg("max_iter") = 100, 
-             py::arg("tol") = 1e-3, py::arg("random_state") = -1)
+        .def(py::init<int, int, double, int, const std::string&, double, int, const std::string&, bool,
+                      const ingenuityml::VectorXd&, bool, const ingenuityml::MatrixXd&, bool, const ingenuityml::MatrixXd&, bool>(),
+             py::arg("n_components") = 1, py::arg("max_iter") = 100, py::arg("tol") = 1e-3, py::arg("random_state") = -1,
+             py::arg("covariance_type") = "full", py::arg("reg_covar") = 1e-6, py::arg("n_init") = 1,
+             py::arg("init_params") = "kmeans", py::arg("has_weights_init") = false,
+             py::arg("weights_init") = ingenuityml::VectorXd(), py::arg("has_means_init") = false,
+             py::arg("means_init") = ingenuityml::MatrixXd(), py::arg("has_precisions_init") = false,
+             py::arg("precisions_init") = ingenuityml::MatrixXd(), py::arg("warm_start") = false)
         .def("fit", gaussian_mixture_fit, py::arg("X"), py::arg("y") = py::none())
         .def("predict", &ingenuityml::mixture::GaussianMixture::predict)
         .def("predict_proba", &ingenuityml::mixture::GaussianMixture::predict_proba)
@@ -4539,7 +5982,14 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("embedding", &ingenuityml::manifold::MDS::embedding);
 
     py::class_<ingenuityml::manifold::ClassicalMDS, ingenuityml::Estimator, ingenuityml::Transformer>(manifold_module, "ClassicalMDS")
-        .def(py::init<int>(), py::arg("n_components") = 2)
+        .def(py::init([](int n_components, const std::string& metric, py::object metric_params) {
+                 std::map<std::string, double> params;
+                 if (!metric_params.is_none()) {
+                     params = metric_params.cast<std::map<std::string, double>>();
+                 }
+                 return ingenuityml::manifold::ClassicalMDS(n_components, metric, params);
+             }),
+             py::arg("n_components") = 2, py::arg("metric") = "euclidean", py::arg("metric_params") = py::none())
         .def("fit", &ingenuityml::manifold::ClassicalMDS::fit)
         .def("transform", &ingenuityml::manifold::ClassicalMDS::transform)
         .def("fit_transform", &ingenuityml::manifold::ClassicalMDS::fit_transform)
@@ -4570,7 +6020,9 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("embedding", &ingenuityml::manifold::LocallyLinearEmbedding::embedding);
 
     py::class_<ingenuityml::manifold::SpectralEmbedding, ingenuityml::Estimator, ingenuityml::Transformer>(manifold_module, "SpectralEmbedding")
-        .def(py::init<int, int>(), py::arg("n_components") = 2, py::arg("n_neighbors") = 5)
+        .def(py::init<int, int, const std::string&, double>(),
+             py::arg("n_components") = 2, py::arg("n_neighbors") = 5,
+             py::arg("affinity") = "nearest_neighbors", py::arg("gamma") = -1.0)
         .def("fit", &ingenuityml::manifold::SpectralEmbedding::fit)
         .def("transform", &ingenuityml::manifold::SpectralEmbedding::transform)
         .def("inverse_transform", &ingenuityml::manifold::SpectralEmbedding::inverse_transform)
@@ -4584,18 +6036,18 @@ PYBIND11_MODULE(ingenuityml, m) {
     py::module_ semi_supervised_module = m.def_submodule("semi_supervised", "Semi-supervised learning");
     
     py::class_<ingenuityml::semi_supervised::LabelPropagation, ingenuityml::Estimator, ingenuityml::Classifier>(semi_supervised_module, "LabelPropagation")
-        .def(py::init<double, int, double, const std::string&>(), 
+        .def(py::init<double, int, double, const std::string&, int>(), 
              py::arg("gamma") = 20.0, py::arg("max_iter") = 30, 
-             py::arg("tol") = 1e-3, py::arg("kernel") = "rbf")
+             py::arg("tol") = 1e-3, py::arg("kernel") = "rbf", py::arg("n_neighbors") = 7)
         .def("fit", &ingenuityml::semi_supervised::LabelPropagation::fit)
         .def("predict", &ingenuityml::semi_supervised::LabelPropagation::predict_classes)
         .def("predict_proba", &ingenuityml::semi_supervised::LabelPropagation::predict_proba)
         .def("classes", &ingenuityml::semi_supervised::LabelPropagation::classes);
     
     py::class_<ingenuityml::semi_supervised::LabelSpreading, ingenuityml::Estimator, ingenuityml::Classifier>(semi_supervised_module, "LabelSpreading")
-        .def(py::init<double, double, int, double, const std::string&>(), 
+        .def(py::init<double, double, int, double, const std::string&, int>(), 
              py::arg("alpha") = 0.2, py::arg("gamma") = 20.0, py::arg("max_iter") = 30, 
-             py::arg("tol") = 1e-3, py::arg("kernel") = "rbf")
+             py::arg("tol") = 1e-3, py::arg("kernel") = "rbf", py::arg("n_neighbors") = 7)
         .def("fit", &ingenuityml::semi_supervised::LabelSpreading::fit)
         .def("predict", &ingenuityml::semi_supervised::LabelSpreading::predict_classes)
         .def("predict_proba", &ingenuityml::semi_supervised::LabelSpreading::predict_proba)
@@ -4626,8 +6078,13 @@ PYBIND11_MODULE(ingenuityml, m) {
     };
     
     py::class_<ingenuityml::preprocessing::MaxAbsScaler, ingenuityml::Estimator, ingenuityml::Transformer>(preprocessing_module, "MaxAbsScaler")
-        .def(py::init<>())
+        .def(py::init<bool>(), py::arg("clip") = false)
         .def("fit", maxabs_scaler_fit, py::arg("X"), py::arg("y") = py::none())
+        .def("partial_fit", [](ingenuityml::preprocessing::MaxAbsScaler& self, const ingenuityml::MatrixXd& X, py::object y_py) -> ingenuityml::preprocessing::MaxAbsScaler& {
+            ingenuityml::VectorXd y = y_py.is_none() ? ingenuityml::VectorXd::Zero(X.rows()) : py::cast<ingenuityml::VectorXd>(y_py);
+            self.partial_fit(X, y);
+            return self;
+        }, py::arg("X"), py::arg("y") = py::none(), py::return_value_policy::reference)
         .def("transform", &ingenuityml::preprocessing::MaxAbsScaler::transform)
         .def("inverse_transform", &ingenuityml::preprocessing::MaxAbsScaler::inverse_transform)
         .def("fit_transform", maxabs_scaler_fit_transform, py::arg("X"), py::arg("y") = py::none())
@@ -4651,9 +6108,15 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("fit_transform", binarizer_fit_transform, py::arg("X"), py::arg("y") = py::none());
 
     py::class_<ingenuityml::preprocessing::LabelBinarizer, ingenuityml::Estimator, ingenuityml::Transformer>(preprocessing_module, "LabelBinarizer")
-        .def(py::init<int, int>(), py::arg("neg_label") = 0, py::arg("pos_label") = 1)
+        .def(py::init<int, int, bool>(), py::arg("neg_label") = 0, py::arg("pos_label") = 1, py::arg("sparse_output") = false)
         .def("fit", &ingenuityml::preprocessing::LabelBinarizer::fit)
-        .def("transform", &ingenuityml::preprocessing::LabelBinarizer::transform)
+        .def("transform", [](const ingenuityml::preprocessing::LabelBinarizer& self, const ingenuityml::MatrixXd& X) {
+            ingenuityml::MatrixXd encoded = self.transform(X);
+            if (!self.sparse_output()) {
+                return py::cast(encoded);
+            }
+            return py::module_::import("scipy.sparse").attr("csr_matrix")(py::cast(encoded));
+        })
         .def("inverse_transform", &ingenuityml::preprocessing::LabelBinarizer::inverse_transform)
         .def("fit_transform", &ingenuityml::preprocessing::LabelBinarizer::fit_transform)
         .def("get_params", &ingenuityml::preprocessing::LabelBinarizer::get_params)
@@ -4662,9 +6125,22 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("classes", &ingenuityml::preprocessing::LabelBinarizer::classes);
 
     py::class_<ingenuityml::preprocessing::MultiLabelBinarizer, ingenuityml::Estimator, ingenuityml::Transformer>(preprocessing_module, "MultiLabelBinarizer")
-        .def(py::init<>())
+        .def(py::init([](py::object classes, bool sparse_output) {
+                 std::vector<double> labels;
+                 if (!classes.is_none()) {
+                     labels = classes.cast<std::vector<double>>();
+                 }
+                 return ingenuityml::preprocessing::MultiLabelBinarizer(labels, sparse_output);
+             }),
+             py::arg("classes") = py::none(), py::arg("sparse_output") = false)
         .def("fit", &ingenuityml::preprocessing::MultiLabelBinarizer::fit)
-        .def("transform", &ingenuityml::preprocessing::MultiLabelBinarizer::transform)
+        .def("transform", [](const ingenuityml::preprocessing::MultiLabelBinarizer& self, const ingenuityml::MatrixXd& X) {
+            ingenuityml::MatrixXd encoded = self.transform(X);
+            if (!self.sparse_output()) {
+                return py::cast(encoded);
+            }
+            return py::module_::import("scipy.sparse").attr("csr_matrix")(py::cast(encoded));
+        })
         .def("inverse_transform", &ingenuityml::preprocessing::MultiLabelBinarizer::inverse_transform)
         .def("fit_transform", &ingenuityml::preprocessing::MultiLabelBinarizer::fit_transform)
         .def("get_params", &ingenuityml::preprocessing::MultiLabelBinarizer::get_params)
@@ -4673,9 +6149,38 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("classes", &ingenuityml::preprocessing::MultiLabelBinarizer::classes);
 
     py::class_<ingenuityml::preprocessing::KBinsDiscretizer, ingenuityml::Estimator, ingenuityml::Transformer>(preprocessing_module, "KBinsDiscretizer")
-        .def(py::init<int, const std::string&, const std::string&>(),
-             py::arg("n_bins") = 5, py::arg("encode") = "onehot", py::arg("strategy") = "uniform")
-        .def("fit", &ingenuityml::preprocessing::KBinsDiscretizer::fit)
+        .def(py::init([](py::object n_bins, const std::string& encode, const std::string& strategy, const std::string& quantile_method, py::object subsample, int random_state) {
+            int bins = 5;
+            std::vector<int> per_feature;
+            if (py::isinstance<py::int_>(n_bins)) {
+                bins = n_bins.cast<int>();
+            } else {
+                per_feature = n_bins.cast<std::vector<int>>();
+                if (!per_feature.empty()) {
+                    bins = per_feature.front();
+                }
+            }
+            const int subsample_rows = subsample.is_none() ? -1 : subsample.cast<int>();
+            return ingenuityml::preprocessing::KBinsDiscretizer(
+                bins, encode, strategy, quantile_method, subsample_rows, random_state, per_feature);
+        }), py::arg("n_bins") = 5, py::arg("encode") = "onehot", py::arg("strategy") = "quantile",
+            py::arg("quantile_method") = "averaged_inverted_cdf", py::arg("subsample") = 200000, py::arg("random_state") = -1)
+        .def("fit", [](ingenuityml::preprocessing::KBinsDiscretizer& self, const ingenuityml::MatrixXd& X, py::object y, py::object sample_weight) -> ingenuityml::preprocessing::KBinsDiscretizer& {
+            ingenuityml::VectorXd target = y.is_none() ? ingenuityml::VectorXd::Zero(X.rows()) : y.cast<ingenuityml::VectorXd>();
+            if (sample_weight.is_none()) {
+                self.fit(X, target);
+            } else {
+                self.fit(X, target, sample_weight.cast<ingenuityml::VectorXd>(), true);
+            }
+            return self;
+        }, py::arg("X"), py::arg("y") = py::none(), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
+        .def("bin_edges", [](const ingenuityml::preprocessing::KBinsDiscretizer& self) {
+            py::list edges;
+            for (const auto& edge : self.bin_edges()) {
+                edges.append(edge);
+            }
+            return edges;
+        })
         .def("transform", &ingenuityml::preprocessing::KBinsDiscretizer::transform)
         .def("inverse_transform", &ingenuityml::preprocessing::KBinsDiscretizer::inverse_transform)
         .def("fit_transform", &ingenuityml::preprocessing::KBinsDiscretizer::fit_transform)
@@ -4685,7 +6190,18 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("output_dim", &ingenuityml::preprocessing::KBinsDiscretizer::output_dim);
 
     py::class_<ingenuityml::preprocessing::QuantileTransformer, ingenuityml::Estimator, ingenuityml::Transformer>(preprocessing_module, "QuantileTransformer")
-        .def(py::init<int, const std::string&>(), py::arg("n_quantiles") = 1000, py::arg("output_distribution") = "uniform")
+        .def(py::init([](int n_quantiles, const std::string& output_distribution, int random_state, py::object subsample,
+                         bool ignore_implicit_zeros) {
+                 int subsample_rows = -1;
+                 if (!subsample.is_none()) {
+                     subsample_rows = subsample.cast<int>();
+                 }
+                 return ingenuityml::preprocessing::QuantileTransformer(
+                     n_quantiles, output_distribution, random_state, subsample_rows, ignore_implicit_zeros);
+             }),
+             py::arg("n_quantiles") = 1000, py::arg("output_distribution") = "uniform",
+             py::arg("random_state") = -1, py::arg("subsample") = 10000,
+             py::arg("ignore_implicit_zeros") = false)
         .def("fit", &ingenuityml::preprocessing::QuantileTransformer::fit)
         .def("transform", &ingenuityml::preprocessing::QuantileTransformer::transform)
         .def("inverse_transform", &ingenuityml::preprocessing::QuantileTransformer::inverse_transform)
@@ -4706,22 +6222,112 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("lambdas", &ingenuityml::preprocessing::PowerTransformer::lambdas);
 
     py::class_<ingenuityml::preprocessing::FunctionTransformer, ingenuityml::Estimator, ingenuityml::Transformer>(preprocessing_module, "FunctionTransformer")
-        .def(py::init<const std::string&, const std::string&, bool>(),
-             py::arg("func") = "identity", py::arg("inverse_func") = "identity", py::arg("validate") = true)
+        .def(py::init([](py::object func, py::object inverse_func, bool validate, bool accept_sparse, bool check_inverse,
+                         py::object feature_names_out, py::object kw_args, py::object inv_kw_args) {
+                 auto callable = [](const py::object& value) {
+                     return !value.is_none() && !py::isinstance<py::str>(value) && py::hasattr(value, "__call__");
+                 };
+                 const bool func_callable = callable(func);
+                 const bool inverse_callable = callable(inverse_func);
+                 std::string func_name = "identity";
+                 if (py::isinstance<py::str>(func)) {
+                     func_name = func.cast<std::string>();
+                 } else if (!func.is_none() && !func_callable) {
+                     throw std::invalid_argument("func must be a string, a callable, or None");
+                 }
+                 std::string inverse_name = "identity";
+                 if (inverse_func.is_none()) {
+                     inverse_name = "none";
+                 } else if (py::isinstance<py::str>(inverse_func)) {
+                     inverse_name = inverse_func.cast<std::string>();
+                 } else if (!inverse_callable) {
+                     throw std::invalid_argument("inverse_func must be a string, a callable, or None");
+                 }
+                 std::string names_mode;
+                 const bool names_callable = callable(feature_names_out);
+                 if (py::isinstance<py::str>(feature_names_out)) {
+                     names_mode = feature_names_out.cast<std::string>();
+                 } else if (!feature_names_out.is_none() && !names_callable) {
+                     throw std::invalid_argument("feature_names_out must be None, 'one-to-one', or a callable");
+                 }
+                 auto* transformer = new ingenuityml::preprocessing::FunctionTransformer(
+                     func_name, inverse_name, validate, accept_sparse, check_inverse, names_mode);
+                 auto as_dict = [](const py::object& value) {
+                     return value.is_none() ? py::dict() : py::reinterpret_borrow<py::dict>(value);
+                 };
+                 if (func_callable) {
+                     py::dict forward = as_dict(kw_args);
+                     transformer->set_func([func, forward](const ingenuityml::MatrixXd& X,
+                                                           const ingenuityml::preprocessing::FunctionTransformer::KwArgs&) {
+                         py::object result = py::reinterpret_steal<py::object>(
+                             PyObject_Call(func.ptr(), py::make_tuple(X).ptr(), forward.ptr()));
+                         if (!result) {
+                             throw py::error_already_set();
+                         }
+                         return result.cast<ingenuityml::MatrixXd>();
+                     });
+                 }
+                 if (inverse_callable) {
+                     py::dict backward = as_dict(inv_kw_args);
+                     transformer->set_inverse_func(
+                         [inverse_func, backward](const ingenuityml::MatrixXd& X,
+                                                  const ingenuityml::preprocessing::FunctionTransformer::KwArgs&) {
+                             py::object result = py::reinterpret_steal<py::object>(
+                                 PyObject_Call(inverse_func.ptr(), py::make_tuple(X).ptr(), backward.ptr()));
+                             if (!result) {
+                                 throw py::error_already_set();
+                             }
+                             return result.cast<ingenuityml::MatrixXd>();
+                         });
+                 }
+                 if (names_callable) {
+                     transformer->set_feature_names_out_fn([feature_names_out, transformer](const std::vector<std::string>& names) {
+                         py::object py_self = py::cast(transformer, py::return_value_policy::reference);
+                         return feature_names_out(py_self, names).cast<std::vector<std::string>>();
+                     });
+                 }
+                 return transformer;
+             }),
+             py::arg("func") = py::none(), py::arg("inverse_func") = "identity", py::arg("validate") = true,
+             py::arg("accept_sparse") = false, py::arg("check_inverse") = true,
+             py::arg("feature_names_out") = py::none(), py::arg("kw_args") = py::none(),
+             py::arg("inv_kw_args") = py::none())
         .def("fit", &ingenuityml::preprocessing::FunctionTransformer::fit)
         .def("transform", &ingenuityml::preprocessing::FunctionTransformer::transform)
         .def("inverse_transform", &ingenuityml::preprocessing::FunctionTransformer::inverse_transform)
         .def("fit_transform", &ingenuityml::preprocessing::FunctionTransformer::fit_transform)
+        .def("get_feature_names_out", &ingenuityml::preprocessing::FunctionTransformer::get_feature_names_out,
+             py::arg("input_features") = std::vector<std::string>{})
         .def("get_params", &ingenuityml::preprocessing::FunctionTransformer::get_params)
         .def("set_params", &ingenuityml::preprocessing::FunctionTransformer::set_params)
         .def("is_fitted", &ingenuityml::preprocessing::FunctionTransformer::is_fitted);
 
     py::class_<ingenuityml::preprocessing::SplineTransformer, ingenuityml::Estimator, ingenuityml::Transformer>(preprocessing_module, "SplineTransformer")
-        .def(py::init<int, int, bool>(), py::arg("n_knots") = 5, py::arg("degree") = 3, py::arg("include_bias") = true)
-        .def("fit", &ingenuityml::preprocessing::SplineTransformer::fit)
+        .def(py::init([](int n_knots, int degree, bool include_bias, py::object knots, const std::string& extrapolation,
+                         const std::string& order, const std::string& handle_missing, bool sparse_output) {
+            if (py::isinstance<py::str>(knots)) {
+                return new ingenuityml::preprocessing::SplineTransformer(
+                    n_knots, degree, include_bias, knots.cast<std::string>(), extrapolation, order, handle_missing,
+                    sparse_output);
+            }
+            return new ingenuityml::preprocessing::SplineTransformer(
+                n_knots, degree, include_bias, knots.cast<ingenuityml::MatrixXd>(), extrapolation, order,
+                handle_missing, sparse_output);
+        }), py::arg("n_knots") = 5, py::arg("degree") = 3, py::arg("include_bias") = true, py::arg("knots") = "uniform",
+             py::arg("extrapolation") = "constant", py::arg("order") = "C", py::arg("handle_missing") = "error",
+             py::arg("sparse_output") = false)
+        .def("fit", [](ingenuityml::preprocessing::SplineTransformer& self, const ingenuityml::MatrixXd& X, py::object y,
+                       py::object sample_weight) -> ingenuityml::Estimator& {
+                 ingenuityml::VectorXd target = y.is_none() ? ingenuityml::VectorXd() : y.cast<ingenuityml::VectorXd>();
+                 if (sample_weight.is_none()) {
+                     return self.fit(X, target);
+                 }
+                 return self.fit(X, target, sample_weight.cast<ingenuityml::VectorXd>());
+             }, py::arg("X"), py::arg("y") = py::none(), py::arg("sample_weight") = py::none(),
+             py::return_value_policy::reference)
         .def("transform", &ingenuityml::preprocessing::SplineTransformer::transform)
         .def("inverse_transform", &ingenuityml::preprocessing::SplineTransformer::inverse_transform)
-        .def("fit_transform", &ingenuityml::preprocessing::SplineTransformer::fit_transform)
+        .def("fit_transform", static_cast<ingenuityml::MatrixXd (ingenuityml::preprocessing::SplineTransformer::*)(const ingenuityml::MatrixXd&, const ingenuityml::VectorXd&)>(&ingenuityml::preprocessing::SplineTransformer::fit_transform))
         .def("get_params", &ingenuityml::preprocessing::SplineTransformer::get_params)
         .def("set_params", &ingenuityml::preprocessing::SplineTransformer::set_params)
         .def("is_fitted", &ingenuityml::preprocessing::SplineTransformer::is_fitted)
@@ -4729,27 +6335,45 @@ PYBIND11_MODULE(ingenuityml, m) {
     
     // Additional clustering methods
     py::class_<ingenuityml::cluster::SpectralClustering, ingenuityml::Estimator>(cluster_module, "SpectralClustering")
-        .def(py::init<int, const std::string&, double, int, int>(), 
-             py::arg("n_clusters") = 8, py::arg("affinity") = "rbf", 
-             py::arg("gamma") = 1.0, py::arg("n_neighbors") = 10, py::arg("random_state") = -1)
+        .def(py::init([](int n_clusters, const std::string& affinity, double gamma, int n_neighbors, int random_state,
+                         const std::string& eigen_solver, int n_components, int n_init, double eigen_tol,
+                         const std::string& assign_labels, double degree, double coef0, py::object kernel_params) {
+                 double kernel_gamma = std::numeric_limits<double>::quiet_NaN();
+                 if (!kernel_params.is_none()) {
+                     py::dict params = kernel_params.cast<py::dict>();
+                     if (params.contains("gamma")) kernel_gamma = params["gamma"].cast<double>();
+                 }
+                 return ingenuityml::cluster::SpectralClustering(
+                     n_clusters, affinity, gamma, n_neighbors, random_state, eigen_solver, n_components, n_init,
+                     eigen_tol, assign_labels, degree, coef0, kernel_gamma);
+             }),
+             py::arg("n_clusters") = 8, py::arg("affinity") = "rbf", py::arg("gamma") = 1.0,
+             py::arg("n_neighbors") = 10, py::arg("random_state") = -1, py::arg("eigen_solver") = "",
+             py::arg("n_components") = -1, py::arg("n_init") = 10, py::arg("eigen_tol") = -1.0,
+             py::arg("assign_labels") = "kmeans", py::arg("degree") = 3.0, py::arg("coef0") = 1.0,
+             py::arg("kernel_params") = py::none())
         .def("fit", &ingenuityml::cluster::SpectralClustering::fit)
         .def("fit_predict", &ingenuityml::cluster::SpectralClustering::fit_predict)
         .def("labels", &ingenuityml::cluster::SpectralClustering::labels)
         .def("embedding", &ingenuityml::cluster::SpectralClustering::embedding);
     
     // Helper lambda for optional y parameter in MiniBatchKMeans
-    auto minibatch_kmeans_fit = [](ingenuityml::cluster::MiniBatchKMeans& self, const ingenuityml::MatrixXd& X, py::object y_py = py::none()) -> ingenuityml::Estimator& {
+    auto minibatch_kmeans_fit = [](ingenuityml::cluster::MiniBatchKMeans& self, const ingenuityml::MatrixXd& X,
+                                   py::object y_py, py::object sample_weight) -> ingenuityml::Estimator& {
         ingenuityml::VectorXd y = y_py.is_none() ? ingenuityml::VectorXd::Zero(X.rows()) : py::cast<ingenuityml::VectorXd>(y_py);
-        return self.fit(X, y);
+        if (sample_weight.is_none()) return self.fit(X, y);
+        return self.fit(X, y, sample_weight.cast<ingenuityml::VectorXd>());
     };
     
     py::class_<ingenuityml::cluster::MiniBatchKMeans, ingenuityml::Estimator>(cluster_module, "MiniBatchKMeans")
-        .def(py::init<int, int, double, int, int, int, double, std::string>(),
+        .def(py::init<int, int, double, int, int, int, double, std::string, bool, int, int, const ingenuityml::VectorXd&>(),
              py::arg("n_clusters") = 8, py::arg("max_iter") = 100,
              py::arg("tol") = 0.0, py::arg("batch_size") = 1024, py::arg("random_state") = -1,
              py::arg("max_no_improvement") = 10, py::arg("reassignment_ratio") = 0.01,
-             py::arg("init") = "k-means++")
-        .def("fit", minibatch_kmeans_fit, py::arg("X"), py::arg("y") = py::none(), py::return_value_policy::reference)
+             py::arg("init") = "k-means++", py::arg("compute_labels") = true, py::arg("init_size") = -1,
+             py::arg("n_init") = -1, py::arg("sample_weight") = ingenuityml::VectorXd())
+        .def("fit", minibatch_kmeans_fit, py::arg("X"), py::arg("y") = py::none(),
+             py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("partial_fit", [](ingenuityml::cluster::MiniBatchKMeans& self, const ingenuityml::MatrixXd& X, py::object y_py) -> ingenuityml::Estimator& {
             ingenuityml::VectorXd y = y_py.is_none() ? ingenuityml::VectorXd::Zero(X.rows()) : py::cast<ingenuityml::VectorXd>(y_py);
             return self.partial_fit(X, y);
@@ -4777,10 +6401,30 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::cluster::MeanShift::is_fitted);
 
     py::class_<ingenuityml::cluster::OPTICS, ingenuityml::Estimator>(cluster_module, "OPTICS")
-        .def(py::init<int, double, const std::string&, double, const std::string&, double, bool, int>(),
+        .def(py::init([](int min_samples, double max_eps, const std::string& metric, double eps,
+                         const std::string& cluster_method, double xi, bool predecessor_correction, int min_cluster_size,
+                         double p, py::object metric_params, const std::string& algorithm, int leaf_size) {
+                 ingenuityml::VectorXd weights;
+                 double effective_p = p;
+                 if (!metric_params.is_none()) {
+                     py::dict params = metric_params.cast<py::dict>();
+                     if (params.contains("p")) {
+                         effective_p = params["p"].cast<double>();
+                     }
+                     if (params.contains("w")) {
+                         const std::vector<double> values = params["w"].cast<std::vector<double>>();
+                         weights = ingenuityml::VectorXd::Map(values.data(), static_cast<Eigen::Index>(values.size()));
+                     }
+                 }
+                 return ingenuityml::cluster::OPTICS(min_samples, max_eps, metric, eps, cluster_method, xi,
+                                                     predecessor_correction, min_cluster_size, effective_p, weights,
+                                                     algorithm, leaf_size);
+             }),
              py::arg("min_samples") = 5, py::arg("max_eps") = std::numeric_limits<double>::infinity(),
              py::arg("metric") = "euclidean", py::arg("eps") = -1.0, py::arg("cluster_method") = "xi",
-             py::arg("xi") = 0.05, py::arg("predecessor_correction") = true, py::arg("min_cluster_size") = -1)
+             py::arg("xi") = 0.05, py::arg("predecessor_correction") = true, py::arg("min_cluster_size") = -1,
+             py::arg("p") = 2.0, py::arg("metric_params") = py::none(), py::arg("algorithm") = "auto",
+             py::arg("leaf_size") = 30)
         .def("fit", [](ingenuityml::cluster::OPTICS& self, const ingenuityml::MatrixXd& X, py::object y) -> ingenuityml::cluster::OPTICS& {
             ingenuityml::VectorXd y_vec = y.is_none() ? ingenuityml::VectorXd() : y.cast<ingenuityml::VectorXd>();
             return static_cast<ingenuityml::cluster::OPTICS&>(self.fit(X, y_vec));
@@ -4797,18 +6441,28 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::cluster::OPTICS::is_fitted);
 
     py::class_<ingenuityml::cluster::Birch, ingenuityml::Estimator>(cluster_module, "Birch")
-        .def(py::init([](py::object n_clusters, double threshold, int branching_factor) {
+        .def(py::init([](py::object n_clusters, double threshold, int branching_factor, bool compute_labels) {
                  int resolved = -1;
                  if (!n_clusters.is_none()) {
                      resolved = n_clusters.cast<int>();
                  }
-                 return std::make_unique<ingenuityml::cluster::Birch>(resolved, threshold, branching_factor);
+                 return std::make_unique<ingenuityml::cluster::Birch>(resolved, threshold, branching_factor, compute_labels);
              }),
-             py::arg("n_clusters") = 3, py::arg("threshold") = 0.5, py::arg("branching_factor") = 50)
+             py::arg("n_clusters") = 3, py::arg("threshold") = 0.5, py::arg("branching_factor") = 50,
+             py::arg("compute_labels") = true)
         .def("fit", [](ingenuityml::cluster::Birch& self, const ingenuityml::MatrixXd& X, py::object y) -> ingenuityml::cluster::Birch& {
             ingenuityml::VectorXd y_vec = y.is_none() ? ingenuityml::VectorXd() : y.cast<ingenuityml::VectorXd>();
             return static_cast<ingenuityml::cluster::Birch&>(self.fit(X, y_vec));
         }, py::arg("X"), py::arg("y") = py::none(), py::return_value_policy::reference)
+        .def("partial_fit", [](ingenuityml::cluster::Birch& self, py::object X, py::object y) -> ingenuityml::cluster::Birch& {
+            if (X.is_none()) {
+                return static_cast<ingenuityml::cluster::Birch&>(self.partial_fit());
+            }
+            ingenuityml::VectorXd y_vec = y.is_none() ? ingenuityml::VectorXd() : y.cast<ingenuityml::VectorXd>();
+            return static_cast<ingenuityml::cluster::Birch&>(self.partial_fit(X.cast<ingenuityml::MatrixXd>(), y_vec));
+        }, py::arg("X") = py::none(), py::arg("y") = py::none(), py::return_value_policy::reference)
+        .def("transform", &ingenuityml::cluster::Birch::transform)
+        .def("fit_transform", &ingenuityml::cluster::Birch::fit_transform)
         .def("fit_predict", &ingenuityml::cluster::Birch::fit_predict)
         .def("predict", &ingenuityml::cluster::Birch::predict)
         .def("labels", &ingenuityml::cluster::Birch::labels)
@@ -4819,13 +6473,21 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::cluster::Birch::is_fitted);
 
     py::class_<ingenuityml::cluster::BisectingKMeans, ingenuityml::Estimator>(cluster_module, "BisectingKMeans")
-        .def(py::init<int, int, double, const std::string&, int>(),
+        .def(py::init<int, int, double, const std::string&, int, int, const std::string&, const std::string&, const ingenuityml::VectorXd&>(),
              py::arg("n_clusters") = 8, py::arg("max_iter") = 300, py::arg("tol") = 1e-4,
-             py::arg("init") = "k-means++", py::arg("random_state") = -1)
-        .def("fit", [](ingenuityml::cluster::BisectingKMeans& self, const ingenuityml::MatrixXd& X, py::object y) -> ingenuityml::cluster::BisectingKMeans& {
+             py::arg("init") = "k-means++", py::arg("random_state") = -1, py::arg("n_init") = 1,
+             py::arg("algorithm") = "lloyd", py::arg("bisecting_strategy") = "biggest_inertia",
+             py::arg("sample_weight") = ingenuityml::VectorXd())
+        .def("fit", [](ingenuityml::cluster::BisectingKMeans& self, const ingenuityml::MatrixXd& X, py::object y,
+                       py::object sample_weight) -> ingenuityml::cluster::BisectingKMeans& {
             ingenuityml::VectorXd y_vec = y.is_none() ? ingenuityml::VectorXd() : y.cast<ingenuityml::VectorXd>();
-            return static_cast<ingenuityml::cluster::BisectingKMeans&>(self.fit(X, y_vec));
-        }, py::arg("X"), py::arg("y") = py::none(), py::return_value_policy::reference)
+            if (sample_weight.is_none()) {
+                return static_cast<ingenuityml::cluster::BisectingKMeans&>(self.fit(X, y_vec));
+            }
+            return static_cast<ingenuityml::cluster::BisectingKMeans&>(
+                self.fit(X, y_vec, sample_weight.cast<ingenuityml::VectorXd>()));
+        }, py::arg("X"), py::arg("y") = py::none(), py::arg("sample_weight") = py::none(),
+           py::return_value_policy::reference)
         .def("fit_predict", &ingenuityml::cluster::BisectingKMeans::fit_predict)
         .def("predict", &ingenuityml::cluster::BisectingKMeans::predict)
         .def("cluster_centers", &ingenuityml::cluster::BisectingKMeans::cluster_centers)
@@ -4835,9 +6497,10 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::cluster::BisectingKMeans::is_fitted);
 
     py::class_<ingenuityml::cluster::AffinityPropagation, ingenuityml::Estimator>(cluster_module, "AffinityPropagation")
-        .def(py::init<double, int, int, double, int>(),
+        .def(py::init<double, int, int, double, int, const std::string&>(),
              py::arg("damping") = 0.5, py::arg("max_iter") = 200, py::arg("convergence_iter") = 15,
-             py::arg("preference") = std::numeric_limits<double>::quiet_NaN(), py::arg("random_state") = -1)
+             py::arg("preference") = std::numeric_limits<double>::quiet_NaN(), py::arg("random_state") = -1,
+             py::arg("affinity") = "euclidean")
         .def("fit", [](ingenuityml::cluster::AffinityPropagation& self, const ingenuityml::MatrixXd& X, py::object y) -> ingenuityml::cluster::AffinityPropagation& {
             ingenuityml::VectorXd y_vec = y.is_none() ? ingenuityml::VectorXd() : y.cast<ingenuityml::VectorXd>();
             return static_cast<ingenuityml::cluster::AffinityPropagation&>(self.fit(X, y_vec));
@@ -4852,8 +6515,40 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::cluster::AffinityPropagation::is_fitted);
 
     py::class_<ingenuityml::cluster::FeatureAgglomeration, ingenuityml::Estimator, ingenuityml::Transformer>(cluster_module, "FeatureAgglomeration")
-        .def(py::init<int, const std::string&, const std::string&>(),
-             py::arg("n_clusters") = 2, py::arg("linkage") = "single", py::arg("affinity") = "euclidean")
+        .def(py::init([](py::object n_clusters, const std::string& linkage, const std::string& affinity,
+                         const std::string& metric, const ingenuityml::MatrixXd& connectivity,
+                         py::object compute_full_tree, py::object pooling_func,
+                         py::object distance_threshold, bool compute_distances) {
+                 int clusters = n_clusters.is_none() ? 0 : n_clusters.cast<int>();
+                 double threshold = distance_threshold.is_none()
+                                        ? std::numeric_limits<double>::quiet_NaN()
+                                        : distance_threshold.cast<double>();
+                 std::string tree = "auto";
+                 if (py::isinstance<py::bool_>(compute_full_tree)) {
+                     tree = compute_full_tree.cast<bool>() ? "true" : "false";
+                 } else if (py::isinstance<py::str>(compute_full_tree)) {
+                     tree = compute_full_tree.cast<std::string>();
+                 } else {
+                     throw std::invalid_argument("compute_full_tree must be auto, True, or False");
+                 }
+                 std::string pool = "mean";
+                 if (py::isinstance<py::str>(pooling_func)) {
+                     pool = pooling_func.cast<std::string>();
+                 } else if (py::hasattr(pooling_func, "__name__")) {
+                     pool = pooling_func.attr("__name__").cast<std::string>();
+                     if (pool == "amax") pool = "max";
+                     if (pool == "amin") pool = "min";
+                 } else {
+                     throw std::invalid_argument("pooling_func must be mean, median, max, min, or a matching callable");
+                 }
+                 return ingenuityml::cluster::FeatureAgglomeration(
+                     clusters, linkage, affinity, metric, connectivity, tree, pool, threshold,
+                     compute_distances);
+             }),
+             py::arg("n_clusters") = 2, py::arg("linkage") = "ward", py::arg("affinity") = "euclidean",
+             py::arg("metric") = "", py::arg("connectivity") = ingenuityml::MatrixXd(),
+             py::arg("compute_full_tree") = "auto", py::arg("pooling_func") = "mean",
+             py::arg("distance_threshold") = py::none(), py::arg("compute_distances") = false)
         .def("fit", [](ingenuityml::cluster::FeatureAgglomeration& self, const ingenuityml::MatrixXd& X, py::object y) -> ingenuityml::cluster::FeatureAgglomeration& {
             ingenuityml::VectorXd y_vec = y.is_none() ? ingenuityml::VectorXd() : y.cast<ingenuityml::VectorXd>();
             return static_cast<ingenuityml::cluster::FeatureAgglomeration&>(self.fit(X, y_vec));
@@ -4862,12 +6557,17 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("inverse_transform", &ingenuityml::cluster::FeatureAgglomeration::inverse_transform)
         .def("fit_transform", &ingenuityml::cluster::FeatureAgglomeration::fit_transform)
         .def("labels", &ingenuityml::cluster::FeatureAgglomeration::labels)
+        .def("distances", &ingenuityml::cluster::FeatureAgglomeration::distances)
         .def("get_params", &ingenuityml::cluster::FeatureAgglomeration::get_params)
         .def("set_params", &ingenuityml::cluster::FeatureAgglomeration::set_params)
         .def("is_fitted", &ingenuityml::cluster::FeatureAgglomeration::is_fitted);
 
     py::class_<ingenuityml::cluster::SpectralBiclustering, ingenuityml::Estimator>(cluster_module, "SpectralBiclustering")
-        .def(py::init<int, int>(), py::arg("n_clusters") = 3, py::arg("random_state") = -1)
+        .def(py::init<int, int, const std::string&, int, int, const std::string&, int, bool, const std::string&, int, int, int>(),
+             py::arg("n_clusters") = 3, py::arg("random_state") = -1, py::arg("method") = "bistochastic",
+             py::arg("n_components") = 6, py::arg("n_best") = 3, py::arg("svd_method") = "randomized",
+             py::arg("n_init") = 10, py::arg("mini_batch") = false, py::arg("init") = "k-means++",
+             py::arg("n_svd_vecs") = -1, py::arg("n_row_clusters") = -1, py::arg("n_column_clusters") = -1)
         .def("fit", [](ingenuityml::cluster::SpectralBiclustering& self, const ingenuityml::MatrixXd& X, py::object y) -> ingenuityml::cluster::SpectralBiclustering& {
             ingenuityml::VectorXd y_vec = y.is_none() ? ingenuityml::VectorXd() : y.cast<ingenuityml::VectorXd>();
             return static_cast<ingenuityml::cluster::SpectralBiclustering&>(self.fit(X, y_vec));
@@ -4879,7 +6579,10 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("is_fitted", &ingenuityml::cluster::SpectralBiclustering::is_fitted);
 
     py::class_<ingenuityml::cluster::SpectralCoclustering, ingenuityml::Estimator>(cluster_module, "SpectralCoclustering")
-        .def(py::init<int, int>(), py::arg("n_clusters") = 3, py::arg("random_state") = -1)
+        .def(py::init<int, int, const std::string&, int, bool, const std::string&, int>(),
+             py::arg("n_clusters") = 3, py::arg("random_state") = -1, py::arg("svd_method") = "randomized",
+             py::arg("n_svd_vecs") = -1, py::arg("mini_batch") = false, py::arg("init") = "k-means++",
+             py::arg("n_init") = 10)
         .def("fit", [](ingenuityml::cluster::SpectralCoclustering& self, const ingenuityml::MatrixXd& X, py::object y) -> ingenuityml::cluster::SpectralCoclustering& {
             ingenuityml::VectorXd y_vec = y.is_none() ? ingenuityml::VectorXd() : y.cast<ingenuityml::VectorXd>();
             return static_cast<ingenuityml::cluster::SpectralCoclustering&>(self.fit(X, y_vec));
@@ -4926,7 +6629,10 @@ PYBIND11_MODULE(ingenuityml, m) {
              py::arg("beta_2") = 0.999,
              py::arg("epsilon") = 1e-8,
              py::arg("n_iter_no_change") = 10)
-        .def("fit", &ingenuityml::neural_network::MLPClassifier::fit)
+        .def("fit", [](ingenuityml::neural_network::MLPClassifier& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, py::object sample_weight) -> ingenuityml::Estimator& {
+            if (sample_weight.is_none()) return self.fit(X, y);
+            return self.fit(X, y, sample_weight.cast<ingenuityml::VectorXd>());
+        }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::neural_network::MLPClassifier::predict_classes)
         .def("predict_proba", &ingenuityml::neural_network::MLPClassifier::predict_proba)
         .def("decision_function", &ingenuityml::neural_network::MLPClassifier::decision_function)
@@ -4964,7 +6670,10 @@ PYBIND11_MODULE(ingenuityml, m) {
              py::arg("beta_2") = 0.999,
              py::arg("epsilon") = 1e-8,
              py::arg("n_iter_no_change") = 10)
-        .def("fit", &ingenuityml::neural_network::MLPRegressor::fit)
+        .def("fit", [](ingenuityml::neural_network::MLPRegressor& self, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y, py::object sample_weight) -> ingenuityml::Estimator& {
+            if (sample_weight.is_none()) return self.fit(X, y);
+            return self.fit(X, y, sample_weight.cast<ingenuityml::VectorXd>());
+        }, py::arg("X"), py::arg("y"), py::arg("sample_weight") = py::none(), py::return_value_policy::reference)
         .def("predict", &ingenuityml::neural_network::MLPRegressor::predict)
         .def("alpha", &ingenuityml::neural_network::MLPRegressor::alpha)
         .def("learning_rate", &ingenuityml::neural_network::MLPRegressor::learning_rate)
@@ -4992,4 +6701,13 @@ PYBIND11_MODULE(ingenuityml, m) {
         .def("intercept_visible", &ingenuityml::neural_network::BernoulliRBM::intercept_visible)
         .def("intercept_hidden", &ingenuityml::neural_network::BernoulliRBM::intercept_hidden)
         .def("n_iter", &ingenuityml::neural_network::BernoulliRBM::n_iter);
+
+    {
+        py::module_ util = py::module_::import("importlib.util");
+        const std::string surface = std::string(INGENUITYML_SOURCE_DIR) + "/python/sklearn_surface.py";
+        py::object spec = util.attr("spec_from_file_location")("ingenuityml._sklearn_surface", surface);
+        py::object surface_mod = util.attr("module_from_spec")(spec);
+        spec.attr("loader").attr("exec_module")(surface_mod);
+        surface_mod.attr("install")(m);
+    }
 }

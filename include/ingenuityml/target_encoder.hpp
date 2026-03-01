@@ -19,8 +19,13 @@ private:
     int cv_;
     bool shuffle_;
     int random_state_;
+    std::string target_type_;
+    std::vector<std::vector<double>> supplied_categories_;
     bool fitted_ = false;
+    std::string resolved_target_type_ = "continuous";
     double target_mean_ = 0.0;
+    std::vector<double> classes_;
+    std::vector<double> class_means_;
     std::vector<std::vector<double>> categories_;
     std::vector<std::vector<double>> encodings_;
 
@@ -29,7 +34,8 @@ private:
 
 public:
     TargetEncoder(double smooth = 1.0, int cv = 5, bool auto_smooth = false, bool shuffle = false,
-                  int random_state = -1);
+                  int random_state = -1, const std::vector<std::vector<double>>& categories = {},
+                  const std::string& target_type = "auto");
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     MatrixXd transform(const MatrixXd& X) const override;

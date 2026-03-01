@@ -18,9 +18,7 @@ class TestDiscriminantAnalysis(unittest.TestCase):
 
     def test_quadratic_discriminant_analysis(self):
         """Test QuadraticDiscriminantAnalysis"""
-        qda = ingenuityml.discriminant_analysis.QuadraticDiscriminantAnalysis(
-            regularization=0.0
-        )
+        qda = ingenuityml.discriminant_analysis.QuadraticDiscriminantAnalysis()
         qda.fit(self.X, self.y_class)
         
         predictions = qda.predict(self.X)
@@ -34,9 +32,7 @@ class TestDiscriminantAnalysis(unittest.TestCase):
 
     def test_linear_discriminant_analysis(self):
         """Test LinearDiscriminantAnalysis"""
-        lda = ingenuityml.discriminant_analysis.LinearDiscriminantAnalysis(
-            regularization=0.0
-        )
+        lda = ingenuityml.discriminant_analysis.LinearDiscriminantAnalysis()
         lda.fit(self.X, self.y_class)
 
         predictions = lda.predict(self.X)

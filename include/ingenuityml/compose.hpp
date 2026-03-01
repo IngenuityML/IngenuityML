@@ -4,6 +4,7 @@
 #include <vector>
 #include <string>
 #include <memory>
+#include <functional>
 #include <unordered_map>
 
 namespace ingenuityml {
@@ -21,6 +22,11 @@ private:
     bool fitted_;
     std::vector<int> remaining_columns_; // Columns not specified in transformers
     bool drop_remaining_;
+    double sparse_threshold_;
+    std::unordered_map<std::string, double> transformer_weights_;
+    bool verbose_feature_names_out_;
+    int n_features_in_;
+    std::vector<int> output_widths_;
 
 public:
     /**
@@ -32,7 +38,9 @@ public:
     ColumnTransformer(
         const std::vector<std::tuple<std::string, std::shared_ptr<Transformer>, std::vector<int>>>& transformers,
         const std::string& remainder = "drop",
-        double sparse_threshold = 0.3
+        double sparse_threshold = 0.3,
+        const std::unordered_map<std::string, double>& transformer_weights = {},
+        bool verbose_feature_names_out = true
     );
     
     /**
@@ -41,6 +49,7 @@ public:
      * @param y Target values (optional)
      */
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight);
     
     /**
      * Transform data using the fitted transformers
@@ -81,6 +90,7 @@ public:
      * Get all transformer names
      */
     std::vector<std::string> get_transformer_names() const;
+    std::vector<std::string> get_feature_names_out(const std::vector<std::string>& input_features = {}) const;
 
 private:
     /**
@@ -100,7 +110,12 @@ class TransformedTargetRegressor : public Estimator, public Regressor {
 private:
     std::shared_ptr<Regressor> regressor_;
     std::shared_ptr<Transformer> transformer_;
+    std::function<VectorXd(const VectorXd&)> func_;
+    std::function<VectorXd(const VectorXd&)> inverse_func_;
+    bool check_inverse_;
     bool fitted_;
+
+    VectorXd transform_target(const VectorXd& y) const;
 
 public:
     /**
@@ -110,7 +125,10 @@ public:
      */
     TransformedTargetRegressor(
         std::shared_ptr<Regressor> regressor,
-        std::shared_ptr<Transformer> transformer = nullptr
+        std::shared_ptr<Transformer> transformer = nullptr,
+        std::function<VectorXd(const VectorXd&)> func = nullptr,
+        std::function<VectorXd(const VectorXd&)> inverse_func = nullptr,
+        bool check_inverse = true
     );
     
     /**
@@ -119,6 +137,7 @@ public:
      * @param y Target values (will be transformed)
      */
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight);
     
     /**
      * Predict and inverse-transform the predictions

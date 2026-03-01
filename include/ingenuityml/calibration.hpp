@@ -31,6 +31,8 @@ private:
     int cv_;
     bool ensemble_;
     ClassifierFactory clone_;
+    Params fit_params_;
+    VectorXd sample_weight_;
     bool fitted_;
     VectorXi classes_;
     std::vector<double> slope_;
@@ -55,6 +57,8 @@ public:
     );
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight);
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const Params& fit_params);
     VectorXi predict_classes(const MatrixXd& X) const override;
     MatrixXd predict_proba(const MatrixXd& X) const override;
     VectorXd decision_function(const MatrixXd& X) const override;

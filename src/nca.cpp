@@ -1,7 +1,9 @@
 #include "ingenuityml/nca.hpp"
 #include <Eigen/Dense>
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -653,17 +655,21 @@ MatrixXd lda_components(const MatrixXd& X, const std::vector<int>& labels, int n
 
 } // namespace
 
-NeighborhoodComponentsAnalysis::NeighborhoodComponentsAnalysis(int n_components, std::string init, int max_iter, double tol)
-    : n_components_(n_components), init_(std::move(init)), max_iter_(max_iter), tol_(tol) {
+NeighborhoodComponentsAnalysis::NeighborhoodComponentsAnalysis(int n_components, std::string init, int max_iter, double tol,
+                                                               bool warm_start, std::function<void(const MatrixXd&, int)> callback,
+                                                               int verbose, int random_state)
+    : n_components_(n_components), init_(std::move(init)), max_iter_(max_iter), tol_(tol), warm_start_(warm_start),
+      callback_(std::move(callback)), verbose_(verbose), random_state_(random_state) {
     if (max_iter_ < 1) {
         throw std::invalid_argument("max_iter must be at least 1");
     }
     if (tol_ < 0.0) {
         throw std::invalid_argument("tol must be non-negative");
     }
-    if (init_ != "auto" && init_ != "identity" && init_ != "pca" && init_ != "lda") {
-        throw std::invalid_argument("init must be auto, identity, pca, or lda");
+    if (init_ != "auto" && init_ != "identity" && init_ != "pca" && init_ != "lda" && init_ != "random") {
+        throw std::invalid_argument("init must be auto, identity, pca, lda, or random");
     }
+    (void)verbose_;
 }
 
 Estimator& NeighborhoodComponentsAnalysis::fit(const MatrixXd& X, const VectorXd& y) {
@@ -689,8 +695,69 @@ Estimator& NeighborhoodComponentsAnalysis::fit(const MatrixXd& X, const VectorXd
             initialization = "identity";
         }
     }
+    if (warm_start_ && fitted_ && components_.rows() == components && components_.cols() == features) {
+        initialization = "warm";
+    } else if (warm_start_ && fitted_ && components_.cols() != features) {
+        throw std::invalid_argument("warm_start components do not match the number of features");
+    }
     MatrixXd transformation = MatrixXd::Zero(components, features);
-    if (initialization == "identity") {
+    if (initialization == "warm") {
+        transformation = components_;
+    } else if (initialization == "random") {
+        std::array<uint32_t, 624> key{};
+        uint32_t state = random_state_ >= 0 ? static_cast<uint32_t>(random_state_) : 0u;
+        for (int index = 0; index < 624; ++index) {
+            key[static_cast<size_t>(index)] = state;
+            state = 1812433253u * (state ^ (state >> 30)) + static_cast<uint32_t>(index) + 1u;
+        }
+        int position = 624;
+        auto next_uint = [&]() {
+            if (position == 624) {
+                for (int index = 0; index < 227; ++index) {
+                    const uint32_t mixed = (key[static_cast<size_t>(index)] & 0x80000000u) |
+                                           (key[static_cast<size_t>(index + 1)] & 0x7fffffffu);
+                    key[static_cast<size_t>(index)] =
+                        key[static_cast<size_t>(index + 397)] ^ (mixed >> 1) ^ (mixed & 1u ? 0x9908b0dfu : 0u);
+                }
+                for (int index = 227; index < 623; ++index) {
+                    const uint32_t mixed = (key[static_cast<size_t>(index)] & 0x80000000u) |
+                                           (key[static_cast<size_t>(index + 1)] & 0x7fffffffu);
+                    key[static_cast<size_t>(index)] =
+                        key[static_cast<size_t>(index - 227)] ^ (mixed >> 1) ^ (mixed & 1u ? 0x9908b0dfu : 0u);
+                }
+                const uint32_t mixed = (key[623] & 0x80000000u) | (key[0] & 0x7fffffffu);
+                key[623] = key[396] ^ (mixed >> 1) ^ (mixed & 1u ? 0x9908b0dfu : 0u);
+                position = 0;
+            }
+            uint32_t value = key[static_cast<size_t>(position++)];
+            value ^= value >> 11;
+            value ^= (value << 7) & 0x9d2c5680u;
+            value ^= (value << 15) & 0xefc60000u;
+            value ^= value >> 18;
+            return value;
+        };
+        auto standard_normal = [&]() {
+            double radius = 0.0;
+            double x1 = 0.0;
+            double x2 = 0.0;
+            do {
+                auto random = [&]() {
+                    const uint32_t high = next_uint() >> 5;
+                    const uint32_t low = next_uint() >> 6;
+                    return (static_cast<double>(high) * 67108864.0 + static_cast<double>(low)) / 9007199254740992.0;
+                };
+                x1 = 2.0 * random() - 1.0;
+                x2 = 2.0 * random() - 1.0;
+                radius = x1 * x1 + x2 * x2;
+            } while (radius >= 1.0 || radius == 0.0);
+            return std::sqrt(-2.0 * std::log(radius) / radius) * x2;
+        };
+        for (int row = 0; row < components; ++row) {
+            for (int column = 0; column < features; ++column) {
+                transformation(row, column) = standard_normal();
+            }
+        }
+    } else if (initialization == "identity") {
         for (int index = 0; index < std::min(components, features); ++index) {
             transformation(index, index) = 1.0;
         }
@@ -699,7 +766,7 @@ Estimator& NeighborhoodComponentsAnalysis::fit(const MatrixXd& X, const VectorXd
     } else if (initialization == "lda") {
         transformation = lda_components(X, labels, components);
     } else {
-        throw std::invalid_argument("init must be auto, identity, pca, or lda");
+        throw std::invalid_argument("init must be auto, identity, pca, lda, or random");
     }
     std::vector<double> theta(static_cast<size_t>(components * features), 0.0);
     for (int row = 0; row < components; ++row) {
@@ -749,6 +816,15 @@ Estimator& NeighborhoodComponentsAnalysis::fit(const MatrixXd& X, const VectorXd
                 changes.erase(changes.begin());
             }
         }
+        if (callback_) {
+            MatrixXd current_components(components, features);
+            for (int row = 0; row < components; ++row) {
+                for (int column = 0; column < features; ++column) {
+                    current_components(row, column) = theta[static_cast<size_t>(row * features + column)];
+                }
+            }
+            callback_(current_components, iterations);
+        }
         if (relative <= tol_) {
             break;
         }
@@ -788,6 +864,8 @@ MatrixXd NeighborhoodComponentsAnalysis::fit_transform(const MatrixXd& X, const 
 Params NeighborhoodComponentsAnalysis::get_params() const {
     return {{"n_components", std::to_string(n_components_)},
             {"init", init_},
+            {"warm_start", warm_start_ ? "true" : "false"},
+            {"random_state", std::to_string(random_state_)},
             {"max_iter", std::to_string(max_iter_)},
             {"tol", std::to_string(tol_)}};
 }
@@ -797,6 +875,8 @@ Estimator& NeighborhoodComponentsAnalysis::set_params(const Params& params) {
     init_ = utils::get_param_string(params, "init", init_);
     max_iter_ = utils::get_param_int(params, "max_iter", max_iter_);
     tol_ = utils::get_param_double(params, "tol", tol_);
+    warm_start_ = utils::get_param_bool(params, "warm_start", warm_start_);
+    random_state_ = utils::get_param_int(params, "random_state", random_state_);
     return *this;
 }
 

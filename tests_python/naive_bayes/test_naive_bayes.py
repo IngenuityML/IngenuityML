@@ -79,7 +79,7 @@ class TestGaussianNB(unittest.TestCase):
         
         # Test parameter setting
         model.set_params({'var_smoothing': '1e-8'})
-        self.assertEqual(model.get_params()['var_smoothing'], "0.000000")
+        self.assertAlmostEqual(float(model.get_params()['var_smoothing']), 1e-8)
         
     def test_performance(self):
         """Test model performance"""

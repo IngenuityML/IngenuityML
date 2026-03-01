@@ -9,11 +9,42 @@
 namespace ingenuityml {
 namespace meta {
 
-FixedThresholdClassifier::FixedThresholdClassifier(std::shared_ptr<Estimator> estimator, double threshold, int pos_label)
-    : estimator_(std::move(estimator)), threshold_(threshold), pos_label_(pos_label) {
+FixedThresholdClassifier::FixedThresholdClassifier(std::shared_ptr<Estimator> estimator, double threshold, int pos_label,
+                                                   const std::string& response_method)
+    : estimator_(std::move(estimator)), threshold_(threshold), pos_label_(pos_label), response_method_(response_method) {
     if (!estimator_ || dynamic_cast<Classifier*>(estimator_.get()) == nullptr) {
         throw std::invalid_argument("FixedThresholdClassifier requires a classifier");
     }
+    if (response_method_ != "auto" && response_method_ != "predict_proba" && response_method_ != "decision_function") {
+        throw std::invalid_argument("response_method must be auto, predict_proba, or decision_function");
+    }
+}
+
+std::string FixedThresholdClassifier::resolved_response() const {
+    if (response_method_ == "auto") {
+        return "predict_proba";
+    }
+    return response_method_;
+}
+
+VectorXd FixedThresholdClassifier::positive_scores(const MatrixXd& X) const {
+    const auto* classifier = dynamic_cast<const Classifier*>(estimator_.get());
+    const int positive = positive_index();
+    if (resolved_response() == "decision_function") {
+        VectorXd scores = classifier->decision_function(X);
+        if (scores.size() != X.rows()) {
+            throw std::runtime_error("decision_function size does not match the number of samples");
+        }
+        if (positive == 0 && classes_.size() == 2) {
+            scores *= -1.0;
+        }
+        return scores;
+    }
+    MatrixXd probabilities = classifier->predict_proba(X);
+    if (probabilities.cols() < positive + 1) {
+        throw std::runtime_error("predict_proba columns do not match the number of classes");
+    }
+    return probabilities.col(positive);
 }
 
 int FixedThresholdClassifier::positive_index() const {
@@ -47,16 +78,13 @@ VectorXi FixedThresholdClassifier::predict_classes(const MatrixXd& X) const {
     if (!fitted_) {
         throw std::runtime_error("FixedThresholdClassifier must be fitted before predict");
     }
-    MatrixXd probabilities = dynamic_cast<const Classifier*>(estimator_.get())->predict_proba(X);
-    if (probabilities.cols() != static_cast<int>(classes_.size())) {
-        throw std::runtime_error("predict_proba columns do not match the number of classes");
-    }
+    const VectorXd scores = positive_scores(X);
     const int positive = positive_index();
     const int negative = positive == 0 ? 1 : 0;
+    const double cutoff = resolved_response() == "decision_function" && threshold_ == 0.5 ? 0.0 : threshold_;
     VectorXi labels(X.rows());
     for (int row = 0; row < X.rows(); ++row) {
-        labels(row) = probabilities(row, positive) >= threshold_ ? classes_[static_cast<size_t>(positive)]
-                                                                  : classes_[static_cast<size_t>(negative)];
+        labels(row) = scores(row) >= cutoff ? classes_[static_cast<size_t>(positive)] : classes_[static_cast<size_t>(negative)];
     }
     return labels;
 }
@@ -68,6 +96,16 @@ MatrixXd FixedThresholdClassifier::predict_proba(const MatrixXd& X) const {
     return dynamic_cast<const Classifier*>(estimator_.get())->predict_proba(X);
 }
 
+MatrixXd FixedThresholdClassifier::predict_log_proba(const MatrixXd& X) const {
+    MatrixXd probabilities = predict_proba(X);
+    for (int row = 0; row < probabilities.rows(); ++row) {
+        for (int column = 0; column < probabilities.cols(); ++column) {
+            probabilities(row, column) = std::log(std::max(probabilities(row, column), 1e-300));
+        }
+    }
+    return probabilities;
+}
+
 VectorXd FixedThresholdClassifier::decision_function(const MatrixXd& X) const {
     if (!fitted_) {
         throw std::runtime_error("FixedThresholdClassifier must be fitted before decision_function");
@@ -76,12 +114,15 @@ VectorXd FixedThresholdClassifier::decision_function(const MatrixXd& X) const {
 }
 
 Params FixedThresholdClassifier::get_params() const {
-    return {{"threshold", std::to_string(threshold_)}, {"pos_label", std::to_string(pos_label_)}};
+    return {{"threshold", std::to_string(threshold_)},
+            {"pos_label", std::to_string(pos_label_)},
+            {"response_method", response_method_}};
 }
 
 Estimator& FixedThresholdClassifier::set_params(const Params& params) {
     threshold_ = utils::get_param_double(params, "threshold", threshold_);
     pos_label_ = utils::get_param_int(params, "pos_label", pos_label_);
+    response_method_ = utils::get_param_string(params, "response_method", response_method_);
     return *this;
 }
 
@@ -96,6 +137,10 @@ Estimator& FrozenEstimator::fit(const MatrixXd&, const VectorXd&) {
         throw std::runtime_error("FrozenEstimator requires an already fitted estimator");
     }
     return *this;
+}
+
+Estimator& FrozenEstimator::fit(const MatrixXd& X, const VectorXd& y, const Params&) {
+    return fit(X, y);
 }
 
 VectorXd FrozenEstimator::predict(const MatrixXd& X) const {
@@ -219,10 +264,14 @@ double classification_score(const std::string& scoring, const VectorXd& y_true, 
 } // namespace
 
 TunedThresholdClassifierCV::TunedThresholdClassifierCV(std::shared_ptr<Estimator> estimator, const std::string& scoring,
-                                                       int thresholds, int cv)
-    : estimator_(std::move(estimator)), scoring_(scoring), thresholds_(thresholds), cv_(cv) {
+                                                       int thresholds, int cv, const std::string& response_method)
+    : estimator_(std::move(estimator)), scoring_(scoring), response_method_(response_method), thresholds_(thresholds),
+      cv_(cv) {
     if (!estimator_ || dynamic_cast<Classifier*>(estimator_.get()) == nullptr) {
         throw std::invalid_argument("TunedThresholdClassifierCV requires a classifier");
+    }
+    if (response_method_ != "auto" && response_method_ != "predict_proba" && response_method_ != "decision_function") {
+        throw std::invalid_argument("response_method must be auto, predict_proba, or decision_function");
     }
     if (scoring_ != "balanced_accuracy" && scoring_ != "accuracy") {
         throw std::invalid_argument("scoring must be balanced_accuracy or accuracy");
@@ -257,8 +306,14 @@ Estimator& TunedThresholdClassifierCV::fit(const MatrixXd& X, const VectorXd& y)
     fold_scores.reserve(splits.size());
     for (const auto& split : splits) {
         estimator_->fit(rows_of(X, split.first), values_of(y, split.first));
-        MatrixXd probabilities = classifier->predict_proba(rows_of(X, split.second));
-        VectorXd scores = probabilities.col(probabilities.cols() - 1);
+        const MatrixXd X_validation = rows_of(X, split.second);
+        VectorXd scores;
+        if (response_method_ == "decision_function") {
+            scores = classifier->decision_function(X_validation);
+        } else {
+            MatrixXd probabilities = classifier->predict_proba(X_validation);
+            scores = probabilities.col(probabilities.cols() - 1);
+        }
         VectorXd y_validation = values_of(y, split.second);
         std::vector<double> thresholds = linspace(scores.minCoeff(), scores.maxCoeff(), thresholds_);
         if (almost_equal(thresholds.front(), thresholds.back())) {
@@ -305,12 +360,19 @@ VectorXi TunedThresholdClassifierCV::predict_classes(const MatrixXd& X) const {
     if (!fitted_) {
         throw std::runtime_error("TunedThresholdClassifierCV must be fitted before predict");
     }
-    MatrixXd probabilities = dynamic_cast<const Classifier*>(estimator_.get())->predict_proba(X);
+    const auto* classifier = dynamic_cast<const Classifier*>(estimator_.get());
+    VectorXd scores;
+    if (response_method_ == "decision_function") {
+        scores = classifier->decision_function(X);
+    } else {
+        MatrixXd probabilities = classifier->predict_proba(X);
+        scores = probabilities.col(probabilities.cols() - 1);
+    }
     const int positive = classes_.back();
     const int negative = classes_.front();
     VectorXi labels(X.rows());
     for (int row = 0; row < X.rows(); ++row) {
-        labels(row) = probabilities(row, probabilities.cols() - 1) >= best_threshold_ ? positive : negative;
+        labels(row) = scores(row) >= best_threshold_ ? positive : negative;
     }
     return labels;
 }
@@ -322,6 +384,16 @@ MatrixXd TunedThresholdClassifierCV::predict_proba(const MatrixXd& X) const {
     return dynamic_cast<const Classifier*>(estimator_.get())->predict_proba(X);
 }
 
+MatrixXd TunedThresholdClassifierCV::predict_log_proba(const MatrixXd& X) const {
+    MatrixXd probabilities = predict_proba(X);
+    for (int row = 0; row < probabilities.rows(); ++row) {
+        for (int column = 0; column < probabilities.cols(); ++column) {
+            probabilities(row, column) = std::log(std::max(probabilities(row, column), 1e-300));
+        }
+    }
+    return probabilities;
+}
+
 VectorXd TunedThresholdClassifierCV::decision_function(const MatrixXd& X) const {
     if (!fitted_) {
         throw std::runtime_error("TunedThresholdClassifierCV must be fitted before decision_function");
@@ -331,12 +403,14 @@ VectorXd TunedThresholdClassifierCV::decision_function(const MatrixXd& X) const 
 
 Params TunedThresholdClassifierCV::get_params() const {
     return {{"scoring", scoring_},
+            {"response_method", response_method_},
             {"thresholds", std::to_string(thresholds_)},
             {"cv", std::to_string(cv_)}};
 }
 
 Estimator& TunedThresholdClassifierCV::set_params(const Params& params) {
     scoring_ = utils::get_param_string(params, "scoring", scoring_);
+    response_method_ = utils::get_param_string(params, "response_method", response_method_);
     thresholds_ = utils::get_param_int(params, "thresholds", thresholds_);
     cv_ = utils::get_param_int(params, "cv", cv_);
     return *this;

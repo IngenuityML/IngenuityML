@@ -89,8 +89,16 @@ Estimator& RandomTreesEmbedding::fit(const MatrixXd& X, const VectorXd& y) {
     (void)y;
 
     n_features_ = static_cast<int>(X.cols());
-    trees_.clear();
-    categories_.clear();
+    int already = 0;
+    if (!warm_start_ || !fitted_) {
+        trees_.clear();
+        categories_.clear();
+    } else {
+        already = static_cast<int>(trees_.size());
+        if (n_estimators_ < already) {
+            throw std::invalid_argument("n_estimators must be larger or equal to the number of fitted trees when warm_start is true");
+        }
+    }
     trees_.reserve(static_cast<size_t>(n_estimators_));
     categories_.reserve(static_cast<size_t>(n_estimators_));
 
@@ -106,7 +114,18 @@ Estimator& RandomTreesEmbedding::fit(const MatrixXd& X, const VectorXd& y) {
 
     for (int tree_index = 0; tree_index < n_estimators_; ++tree_index) {
         const int tree_seed = static_cast<int>(tree_rng.randint(kInt32Max));
-        tree::ExtraTreeRegressor tree(max_depth_, min_samples_split_, min_samples_leaf_, features_per_split, tree_seed);
+        if (tree_index < already) {
+            if (bootstrap_) {
+                for (int row = 0; row < n_samples; ++row) {
+                    (void)tree_rng.randint(static_cast<uint32_t>(n_samples));
+                    (void)target_rng.random();
+                }
+            }
+            continue;
+        }
+        tree::ExtraTreeRegressor tree(max_depth_, min_samples_split_, min_samples_leaf_, features_per_split, tree_seed,
+                                      "mse", "random", min_weight_fraction_leaf_, max_leaf_nodes_,
+                                      min_impurity_decrease_, 0.0, {});
         MatrixXd fitted_x = X;
         VectorXd fitted_y = targets;
         if (bootstrap_) {
@@ -178,6 +197,11 @@ Params RandomTreesEmbedding::get_params() const {
     params["max_features"] = std::to_string(max_features_);
     params["bootstrap"] = bootstrap_ ? "true" : "false";
     params["random_state"] = std::to_string(random_state_);
+    params["min_weight_fraction_leaf"] = std::to_string(min_weight_fraction_leaf_);
+    params["max_leaf_nodes"] = std::to_string(max_leaf_nodes_);
+    params["min_impurity_decrease"] = std::to_string(min_impurity_decrease_);
+    params["warm_start"] = warm_start_ ? "true" : "false";
+    params["sparse_output"] = sparse_output_ ? "true" : "false";
     return params;
 }
 

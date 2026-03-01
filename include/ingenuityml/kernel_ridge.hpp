@@ -1,6 +1,7 @@
 #pragma once
 
 #include "base.hpp"
+#include <map>
 #include <string>
 
 namespace ingenuityml {
@@ -19,15 +20,18 @@ private:
     double degree_;
     double coef0_;
     double gamma_used_;
+    std::map<std::string, double> kernel_params_;
     MatrixXd X_fit_;
     VectorXd dual_coef_;
     bool fitted_;
 
 public:
     KernelRidge(double alpha = 1.0, const std::string& kernel = "linear",
-                double gamma = -1.0, double degree = 3.0, double coef0 = 1.0);
+                double gamma = -1.0, double degree = 3.0, double coef0 = 1.0,
+                const std::map<std::string, double>& kernel_params = {});
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight);
     VectorXd predict(const MatrixXd& X) const override;
     Params get_params() const override;
     Estimator& set_params(const Params& params) override;
@@ -42,11 +46,13 @@ private:
 
 /**
  * Centers a kernel matrix the way sklearn.preprocessing.KernelCenterer does.
+ * fit stores column means (K_fit_rows_) and the mean of those means (K_fit_all_).
+ * transform returns K - K_fit_rows_ - row_means + K_fit_all_.
  */
 class KernelCenterer : public Estimator, public Transformer {
 private:
-    VectorXd column_means_;
-    double grand_mean_;
+    VectorXd K_fit_rows_;
+    double K_fit_all_;
     bool fitted_;
 
 public:
@@ -59,6 +65,9 @@ public:
     Params get_params() const override;
     Estimator& set_params(const Params& params) override;
     bool is_fitted() const override { return fitted_; }
+
+    const VectorXd& K_fit_rows() const { return K_fit_rows_; }
+    double K_fit_all() const { return K_fit_all_; }
 };
 
 } // namespace kernel_ridge

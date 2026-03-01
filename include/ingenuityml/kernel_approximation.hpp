@@ -1,6 +1,7 @@
 #pragma once
 
 #include "base.hpp"
+#include <map>
 #include <string>
 
 namespace ingenuityml {
@@ -131,6 +132,7 @@ private:
     double degree_;
     int n_components_;
     int random_state_;
+    std::map<std::string, double> kernel_params_;
     double gamma_used_ = 1.0;
     MatrixXd components_;
     MatrixXd normalization_;
@@ -141,7 +143,8 @@ private:
 
 public:
     Nystroem(const std::string& kernel = "rbf", double gamma = -1.0, double coef0 = 1.0,
-             double degree = 3.0, int n_components = 100, int random_state = -1);
+             double degree = 3.0, int n_components = 100, int random_state = -1,
+             const std::map<std::string, double>& kernel_params = {});
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     MatrixXd transform(const MatrixXd& X) const override;

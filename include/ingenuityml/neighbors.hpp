@@ -26,11 +26,16 @@ private:
     std::string metric_;
     double p_;
     int n_jobs_;
+    int leaf_size_ = 30;
+    bool metric_p_set_ = false;
+    double metric_p_ = 2.0;
+    VectorXd feature_weights_;
 
 public:
     KNeighborsClassifier(int n_neighbors = 5, const std::string& weights = "uniform",
                         const std::string& algorithm = "auto", const std::string& metric = "euclidean",
                         double p = 2, int n_jobs = 1);
+    void configure_search(int leaf_size, bool metric_p_set, double metric_p, const VectorXd& feature_weights);
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     VectorXi predict_classes(const MatrixXd& X) const override;
@@ -63,11 +68,16 @@ private:
     std::string metric_;
     double p_;
     int n_jobs_;
+    int leaf_size_ = 30;
+    bool metric_p_set_ = false;
+    double metric_p_ = 2.0;
+    VectorXd feature_weights_;
 
 public:
     KNeighborsRegressor(int n_neighbors = 5, const std::string& weights = "uniform",
                        const std::string& algorithm = "auto", const std::string& metric = "euclidean",
                        double p = 2, int n_jobs = 1);
+    void configure_search(int leaf_size, bool metric_p_set, double metric_p, const VectorXd& feature_weights);
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     VectorXd predict(const MatrixXd& X) const override;
@@ -97,11 +107,19 @@ private:
     std::string metric_;
     double p_;
     int n_jobs_;
+    int leaf_size_ = 30;
+    bool metric_p_set_ = false;
+    double metric_p_ = 2.0;
+    VectorXd feature_weights_;
+    int outlier_mode_ = 0;
+    double outlier_value_ = 0.0;
 
 public:
     RadiusNeighborsClassifier(double radius = 1.0, const std::string& weights = "uniform",
                              const std::string& algorithm = "auto", const std::string& metric = "euclidean",
                              double p = 2, int n_jobs = 1);
+    void configure_search(int leaf_size, bool metric_p_set, double metric_p, const VectorXd& feature_weights);
+    void configure_outlier(int mode, double value);
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     VectorXi predict_classes(const MatrixXd& X) const override;
@@ -132,11 +150,16 @@ private:
     std::string metric_;
     double p_;
     int n_jobs_;
+    int leaf_size_ = 30;
+    bool metric_p_set_ = false;
+    double metric_p_ = 2.0;
+    VectorXd feature_weights_;
 
 public:
     RadiusNeighborsRegressor(double radius = 1.0, const std::string& weights = "uniform",
                             const std::string& algorithm = "auto", const std::string& metric = "euclidean",
                             double p = 2, int n_jobs = 1);
+    void configure_search(int leaf_size, bool metric_p_set, double metric_p, const VectorXd& feature_weights);
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     VectorXd predict(const MatrixXd& X) const override;
@@ -160,13 +183,25 @@ private:
     bool fitted_;
     std::string metric_;
     double p_;
+    bool has_shrink_;
+    double shrink_threshold_;
+    std::string priors_mode_;
+    VectorXd supplied_priors_;
+    VectorXd class_prior_;
+    VectorXd within_class_std_dev_;
+
+    MatrixXd discriminant_scores(const MatrixXd& X) const;
+    bool uniform_priors() const;
 
 public:
-    NearestCentroid(const std::string& metric = "euclidean", double p = 2.0);
+    NearestCentroid(const std::string& metric = "euclidean", double p = 2.0, bool has_shrink = false,
+                    double shrink_threshold = 0.0, const std::string& priors = "uniform",
+                    const VectorXd& supplied_priors = VectorXd());
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     VectorXi predict_classes(const MatrixXd& X) const override;
     MatrixXd predict_proba(const MatrixXd& X) const override;
+    MatrixXd predict_log_proba(const MatrixXd& X) const;
     VectorXd decision_function(const MatrixXd& X) const override;
     Params get_params() const override;
     Estimator& set_params(const Params& params) override;
@@ -189,16 +224,23 @@ private:
     std::string metric_;
     double p_;
     int n_jobs_;
+    int leaf_size_ = 30;
+    bool metric_p_set_ = false;
+    double metric_p_ = 2.0;
+    VectorXd feature_weights_;
 
 public:
     NearestNeighbors(int n_neighbors = 5, double radius = 1.0,
                      const std::string& algorithm = "auto", const std::string& metric = "euclidean",
                      double p = 2.0, int n_jobs = 1);
+    void configure_search(int leaf_size, bool metric_p_set, double metric_p, const VectorXd& feature_weights);
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     std::pair<MatrixXd, MatrixXi> kneighbors(const MatrixXd& X, int n_neighbors = -1) const;
     std::pair<std::vector<std::vector<double>>, std::vector<std::vector<int>>> radius_neighbors(
         const MatrixXd& X, double radius = -1.0) const;
+    MatrixXd radius_neighbors_graph(const MatrixXd& X, double radius = -1.0, const std::string& mode = "connectivity", bool exclude_self = false) const;
+    const MatrixXd& training() const { return X_train_; }
     Params get_params() const override;
     Estimator& set_params(const Params& params) override;
     bool is_fitted() const override;
@@ -219,10 +261,17 @@ private:
     std::string metric_;
     double p_;
     int n_jobs_;
+    std::string algorithm_ = "auto";
+    int leaf_size_ = 30;
+    bool metric_p_set_ = false;
+    double metric_p_ = 2.0;
+    VectorXd feature_weights_;
 
 public:
     KNeighborsTransformer(int n_neighbors = 5, const std::string& mode = "distance",
                           const std::string& metric = "euclidean", double p = 2.0, int n_jobs = 1);
+    void configure_search(int leaf_size, bool metric_p_set, double metric_p, const VectorXd& feature_weights);
+    void set_algorithm(const std::string& algorithm);
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     MatrixXd transform(const MatrixXd& X) const override;
@@ -248,10 +297,17 @@ private:
     std::string metric_;
     double p_;
     int n_jobs_;
+    std::string algorithm_ = "auto";
+    int leaf_size_ = 30;
+    bool metric_p_set_ = false;
+    double metric_p_ = 2.0;
+    VectorXd feature_weights_;
 
 public:
     RadiusNeighborsTransformer(double radius = 1.0, const std::string& mode = "distance",
                                const std::string& metric = "euclidean", double p = 2.0, int n_jobs = 1);
+    void configure_search(int leaf_size, bool metric_p_set, double metric_p, const VectorXd& feature_weights);
+    void set_algorithm(const std::string& algorithm);
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     MatrixXd transform(const MatrixXd& X) const override;

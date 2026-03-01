@@ -87,30 +87,77 @@ double compute_log_det(const MatrixXd& covariance) {
     return log_det;
 }
 
-double ledoit_wolf_shrinkage(const MatrixXd& X, bool assume_centered, VectorXd& location, MatrixXd& covariance) {
+double ledoit_wolf_shrinkage(const MatrixXd& X, bool assume_centered, int block_size,
+                              VectorXd& location, MatrixXd& covariance) {
     compute_location_covariance(X, assume_centered, location, covariance);
-    const int n_samples = X.rows();
-    const int n_features = X.cols();
-
-    MatrixXd Xc = assume_centered ? X : (X.rowwise() - location.transpose());
-    MatrixXd sample_cov = covariance;
-    double mu = sample_cov.trace() / static_cast<double>(n_features);
-
-    MatrixXd X2 = Xc.array().square().matrix();
-    MatrixXd beta_matrix = (X2.transpose() * X2) / static_cast<double>(n_samples) - sample_cov.array().square().matrix();
-    double beta = beta_matrix.sum();
-
-    MatrixXd diff = sample_cov - mu * MatrixXd::Identity(n_features, n_features);
-    double delta = diff.array().square().sum();
-
-    if (delta <= 0.0) {
+    const int n_samples = static_cast<int>(X.rows());
+    const int n_features = static_cast<int>(X.cols());
+    if (n_features <= 1) {
         return 0.0;
     }
-    double shrinkage = std::min(beta / delta, 1.0);
-    if (shrinkage < 0.0) {
-        shrinkage = 0.0;
+    if (block_size < 1) {
+        throw std::invalid_argument("block_size must be positive");
     }
-    return shrinkage;
+
+    MatrixXd centered = assume_centered ? X : (X.rowwise() - location.transpose()).eval();
+    MatrixXd squared = centered.array().square().matrix();
+    VectorXd diagonal(n_features);
+    for (int feature = 0; feature < n_features; ++feature) {
+        diagonal(feature) = squared.col(feature).sum() / static_cast<double>(n_samples);
+    }
+    double mu = diagonal.sum() / static_cast<double>(n_features);
+    int n_splits = n_features / block_size;
+    int remainder = block_size * n_splits;
+
+    auto squared_block = [&](int row_start, int row_stop, int col_start, int col_stop) {
+        if (row_start >= row_stop || col_start >= col_stop) {
+            return 0.0;
+        }
+        return (squared.middleCols(row_start, row_stop - row_start).transpose() *
+                squared.middleCols(col_start, col_stop - col_start)).sum();
+    };
+    auto gram_square_block = [&](int row_start, int row_stop, int col_start, int col_stop) {
+        if (row_start >= row_stop || col_start >= col_stop) {
+            return 0.0;
+        }
+        MatrixXd gram = centered.middleCols(row_start, row_stop - row_start).transpose() *
+                        centered.middleCols(col_start, col_stop - col_start);
+        return gram.array().square().sum();
+    };
+
+    double beta_sum = 0.0;
+    double delta_sum = 0.0;
+    for (int block_i = 0; block_i < n_splits; ++block_i) {
+        int row_start = block_size * block_i;
+        int row_stop = row_start + block_size;
+        for (int block_j = 0; block_j < n_splits; ++block_j) {
+            int col_start = block_size * block_j;
+            int col_stop = col_start + block_size;
+            beta_sum += squared_block(row_start, row_stop, col_start, col_stop);
+            delta_sum += gram_square_block(row_start, row_stop, col_start, col_stop);
+        }
+        beta_sum += squared_block(row_start, row_stop, remainder, n_features);
+        delta_sum += gram_square_block(row_start, row_stop, remainder, n_features);
+    }
+    for (int block_j = 0; block_j < n_splits; ++block_j) {
+        int col_start = block_size * block_j;
+        int col_stop = col_start + block_size;
+        beta_sum += squared_block(remainder, n_features, col_start, col_stop);
+        delta_sum += gram_square_block(remainder, n_features, col_start, col_stop);
+    }
+    delta_sum += gram_square_block(remainder, n_features, remainder, n_features);
+    delta_sum /= static_cast<double>(n_samples) * static_cast<double>(n_samples);
+    beta_sum += squared_block(remainder, n_features, remainder, n_features);
+
+    double beta = (beta_sum / static_cast<double>(n_samples) - delta_sum) /
+                  (static_cast<double>(n_features) * static_cast<double>(n_samples));
+    double delta = delta_sum - 2.0 * mu * diagonal.sum() + static_cast<double>(n_features) * mu * mu;
+    delta /= static_cast<double>(n_features);
+    beta = std::min(beta, delta);
+    if (beta == 0.0 || delta == 0.0) {
+        return 0.0;
+    }
+    return beta / delta;
 }
 
 double oas_shrinkage(const MatrixXd& covariance, int n_samples) {
@@ -149,12 +196,18 @@ double select_quantile(std::vector<double>& values, double quantile) {
 
 } // namespace
 
-EmpiricalCovariance::EmpiricalCovariance(bool assume_centered)
-    : assume_centered_(assume_centered), fitted_(false), covariance_(), location_(), precision_() {}
+MatrixXd precision_or_compute(bool store, const MatrixXd& covariance, const MatrixXd& precision) {
+    if (store) return precision;
+    return compute_precision(covariance);
+}
+
+EmpiricalCovariance::EmpiricalCovariance(bool assume_centered, bool store_precision)
+    : assume_centered_(assume_centered), store_precision_(store_precision), fitted_(false),
+      covariance_(), location_(), precision_() {}
 
 Estimator& EmpiricalCovariance::fit(const MatrixXd& X, const VectorXd& y) {
     compute_location_covariance(X, assume_centered_, location_, covariance_);
-    precision_ = compute_precision(covariance_);
+    if (store_precision_) precision_ = compute_precision(covariance_);
     fitted_ = true;
     return *this;
 }
@@ -163,7 +216,7 @@ VectorXd EmpiricalCovariance::mahalanobis(const MatrixXd& X) const {
     if (!fitted_) {
         throw std::runtime_error("EmpiricalCovariance must be fitted before calling mahalanobis");
     }
-    return compute_mahalanobis(X, location_, precision_);
+    return compute_mahalanobis(X, location_, precision_or_compute(store_precision_, covariance_, precision_));
 }
 
 VectorXd EmpiricalCovariance::score_samples(const MatrixXd& X) const {
@@ -205,17 +258,21 @@ const MatrixXd& EmpiricalCovariance::precision() const {
     if (!fitted_) {
         throw std::runtime_error("EmpiricalCovariance must be fitted before accessing precision");
     }
+    if (!store_precision_) {
+        throw std::runtime_error("precision is not stored");
+    }
     return precision_;
 }
 
-ShrunkCovariance::ShrunkCovariance(double shrinkage, bool assume_centered)
-    : shrinkage_(shrinkage), assume_centered_(assume_centered), fitted_(false), covariance_(), location_(), precision_() {}
+ShrunkCovariance::ShrunkCovariance(double shrinkage, bool assume_centered, bool store_precision)
+    : shrinkage_(shrinkage), assume_centered_(assume_centered), store_precision_(store_precision), fitted_(false),
+      covariance_(), location_(), precision_() {}
 
 Estimator& ShrunkCovariance::fit(const MatrixXd& X, const VectorXd& y) {
     MatrixXd empirical;
     compute_location_covariance(X, assume_centered_, location_, empirical);
     covariance_ = shrink_covariance(empirical, shrinkage_);
-    precision_ = compute_precision(covariance_);
+    if (store_precision_) precision_ = compute_precision(covariance_);
     fitted_ = true;
     return *this;
 }
@@ -224,7 +281,7 @@ VectorXd ShrunkCovariance::mahalanobis(const MatrixXd& X) const {
     if (!fitted_) {
         throw std::runtime_error("ShrunkCovariance must be fitted before calling mahalanobis");
     }
-    return compute_mahalanobis(X, location_, precision_);
+    return compute_mahalanobis(X, location_, precision_or_compute(store_precision_, covariance_, precision_));
 }
 
 VectorXd ShrunkCovariance::score_samples(const MatrixXd& X) const {
@@ -268,17 +325,25 @@ const MatrixXd& ShrunkCovariance::precision() const {
     if (!fitted_) {
         throw std::runtime_error("ShrunkCovariance must be fitted before accessing precision");
     }
+    if (!store_precision_) {
+        throw std::runtime_error("precision is not stored");
+    }
     return precision_;
 }
 
-LedoitWolf::LedoitWolf(bool assume_centered)
-    : assume_centered_(assume_centered), fitted_(false), shrinkage_(0.0), covariance_(), location_(), precision_() {}
+LedoitWolf::LedoitWolf(bool assume_centered, bool store_precision, int block_size)
+    : assume_centered_(assume_centered), store_precision_(store_precision), block_size_(block_size),
+      fitted_(false), shrinkage_(0.0), covariance_(), location_(), precision_() {
+    if (block_size_ < 1) {
+        throw std::invalid_argument("block_size must be positive");
+    }
+}
 
 Estimator& LedoitWolf::fit(const MatrixXd& X, const VectorXd& y) {
     MatrixXd empirical;
-    shrinkage_ = ledoit_wolf_shrinkage(X, assume_centered_, location_, empirical);
+    shrinkage_ = ledoit_wolf_shrinkage(X, assume_centered_, block_size_, location_, empirical);
     covariance_ = shrink_covariance(empirical, shrinkage_);
-    precision_ = compute_precision(covariance_);
+    if (store_precision_) precision_ = compute_precision(covariance_);
     fitted_ = true;
     return *this;
 }
@@ -287,7 +352,7 @@ VectorXd LedoitWolf::mahalanobis(const MatrixXd& X) const {
     if (!fitted_) {
         throw std::runtime_error("LedoitWolf must be fitted before calling mahalanobis");
     }
-    return compute_mahalanobis(X, location_, precision_);
+    return compute_mahalanobis(X, location_, precision_or_compute(store_precision_, covariance_, precision_));
 }
 
 VectorXd LedoitWolf::score_samples(const MatrixXd& X) const {
@@ -329,18 +394,22 @@ const MatrixXd& LedoitWolf::precision() const {
     if (!fitted_) {
         throw std::runtime_error("LedoitWolf must be fitted before accessing precision");
     }
+    if (!store_precision_) {
+        throw std::runtime_error("precision is not stored");
+    }
     return precision_;
 }
 
-OAS::OAS(bool assume_centered)
-    : assume_centered_(assume_centered), fitted_(false), shrinkage_(0.0), covariance_(), location_(), precision_() {}
+OAS::OAS(bool assume_centered, bool store_precision)
+    : assume_centered_(assume_centered), store_precision_(store_precision), fitted_(false), shrinkage_(0.0),
+      covariance_(), location_(), precision_() {}
 
 Estimator& OAS::fit(const MatrixXd& X, const VectorXd& y) {
     MatrixXd empirical;
     compute_location_covariance(X, assume_centered_, location_, empirical);
     shrinkage_ = oas_shrinkage(empirical, X.rows());
     covariance_ = shrink_covariance(empirical, shrinkage_);
-    precision_ = compute_precision(covariance_);
+    if (store_precision_) precision_ = compute_precision(covariance_);
     fitted_ = true;
     return *this;
 }
@@ -349,7 +418,7 @@ VectorXd OAS::mahalanobis(const MatrixXd& X) const {
     if (!fitted_) {
         throw std::runtime_error("OAS must be fitted before calling mahalanobis");
     }
-    return compute_mahalanobis(X, location_, precision_);
+    return compute_mahalanobis(X, location_, precision_or_compute(store_precision_, covariance_, precision_));
 }
 
 VectorXd OAS::score_samples(const MatrixXd& X) const {
@@ -391,15 +460,20 @@ const MatrixXd& OAS::precision() const {
     if (!fitted_) {
         throw std::runtime_error("OAS must be fitted before accessing precision");
     }
+    if (!store_precision_) {
+        throw std::runtime_error("precision is not stored");
+    }
     return precision_;
 }
 
-MinCovDet::MinCovDet(double support_fraction, bool assume_centered, int max_iter, double tol, int random_state)
+MinCovDet::MinCovDet(double support_fraction, bool assume_centered, int max_iter, double tol, int random_state,
+                     bool store_precision)
     : support_fraction_(support_fraction),
       assume_centered_(assume_centered),
       max_iter_(max_iter),
       tol_(tol),
       random_state_(random_state),
+      store_precision_(store_precision),
       fitted_(false),
       covariance_(),
       location_(),
@@ -479,7 +553,7 @@ Estimator& MinCovDet::fit(const MatrixXd& X, const VectorXd& y) {
 
     location_ = current_location;
     covariance_ = current_covariance;
-    precision_ = compute_precision(covariance_);
+    if (store_precision_) precision_ = compute_precision(covariance_);
 
     support_ = VectorXi::Zero(n_samples);
     for (int idx : prev_support) {
@@ -494,7 +568,7 @@ VectorXd MinCovDet::mahalanobis(const MatrixXd& X) const {
     if (!fitted_) {
         throw std::runtime_error("MinCovDet must be fitted before calling mahalanobis");
     }
-    return compute_mahalanobis(X, location_, precision_);
+    return compute_mahalanobis(X, location_, precision_or_compute(store_precision_, covariance_, precision_));
 }
 
 VectorXd MinCovDet::score_samples(const MatrixXd& X) const {
@@ -544,6 +618,9 @@ const MatrixXd& MinCovDet::precision() const {
     if (!fitted_) {
         throw std::runtime_error("MinCovDet must be fitted before accessing precision");
     }
+    if (!store_precision_) {
+        throw std::runtime_error("precision is not stored");
+    }
     return precision_;
 }
 
@@ -555,9 +632,10 @@ const VectorXi& MinCovDet::support() const {
 }
 
 EllipticEnvelope::EllipticEnvelope(double contamination, double support_fraction,
-                                   int max_iter, double tol, int random_state)
+                                   int max_iter, double tol, int random_state,
+                                   bool assume_centered, bool store_precision)
     : contamination_(contamination),
-      mcd_(support_fraction, false, max_iter, tol, random_state),
+      mcd_(support_fraction, assume_centered, max_iter, tol, random_state, store_precision),
       fitted_(false),
       threshold_(0.0) {
     if (contamination_ <= 0.0 || contamination_ >= 0.5) {

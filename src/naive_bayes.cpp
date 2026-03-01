@@ -6,66 +6,154 @@
 namespace ingenuityml {
 namespace naive_bayes {
 
+void GaussianNB::set_priors(const VectorXd& priors) {
+    if (priors.size() == 0) {
+        use_priors_ = false;
+        priors_.resize(0);
+        return;
+    }
+    if ((priors.array() < 0.0).any()) {
+        throw std::invalid_argument("priors must be non-negative");
+    }
+    if (std::abs(priors.sum() - 1.0) > 1e-6) {
+        throw std::invalid_argument("priors must sum to 1");
+    }
+    priors_ = priors;
+    use_priors_ = true;
+}
+
 Estimator& GaussianNB::fit(const MatrixXd& X, const VectorXd& y) {
+    return fit(X, y, VectorXd());
+}
+
+Estimator& GaussianNB::fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight) {
     validation::check_X_y(X, y);
-
-    // collect classes
-    std::set<int> cls;
-    for (int i = 0; i < y.size(); ++i) cls.insert(static_cast<int>(y(i)));
-    classes_.assign(cls.begin(), cls.end());
-
-    // compute class priors, means and variances per feature
-    int n_samples = X.rows();
-    int n_features = X.cols();
-
     class_prior_.clear();
+    class_count_.clear();
     theta_.clear();
     sigma_.clear();
+    classes_.clear();
+    fitted_ = false;
+    epsilon_ = 0.0;
+    return partial_fit(X, y, sample_weight);
+}
 
-    VectorXd column_mean = X.colwise().mean();
+Estimator& GaussianNB::partial_fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight,
+                                   const std::vector<int>& classes) {
+    validation::check_X_y(X, y);
+    const bool weighted = sample_weight.size() != 0;
+    if (weighted && sample_weight.size() != y.size()) {
+        throw std::invalid_argument("sample_weight must have one value per sample");
+    }
+    if (weighted && (sample_weight.array() < 0.0).any()) {
+        throw std::invalid_argument("sample_weight must be non-negative");
+    }
+
+    const int n_samples = static_cast<int>(X.rows());
+    const int n_features = static_cast<int>(X.cols());
     double max_variance = 0.0;
     for (int feature = 0; feature < n_features; ++feature) {
+        double mass = weighted ? sample_weight.sum() : static_cast<double>(n_samples);
+        if (mass <= 0.0) {
+            break;
+        }
+        double mean = 0.0;
+        for (int row = 0; row < n_samples; ++row) {
+            double w = weighted ? sample_weight(row) : 1.0;
+            mean += w * X(row, feature);
+        }
+        mean /= mass;
         double sum_of_squares = 0.0;
         for (int row = 0; row < n_samples; ++row) {
-            double delta = X(row, feature) - column_mean(feature);
-            sum_of_squares += delta * delta;
+            double w = weighted ? sample_weight(row) : 1.0;
+            double delta = X(row, feature) - mean;
+            sum_of_squares += w * delta * delta;
         }
-        max_variance = std::max(max_variance, sum_of_squares / static_cast<double>(n_samples));
+        max_variance = std::max(max_variance, sum_of_squares / mass);
     }
-    const double epsilon = var_smoothing_ * max_variance;
+    const double new_epsilon = var_smoothing_ * max_variance;
+
+    if (!fitted_) {
+        classes_.clear();
+        if (!classes.empty()) {
+            classes_ = classes;
+            std::sort(classes_.begin(), classes_.end());
+            classes_.erase(std::unique(classes_.begin(), classes_.end()), classes_.end());
+        } else {
+            std::set<int> seen;
+            for (int i = 0; i < n_samples; ++i) seen.insert(static_cast<int>(y(i)));
+            classes_.assign(seen.begin(), seen.end());
+        }
+        for (int c : classes_) {
+            class_count_[c] = 0.0;
+            class_prior_[c] = 0.0;
+            theta_[c] = VectorXd::Zero(n_features);
+            sigma_[c] = VectorXd::Zero(n_features);
+        }
+    } else {
+        if (n_features != static_cast<int>(theta_.at(classes_.front()).size())) {
+            throw std::invalid_argument("X must have the same number of features as the first batch");
+        }
+        for (int c : classes_) {
+            sigma_[c].array() -= epsilon_;
+        }
+    }
+
+    std::set<int> known(classes_.begin(), classes_.end());
+    for (int i = 0; i < n_samples; ++i) {
+        int label = static_cast<int>(y(i));
+        if (!known.count(label)) {
+            throw std::invalid_argument("y contains a class that was not declared in the first partial_fit");
+        }
+    }
 
     for (int c : classes_) {
-        // indices for class c
-        std::vector<int> idx;
-        idx.reserve(n_samples);
-        for (int i = 0; i < n_samples; ++i) if (static_cast<int>(y(i)) == c) idx.push_back(i);
-
-        double prior = static_cast<double>(idx.size()) / static_cast<double>(n_samples);
-        class_prior_[c] = prior;
-
-        VectorXd mean = VectorXd::Zero(n_features);
-        VectorXd var = VectorXd::Zero(n_features);
-
-        if (!idx.empty()) {
-            for (int j = 0; j < n_features; ++j) {
-                double s = 0.0;
-                for (int i : idx) s += X(i, j);
-                mean(j) = s / static_cast<double>(idx.size());
-            }
-            for (int j = 0; j < n_features; ++j) {
-                double ss = 0.0;
-                for (int i : idx) {
-                    double d = X(i, j) - mean(j);
-                    ss += d * d;
-                }
-                var(j) = ss / static_cast<double>(idx.size()) + epsilon;
-            }
+        double n_new = 0.0;
+        VectorXd new_mean = VectorXd::Zero(n_features);
+        for (int i = 0; i < n_samples; ++i) {
+            if (static_cast<int>(y(i)) != c) continue;
+            double w = weighted ? sample_weight(i) : 1.0;
+            n_new += w;
+            new_mean += w * X.row(i).transpose();
         }
+        if (n_new <= 0.0) continue;
+        new_mean /= n_new;
+        VectorXd new_var = VectorXd::Zero(n_features);
+        for (int i = 0; i < n_samples; ++i) {
+            if (static_cast<int>(y(i)) != c) continue;
+            double w = weighted ? sample_weight(i) : 1.0;
+            VectorXd delta = X.row(i).transpose() - new_mean;
+            new_var += w * delta.array().square().matrix();
+        }
+        new_var /= n_new;
 
-        theta_[c] = mean;
-        sigma_[c] = var;
+        const double n_past = class_count_[c];
+        if (n_past == 0.0) {
+            theta_[c] = new_mean;
+            sigma_[c] = new_var;
+        } else {
+            const double n_total = n_past + n_new;
+            VectorXd old_mean = theta_[c];
+            VectorXd mean_delta = old_mean - new_mean;
+            sigma_[c] = ((n_past * sigma_[c] + n_new * new_var
+                          + (n_new * n_past / n_total) * mean_delta.array().square().matrix()) / n_total).eval();
+            theta_[c] = ((n_new * new_mean + n_past * old_mean) / n_total).eval();
+        }
+        class_count_[c] += n_new;
     }
 
+    double total_count = 0.0;
+    for (int c : classes_) total_count += class_count_[c];
+    if (use_priors_ && static_cast<int>(priors_.size()) != static_cast<int>(classes_.size())) {
+        throw std::invalid_argument("Number of priors must match number of classes");
+    }
+    for (size_t index = 0; index < classes_.size(); ++index) {
+        int c = classes_[index];
+        sigma_[c].array() += new_epsilon;
+        if (use_priors_) class_prior_[c] = priors_(static_cast<Eigen::Index>(index));
+        else class_prior_[c] = total_count > 0.0 ? class_count_[c] / total_count : 0.0;
+    }
+    epsilon_ = new_epsilon;
     fitted_ = true;
     return *this;
 }
@@ -117,6 +205,10 @@ MatrixXd GaussianNB::predict_proba(const MatrixXd& X) const {
         }
     }
     return log_proba;
+}
+
+MatrixXd GaussianNB::predict_log_proba(const MatrixXd& X) const {
+    return predict_proba(X).array().log().matrix();
 }
 
 VectorXd GaussianNB::decision_function(const MatrixXd& X) const {

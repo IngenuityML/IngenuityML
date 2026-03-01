@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+#include <random>
 #include <stdexcept>
 #include <sstream>
 #include <set>
@@ -30,7 +31,11 @@ MLPBase::MLPBase(const std::vector<int>& hidden_layer_sizes,
                 double beta_1,
                 double beta_2,
                 double epsilon,
-                int n_iter_no_change)
+                int n_iter_no_change,
+                double learning_rate_init,
+                double power_t,
+                bool shuffle,
+                const std::string& learning_rate_schedule)
     : hidden_layer_sizes_(hidden_layer_sizes),
       activation_(activation),
       solver_(solver),
@@ -50,11 +55,24 @@ MLPBase::MLPBase(const std::vector<int>& hidden_layer_sizes,
       beta_2_(beta_2),
       epsilon_(epsilon),
       n_iter_no_change_(n_iter_no_change),
+      learning_rate_init_(learning_rate_init),
+      power_t_(power_t),
+      shuffle_(shuffle),
+      learning_rate_schedule_(learning_rate_schedule),
+      current_learning_rate_(std::isfinite(learning_rate_init) ? learning_rate_init : learning_rate),
+      iteration_count_(0),
       fitted_(false),
       n_features_(0),
       n_outputs_(0),
       best_validation_score_iter_(0) {
     
+    if (learning_rate_schedule_ != "constant" && learning_rate_schedule_ != "invscaling" &&
+        learning_rate_schedule_ != "adaptive") {
+        throw std::invalid_argument("learning_rate must be constant, invscaling, or adaptive");
+    }
+    if (power_t_ <= 0.0) {
+        throw std::invalid_argument("power_t must be positive");
+    }
     if (random_state >= 0) {
         random_generator_.seed(random_state);
     } else {
@@ -193,6 +211,13 @@ void MLPBase::backward_pass(const MatrixXd& X, const VectorXd& y,
         } else {
             current_error.row(row) = sample_error.transpose();
         }
+        if (sample_weight_.size() == n_samples) {
+            current_error.row(row) *= sample_weight_(row);
+        }
+    }
+    if (sample_weight_.size() == n_samples) {
+        const double weight_sum = std::max(sample_weight_.sum(), 1e-12);
+        current_error *= static_cast<double>(n_samples) / weight_sum;
     }
     
     // Backpropagate through layers
@@ -202,8 +227,11 @@ void MLPBase::backward_pass(const MatrixXd& X, const VectorXd& y,
         // Compute weight gradients: dW = (error^T * input) / n_samples
         weight_gradients[layer] = current_error.transpose() * layer_input / n_samples;
         
-        // Compute bias gradients: db = mean(error, axis=0)
-        bias_gradients[layer] = current_error.colwise().mean();
+        VectorXd bias_mean = VectorXd::Zero(current_error.cols());
+        for (int column = 0; column < current_error.cols(); ++column) {
+            bias_mean(column) = current_error.col(column).mean();
+        }
+        bias_gradients[layer] = bias_mean;
         
         // Add L2 regularization to weight gradients
         if (alpha_ > 0.0) {
@@ -220,9 +248,16 @@ void MLPBase::backward_pass(const MatrixXd& X, const VectorXd& y,
             if (layer - 1 < static_cast<int>(activations_.size())) {
                 for (int row = 0; row < prev_error.rows(); ++row) {
                     for (int col = 0; col < prev_error.cols(); ++col) {
-                        // Use the pre-activation value from the forward pass
-                        double activated_value = prev_layer_output(row, col);
-                        prev_error(row, col) *= activations_[layer - 1]->derivative(activated_value);
+                        const double activated = prev_layer_output(row, col);
+                        double derivative = 1.0;
+                        if (activation_ == ActivationFunction::RELU) {
+                            derivative = activated > 0.0 ? 1.0 : 0.0;
+                        } else if (activation_ == ActivationFunction::TANH) {
+                            derivative = 1.0 - activated * activated;
+                        } else if (activation_ == ActivationFunction::LOGISTIC) {
+                            derivative = activated * (1.0 - activated);
+                        }
+                        prev_error(row, col) *= derivative;
                     }
                 }
             }
@@ -258,6 +293,29 @@ double MLPBase::compute_loss(const MatrixXd& X, const VectorXd& y) const {
     }
     
     return total_loss;
+}
+
+double MLPBase::scheduled_learning_rate(int iteration) const {
+    const double initial = std::isfinite(learning_rate_init_) ? learning_rate_init_ : learning_rate_;
+    if (learning_rate_schedule_ == "invscaling") {
+        return initial / std::pow(static_cast<double>(iteration) + 1.0, power_t_);
+    }
+    if (learning_rate_schedule_ == "adaptive") {
+        return current_learning_rate_;
+    }
+    return initial;
+}
+
+void MLPBase::update_weights(const std::vector<MatrixXd>& weight_gradients, const std::vector<VectorXd>& bias_gradients,
+                             int iteration) {
+    const double saved = learning_rate_;
+    learning_rate_ = scheduled_learning_rate(iteration);
+    if (solver_ == Solver::ADAM) {
+        update_weights_adam(weight_gradients, bias_gradients, iteration);
+    } else {
+        update_weights_sgd(weight_gradients, bias_gradients);
+    }
+    learning_rate_ = saved;
 }
 
 void MLPBase::update_weights_sgd(const std::vector<MatrixXd>& weight_gradients,
@@ -402,11 +460,81 @@ MLPClassifier::MLPClassifier(const std::vector<int>& hidden_layer_sizes,
                             double beta_1,
                             double beta_2,
                             double epsilon,
-                            int n_iter_no_change)
+                            int n_iter_no_change,
+                            double learning_rate_init,
+                            double power_t,
+                            bool shuffle,
+                            const std::string& learning_rate_schedule)
     : MLPBase(hidden_layer_sizes, activation, solver, alpha, batch_size, learning_rate,
              max_iter, random_state, tol, verbose, warm_start, momentum, nesterovs_momentum,
-             early_stopping, validation_fraction, beta_1, beta_2, epsilon, n_iter_no_change),
+             early_stopping, validation_fraction, beta_1, beta_2, epsilon, n_iter_no_change,
+             learning_rate_init, power_t, shuffle, learning_rate_schedule),
       n_classes_(0) {}
+
+Estimator& MLPClassifier::fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight) {
+    if (sample_weight.size() != 0 && sample_weight.size() != y.size()) {
+        throw std::invalid_argument("sample_weight must have one value per sample");
+    }
+    sample_weight_ = sample_weight;
+    return fit(X, y);
+}
+
+Estimator& MLPClassifier::partial_fit(const MatrixXd& X, const VectorXd& y, const std::vector<int>& classes) {
+    const int saved_iterations = max_iter_;
+    const bool saved_warm = warm_start_;
+    if (!classes.empty()) {
+        classes_.assign(classes.begin(), classes.end());
+        std::sort(classes_.begin(), classes_.end());
+        n_classes_ = static_cast<int>(classes_.size());
+    }
+    warm_start_ = fitted_;
+    max_iter_ = 1;
+    if (!fitted_) {
+        fit(X, y);
+    } else {
+        VectorXd encoded = y;
+        if (n_classes_ == 2) {
+            for (int row = 0; row < y.size(); ++row) {
+                encoded(row) = static_cast<int>(std::lround(y(row))) == classes_[1] ? 1.0 : 0.0;
+            }
+        }
+        std::vector<int> order(static_cast<size_t>(X.rows()));
+        std::iota(order.begin(), order.end(), 0);
+        if (shuffle_) {
+            std::shuffle(order.begin(), order.end(), random_generator_);
+        }
+        const int batch = std::max(1, std::min(batch_size_ > 0 ? batch_size_ : static_cast<int>(X.rows()), static_cast<int>(X.rows())));
+        for (int start = 0; start < X.rows(); start += batch) {
+            const int count = std::min(batch, static_cast<int>(X.rows()) - start);
+            MatrixXd batch_x(count, X.cols());
+            VectorXd batch_y(count);
+            for (int index = 0; index < count; ++index) {
+                batch_x.row(index) = X.row(order[static_cast<size_t>(start + index)]);
+                batch_y(index) = encoded(order[static_cast<size_t>(start + index)]);
+            }
+            std::vector<MatrixXd> weight_gradients;
+            std::vector<VectorXd> bias_gradients;
+            std::vector<MatrixXd> layer_outputs;
+            forward_pass(batch_x, layer_outputs);
+            backward_pass(batch_x, batch_y, layer_outputs, weight_gradients, bias_gradients);
+            update_weights(weight_gradients, bias_gradients, iteration_count_++);
+        }
+    }
+    max_iter_ = saved_iterations;
+    warm_start_ = saved_warm;
+    fitted_ = true;
+    return *this;
+}
+
+MatrixXd MLPClassifier::predict_log_proba(const MatrixXd& X) const {
+    MatrixXd probabilities = predict_proba(X);
+    for (int row = 0; row < probabilities.rows(); ++row) {
+        for (int column = 0; column < probabilities.cols(); ++column) {
+            probabilities(row, column) = std::log(std::max(probabilities(row, column), 1e-300));
+        }
+    }
+    return probabilities;
+}
 
 Estimator& MLPClassifier::fit(const MatrixXd& X, const VectorXd& y) {
     validation::check_X_y(X, y);
@@ -424,26 +552,52 @@ Estimator& MLPClassifier::fit(const MatrixXd& X, const VectorXd& y) {
     initialize_weights(X.cols(), n_outputs);
     
     loss_curve_.clear();
+    VectorXd encoded = y;
+    if (n_classes_ == 2) {
+        for (int row = 0; row < y.size(); ++row) {
+            encoded(row) = static_cast<int>(std::lround(y(row))) == classes_[1] ? 1.0 : 0.0;
+        }
+    }
+    current_learning_rate_ = scheduled_learning_rate(0);
     
     // Training loop
     for (int iter = 0; iter < max_iter_; ++iter) {
-        // Compute gradients
-        std::vector<MatrixXd> weight_gradients;
-        std::vector<VectorXd> bias_gradients;
-        std::vector<MatrixXd> layer_outputs;
-        
-        forward_pass(X, layer_outputs);
-        backward_pass(X, y, layer_outputs, weight_gradients, bias_gradients);
-        
-        // Update weights
-        if (solver_ == Solver::ADAM) {
-            update_weights_adam(weight_gradients, bias_gradients, iter);
-        } else {
-            update_weights_sgd(weight_gradients, bias_gradients);
+        std::vector<int> order(static_cast<size_t>(X.rows()));
+        std::iota(order.begin(), order.end(), 0);
+        if (shuffle_) {
+            std::shuffle(order.begin(), order.end(), random_generator_);
+        }
+        const int batch = std::max(1, std::min(batch_size_ > 0 ? batch_size_ : static_cast<int>(X.rows()), static_cast<int>(X.rows())));
+        for (int start = 0; start < X.rows(); start += batch) {
+            const int count = std::min(batch, static_cast<int>(X.rows()) - start);
+            MatrixXd batch_x(count, X.cols());
+            VectorXd batch_y(count);
+            VectorXd saved_weight = sample_weight_;
+            if (saved_weight.size() == X.rows()) {
+                sample_weight_.resize(count);
+            }
+            for (int index = 0; index < count; ++index) {
+                const int source = order[static_cast<size_t>(start + index)];
+                batch_x.row(index) = X.row(source);
+                batch_y(index) = encoded(source);
+                if (saved_weight.size() == X.rows()) {
+                    sample_weight_(index) = saved_weight(source);
+                }
+            }
+            std::vector<MatrixXd> weight_gradients;
+            std::vector<VectorXd> bias_gradients;
+            std::vector<MatrixXd> layer_outputs;
+            forward_pass(batch_x, layer_outputs);
+            backward_pass(batch_x, batch_y, layer_outputs, weight_gradients, bias_gradients);
+            update_weights(weight_gradients, bias_gradients, iteration_count_++);
+            sample_weight_ = saved_weight;
         }
         
         // Compute and store loss
-        double current_loss = compute_loss(X, y);
+        double current_loss = compute_loss(X, encoded);
+        if (learning_rate_schedule_ == "adaptive" && !loss_curve_.empty() && current_loss > loss_curve_.back() - tol_) {
+            current_learning_rate_ /= 5.0;
+        }
         loss_curve_.push_back(current_loss);
         
         if (verbose_ && iter % 10 == 0) {
@@ -616,13 +770,44 @@ MLPRegressor::MLPRegressor(const std::vector<int>& hidden_layer_sizes,
                           bool nesterovs_momentum,
                           bool early_stopping,
                           double validation_fraction,
-                          double beta_1,
-                          double beta_2,
-                          double epsilon,
-                          int n_iter_no_change)
+                           double beta_1,
+                           double beta_2,
+                           double epsilon,
+                           int n_iter_no_change,
+                           double learning_rate_init,
+                           double power_t,
+                           bool shuffle,
+                           const std::string& learning_rate_schedule)
     : MLPBase(hidden_layer_sizes, activation, solver, alpha, batch_size, learning_rate,
              max_iter, random_state, tol, verbose, warm_start, momentum, nesterovs_momentum,
-             early_stopping, validation_fraction, beta_1, beta_2, epsilon, n_iter_no_change) {}
+             early_stopping, validation_fraction, beta_1, beta_2, epsilon, n_iter_no_change,
+             learning_rate_init, power_t, shuffle, learning_rate_schedule) {}
+
+Estimator& MLPRegressor::fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight) {
+    if (sample_weight.size() != 0 && sample_weight.size() != y.size()) {
+        throw std::invalid_argument("sample_weight must have one value per sample");
+    }
+    sample_weight_ = sample_weight;
+    return fit(X, y);
+}
+
+Estimator& MLPRegressor::partial_fit(const MatrixXd& X, const VectorXd& y) {
+    const int saved_iterations = max_iter_;
+    max_iter_ = 1;
+    if (!fitted_) {
+        fit(X, y);
+    } else {
+        std::vector<MatrixXd> weight_gradients;
+        std::vector<VectorXd> bias_gradients;
+        std::vector<MatrixXd> layer_outputs;
+        forward_pass(X, layer_outputs);
+        backward_pass(X, y, layer_outputs, weight_gradients, bias_gradients);
+        update_weights(weight_gradients, bias_gradients, iteration_count_++);
+        fitted_ = true;
+    }
+    max_iter_ = saved_iterations;
+    return *this;
+}
 
 Estimator& MLPRegressor::fit(const MatrixXd& X, const VectorXd& y) {
     validation::check_X_y(X, y);
@@ -631,26 +816,46 @@ Estimator& MLPRegressor::fit(const MatrixXd& X, const VectorXd& y) {
     initialize_weights(X.cols(), 1);
     
     loss_curve_.clear();
+    current_learning_rate_ = scheduled_learning_rate(0);
     
     // Training loop
     for (int iter = 0; iter < max_iter_; ++iter) {
-        // Compute gradients
-        std::vector<MatrixXd> weight_gradients;
-        std::vector<VectorXd> bias_gradients;
-        std::vector<MatrixXd> layer_outputs;
-        
-        forward_pass(X, layer_outputs);
-        backward_pass(X, y, layer_outputs, weight_gradients, bias_gradients);
-        
-        // Update weights
-        if (solver_ == Solver::ADAM) {
-            update_weights_adam(weight_gradients, bias_gradients, iter);
-        } else {
-            update_weights_sgd(weight_gradients, bias_gradients);
+        std::vector<int> order(static_cast<size_t>(X.rows()));
+        std::iota(order.begin(), order.end(), 0);
+        if (shuffle_) {
+            std::shuffle(order.begin(), order.end(), random_generator_);
+        }
+        const int batch = std::max(1, std::min(batch_size_ > 0 ? batch_size_ : static_cast<int>(X.rows()), static_cast<int>(X.rows())));
+        for (int start = 0; start < X.rows(); start += batch) {
+            const int count = std::min(batch, static_cast<int>(X.rows()) - start);
+            MatrixXd batch_x(count, X.cols());
+            VectorXd batch_y(count);
+            VectorXd saved_weight = sample_weight_;
+            if (saved_weight.size() == X.rows()) {
+                sample_weight_.resize(count);
+            }
+            for (int index = 0; index < count; ++index) {
+                const int source = order[static_cast<size_t>(start + index)];
+                batch_x.row(index) = X.row(source);
+                batch_y(index) = y(source);
+                if (saved_weight.size() == X.rows()) {
+                    sample_weight_(index) = saved_weight(source);
+                }
+            }
+            std::vector<MatrixXd> weight_gradients;
+            std::vector<VectorXd> bias_gradients;
+            std::vector<MatrixXd> layer_outputs;
+            forward_pass(batch_x, layer_outputs);
+            backward_pass(batch_x, batch_y, layer_outputs, weight_gradients, bias_gradients);
+            update_weights(weight_gradients, bias_gradients, iteration_count_++);
+            sample_weight_ = saved_weight;
         }
         
         // Compute and store loss
         double current_loss = compute_loss(X, y);
+        if (learning_rate_schedule_ == "adaptive" && !loss_curve_.empty() && current_loss > loss_curve_.back() - tol_) {
+            current_learning_rate_ /= 5.0;
+        }
         loss_curve_.push_back(current_loss);
         
         if (verbose_ && iter % 10 == 0) {
@@ -725,20 +930,26 @@ MatrixXd BernoulliRBM::sigmoid(const MatrixXd& X) const {
 Estimator& BernoulliRBM::fit(const MatrixXd& X, const VectorXd& y) {
     validation::check_X(X);
     (void)y;
+    fitted_ = false;
+    return partial_fit(X, y);
+}
 
-    n_features_ = X.cols();
-    int n_samples = X.rows();
-
-    std::normal_distribution<double> normal(0.0, 0.01);
-    components_ = MatrixXd::Zero(n_components_, n_features_);
-    for (int i = 0; i < n_components_; ++i) {
-        for (int j = 0; j < n_features_; ++j) {
-            components_(i, j) = normal(rng_);
+Estimator& BernoulliRBM::partial_fit(const MatrixXd& X, const VectorXd& y) {
+    validation::check_X(X);
+    (void)y;
+    if (!fitted_ || n_features_ != X.cols()) {
+        n_features_ = X.cols();
+        std::normal_distribution<double> normal(0.0, 0.01);
+        components_ = MatrixXd::Zero(n_components_, n_features_);
+        for (int i = 0; i < n_components_; ++i) {
+            for (int j = 0; j < n_features_; ++j) {
+                components_(i, j) = normal(rng_);
+            }
         }
+        intercept_visible_ = VectorXd::Zero(n_features_);
+        intercept_hidden_ = VectorXd::Zero(n_components_);
     }
-    intercept_visible_ = VectorXd::Zero(n_features_);
-    intercept_hidden_ = VectorXd::Zero(n_components_);
-
+    const int n_samples = static_cast<int>(X.rows());
     MatrixXd X_clipped = X.cwiseMax(0.0).cwiseMin(1.0);
 
     for (int iter = 0; iter < n_iter_; ++iter) {
@@ -761,12 +972,20 @@ Estimator& BernoulliRBM::fit(const MatrixXd& X, const VectorXd& y) {
         double lr = learning_rate_ / static_cast<double>(n_samples);
         components_ += lr * (pos_assoc - neg_assoc);
 
-        VectorXd pos_vis_mean = X_clipped.colwise().mean().transpose();
-        VectorXd neg_vis_mean = neg_visible.colwise().mean().transpose();
+        VectorXd pos_vis_mean(n_features_);
+        VectorXd neg_vis_mean(n_features_);
+        for (int feature = 0; feature < n_features_; ++feature) {
+            pos_vis_mean(feature) = X_clipped.col(feature).mean();
+            neg_vis_mean(feature) = neg_visible.col(feature).mean();
+        }
         intercept_visible_ += learning_rate_ * (pos_vis_mean - neg_vis_mean);
 
-        VectorXd pos_hid_mean = pos_hidden.colwise().mean().transpose();
-        VectorXd neg_hid_mean = neg_hidden.colwise().mean().transpose();
+        VectorXd pos_hid_mean(n_components_);
+        VectorXd neg_hid_mean(n_components_);
+        for (int component = 0; component < n_components_; ++component) {
+            pos_hid_mean(component) = pos_hidden.col(component).mean();
+            neg_hid_mean(component) = neg_hidden.col(component).mean();
+        }
         intercept_hidden_ += learning_rate_ * (pos_hid_mean - neg_hid_mean);
 
         if (verbose_) {
@@ -776,6 +995,48 @@ Estimator& BernoulliRBM::fit(const MatrixXd& X, const VectorXd& y) {
 
     fitted_ = true;
     return *this;
+}
+
+VectorXd BernoulliRBM::score_samples(const MatrixXd& X) const {
+    if (!fitted_) {
+        throw std::runtime_error("BernoulliRBM must be fitted before score_samples");
+    }
+    if (X.cols() != n_features_) {
+        throw std::invalid_argument("X must have the same number of features as training data");
+    }
+    MatrixXd visible = X.cwiseMax(0.0).cwiseMin(1.0);
+    auto free_energy = [&](const MatrixXd& values) {
+        VectorXd energy(values.rows());
+        for (int row = 0; row < values.rows(); ++row) {
+            double visible_term = 0.0;
+            for (int feature = 0; feature < n_features_; ++feature) {
+                visible_term += values(row, feature) * intercept_visible_(feature);
+            }
+            double hidden_term = 0.0;
+            for (int component = 0; component < n_components_; ++component) {
+                double activation = intercept_hidden_(component);
+                for (int feature = 0; feature < n_features_; ++feature) {
+                    activation += values(row, feature) * components_(component, feature);
+                }
+                hidden_term += std::log1p(std::exp(activation));
+            }
+            energy(row) = -visible_term - hidden_term;
+        }
+        return energy;
+    };
+    const VectorXd energy = free_energy(visible);
+    VectorXd scores(visible.rows());
+    std::uniform_int_distribution<int> feature_dist(0, n_features_ - 1);
+    for (int row = 0; row < visible.rows(); ++row) {
+        MatrixXd flipped = visible.row(row);
+        const int feature = feature_dist(rng_);
+        flipped(0, feature) = 1.0 - flipped(0, feature);
+        const double flipped_energy = free_energy(flipped)(0);
+        const double argument = energy(row) - flipped_energy;
+        const double probability = argument >= 0.0 ? 1.0 / (1.0 + std::exp(-argument)) : std::exp(argument) / (1.0 + std::exp(argument));
+        scores(row) = static_cast<double>(n_features_) * std::log(std::max(probability, 1e-300));
+    }
+    return scores;
 }
 
 MatrixXd BernoulliRBM::transform(const MatrixXd& X) const {

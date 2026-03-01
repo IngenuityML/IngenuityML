@@ -3,12 +3,14 @@
 #include "ingenuityml/metrics.hpp"
 #include "ingenuityml/base.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <numeric>
 #include <random>
 #include <set>
 #include <sstream>
+#include <utility>
 #include <stdexcept>
 
 namespace ingenuityml {
@@ -171,6 +173,68 @@ void fit_omp(const MatrixXd& X, const VectorXd& y, int n_nonzero_coefs,
 
         residual = y_work - X_work * coef;
         if (residual.norm() < tol) {
+            break;
+        }
+    }
+
+    intercept = fit_intercept ? (y_mean - X_mean.dot(coef)) : 0.0;
+}
+
+void fit_omp_precomputed(const MatrixXd& X, const VectorXd& y, int n_nonzero_coefs,
+                         int max_iter, bool fit_intercept, double tol,
+                         VectorXd& coef, double& intercept) {
+    MatrixXd X_work;
+    VectorXd y_work;
+    VectorXd X_mean;
+    double y_mean = 0.0;
+    center_data(X, y, fit_intercept, X_work, y_work, X_mean, y_mean);
+
+    int n_features = X_work.cols();
+    int max_features = std::min(n_features, max_iter);
+    int target_nonzero = n_nonzero_coefs <= 0 ? max_features : std::min(n_nonzero_coefs, max_features);
+
+    MatrixXd gram = X_work.transpose() * X_work;
+    VectorXd xy = X_work.transpose() * y_work;
+    coef = VectorXd::Zero(n_features);
+    std::vector<int> active;
+    active.reserve(target_nonzero);
+    std::vector<bool> selected(n_features, false);
+
+    for (int iter = 0; iter < target_nonzero; ++iter) {
+        VectorXd correlation = xy - gram * coef;
+        int best_idx = -1;
+        double best_val = -1.0;
+        for (int j = 0; j < n_features; ++j) {
+            if (selected[j]) {
+                continue;
+            }
+            double val = std::abs(correlation(j));
+            if (val > best_val) {
+                best_val = val;
+                best_idx = j;
+            }
+        }
+        if (best_idx < 0) {
+            break;
+        }
+        selected[best_idx] = true;
+        active.push_back(best_idx);
+
+        MatrixXd gram_active(static_cast<int>(active.size()), static_cast<int>(active.size()));
+        VectorXd xy_active(static_cast<int>(active.size()));
+        for (size_t row = 0; row < active.size(); ++row) {
+            xy_active(static_cast<int>(row)) = xy(active[row]);
+            for (size_t col = 0; col < active.size(); ++col) {
+                gram_active(static_cast<int>(row), static_cast<int>(col)) = gram(active[row], active[col]);
+            }
+        }
+        VectorXd coef_active = gram_active.ldlt().solve(xy_active);
+        coef.setZero();
+        for (size_t k = 0; k < active.size(); ++k) {
+            coef(active[k]) = coef_active(static_cast<int>(k));
+        }
+        double residual_sq = y_work.squaredNorm() - 2.0 * coef.dot(xy) + coef.dot(gram * coef);
+        if (residual_sq < tol * tol) {
             break;
         }
     }
@@ -609,16 +673,25 @@ bool LassoLarsIC::is_fitted() const {
 }
 
 OrthogonalMatchingPursuit::OrthogonalMatchingPursuit(int n_nonzero_coefs, bool fit_intercept,
-                                                     int max_iter, double tol)
+                                                     int max_iter, double tol, const std::string& precompute)
     : coef_(), intercept_(0.0), fitted_(false), n_nonzero_coefs_(n_nonzero_coefs),
-      fit_intercept_(fit_intercept), max_iter_(max_iter), tol_(tol) {}
+      fit_intercept_(fit_intercept), max_iter_(max_iter), tol_(tol), precompute_(precompute) {
+    if (precompute_ != "auto" && precompute_ != "true" && precompute_ != "false") {
+        throw std::invalid_argument("precompute must be 'auto', true, or false");
+    }
+}
 
 Estimator& OrthogonalMatchingPursuit::fit(const MatrixXd& X, const VectorXd& y) {
     validation::check_X_y(X, y);
     if (max_iter_ <= 0) {
         throw std::invalid_argument("max_iter must be positive");
     }
-    fit_omp(X, y, n_nonzero_coefs_, max_iter_, fit_intercept_, tol_, coef_, intercept_);
+    bool use_gram = precompute_ == "true" || (precompute_ == "auto" && X.rows() > X.cols());
+    if (use_gram) {
+        fit_omp_precomputed(X, y, n_nonzero_coefs_, max_iter_, fit_intercept_, tol_, coef_, intercept_);
+    } else {
+        fit_omp(X, y, n_nonzero_coefs_, max_iter_, fit_intercept_, tol_, coef_, intercept_);
+    }
     fitted_ = true;
     return *this;
 }
@@ -864,53 +937,253 @@ bool RANSACRegressor::is_fitted() const {
     return fitted_;
 }
 
-TheilSenRegressor::TheilSenRegressor(int n_subsamples, int random_state, bool fit_intercept)
-    : coef_(), intercept_(0.0), fitted_(false), n_subsamples_(n_subsamples),
-      random_state_(random_state), fit_intercept_(fit_intercept) {}
+TheilSenRegressor::TheilSenRegressor(int n_subsamples, int random_state, bool fit_intercept, double max_subpopulation,
+                                   int max_iter, double tol)
+    : coef_(), intercept_(0.0), fitted_(false), n_subsamples_(n_subsamples), random_state_(random_state),
+      fit_intercept_(fit_intercept), max_subpopulation_(max_subpopulation), max_iter_(max_iter), tol_(tol) {
+    if (max_subpopulation_ < 1.0) {
+        throw std::invalid_argument("max_subpopulation must be at least 1");
+    }
+    if (max_iter_ < 0) {
+        throw std::invalid_argument("max_iter must be non-negative");
+    }
+    if (tol_ < 0.0) {
+        throw std::invalid_argument("tol must be non-negative");
+    }
+}
+
+namespace {
+
+class TheilSenNumpyStream {
+private:
+    std::array<uint32_t, 624> key_{};
+    int position_ = 624;
+
+    void twist() {
+        for (int index = 0; index < 227; ++index) {
+            uint32_t mixed = (key_[static_cast<size_t>(index)] & 0x80000000u) |
+                             (key_[static_cast<size_t>(index + 1)] & 0x7fffffffu);
+            key_[static_cast<size_t>(index)] =
+                key_[static_cast<size_t>(index + 397)] ^ (mixed >> 1) ^ (mixed & 1u ? 0x9908b0dfu : 0u);
+        }
+        for (int index = 227; index < 623; ++index) {
+            uint32_t mixed = (key_[static_cast<size_t>(index)] & 0x80000000u) |
+                             (key_[static_cast<size_t>(index + 1)] & 0x7fffffffu);
+            key_[static_cast<size_t>(index)] =
+                key_[static_cast<size_t>(index - 227)] ^ (mixed >> 1) ^ (mixed & 1u ? 0x9908b0dfu : 0u);
+        }
+        uint32_t mixed = (key_[623] & 0x80000000u) | (key_[0] & 0x7fffffffu);
+        key_[623] = key_[396] ^ (mixed >> 1) ^ (mixed & 1u ? 0x9908b0dfu : 0u);
+        position_ = 0;
+    }
+
+    uint32_t next() {
+        if (position_ == 624) {
+            twist();
+        }
+        uint32_t value = key_[static_cast<size_t>(position_++)];
+        value ^= value >> 11;
+        value ^= (value << 7) & 0x9d2c5680u;
+        value ^= (value << 15) & 0xefc60000u;
+        value ^= value >> 18;
+        return value;
+    }
+
+public:
+    explicit TheilSenNumpyStream(uint32_t seed) {
+        uint32_t state = seed;
+        for (int index = 0; index < 624; ++index) {
+            key_[static_cast<size_t>(index)] = state;
+            state = 1812433253u * (state ^ (state >> 30)) + static_cast<uint32_t>(index) + 1u;
+        }
+    }
+
+    uint32_t randint(uint32_t high) {
+        if (high <= 1) {
+            return 0;
+        }
+        uint32_t limit = high - 1;
+        uint32_t mask = limit;
+        mask |= mask >> 1;
+        mask |= mask >> 2;
+        mask |= mask >> 4;
+        mask |= mask >> 8;
+        mask |= mask >> 16;
+        uint32_t draw;
+        do {
+            draw = next() & mask;
+        } while (draw > limit);
+        return draw;
+    }
+
+    std::vector<int> choice(int population, int samples) {
+        std::vector<int> order(static_cast<size_t>(population));
+        std::iota(order.begin(), order.end(), 0);
+        for (int index = population - 1; index > 0; --index) {
+            const int other = static_cast<int>(randint(static_cast<uint32_t>(index + 1)));
+            std::swap(order[static_cast<size_t>(index)], order[static_cast<size_t>(other)]);
+        }
+        order.resize(static_cast<size_t>(samples));
+        return order;
+    }
+};
+
+bool combinations_within_limit(int population, int sample_size, double limit) {
+    if (sample_size < 0 || sample_size > population) {
+        return false;
+    }
+    int width = std::min(sample_size, population - sample_size);
+    double count = 1.0;
+    for (int index = 1; index <= width; ++index) {
+        count *= static_cast<double>(population - width + index) / static_cast<double>(index);
+        if (count > limit) {
+            return false;
+        }
+    }
+    return std::rint(count) <= limit;
+}
+
+void append_combinations(int start, int population, int remaining, std::vector<int>& current,
+                         std::vector<std::vector<int>>& subsets) {
+    if (remaining == 0) {
+        subsets.push_back(current);
+        return;
+    }
+    for (int index = start; index <= population - remaining; ++index) {
+        current.push_back(index);
+        append_combinations(index + 1, population, remaining - 1, current, subsets);
+        current.pop_back();
+    }
+}
+
+VectorXd least_squares_solution(const MatrixXd& design, const VectorXd& target) {
+    Eigen::JacobiSVD<MatrixXd> svd(design, Eigen::ComputeThinU | Eigen::ComputeThinV);
+    return svd.solve(target);
+}
+
+VectorXd weiszfeld_step(const MatrixXd& points, const VectorXd& current) {
+    const double epsilon = std::numeric_limits<double>::epsilon();
+    const int rows = static_cast<int>(points.rows());
+    const int columns = static_cast<int>(points.cols());
+    std::vector<int> active;
+    VectorXd direction = VectorXd::Zero(columns);
+    VectorXd weighted = VectorXd::Zero(columns);
+    double inverse_sum = 0.0;
+    for (int row = 0; row < rows; ++row) {
+        const double norm = (points.row(row).transpose() - current).norm();
+        if (norm < epsilon) {
+            continue;
+        }
+        active.push_back(row);
+        const double inverse = 1.0 / norm;
+        direction += (points.row(row).transpose() - current) * inverse;
+        weighted += points.row(row).transpose() * inverse;
+        inverse_sum += inverse;
+    }
+    const double quotient = direction.norm();
+    const double inside = active.size() < static_cast<size_t>(rows) ? 1.0 : 0.0;
+    VectorXd new_direction = VectorXd::Ones(columns);
+    double quotient_norm = 1.0;
+    if (quotient > epsilon) {
+        new_direction = weighted / inverse_sum;
+        quotient_norm = quotient;
+    }
+    const double keep_new = std::max(0.0, 1.0 - inside / quotient_norm);
+    const double keep_old = std::min(1.0, inside / quotient_norm);
+    return keep_new * new_direction + keep_old * current;
+}
+
+VectorXd column_median(const MatrixXd& points) {
+    std::vector<double> values(static_cast<size_t>(points.rows()));
+    for (int row = 0; row < points.rows(); ++row) {
+        values[static_cast<size_t>(row)] = points(row, 0);
+    }
+    std::sort(values.begin(), values.end());
+    const size_t mid = values.size() / 2;
+    const double median = values.size() % 2 == 0 ? (values[mid - 1] + values[mid]) / 2.0 : values[mid];
+    return VectorXd::Constant(1, median);
+}
+
+VectorXd spatial_median(const MatrixXd& points, int max_iter, double tol) {
+    if (points.cols() == 1) {
+        return column_median(points);
+    }
+    VectorXd median(points.cols());
+    for (int column = 0; column < points.cols(); ++column) {
+        median(column) = points.col(column).mean();
+    }
+    const double squared_tol = tol * tol;
+    for (int iter = 0; iter < max_iter; ++iter) {
+        VectorXd updated = weiszfeld_step(points, median);
+        const bool converged = (median - updated).squaredNorm() < squared_tol;
+        median = updated;
+        if (converged) {
+            break;
+        }
+    }
+    return median;
+}
+
+} // namespace
 
 Estimator& TheilSenRegressor::fit(const MatrixXd& X, const VectorXd& y) {
     validation::check_X_y(X, y);
-
-    int n_samples = X.rows();
-    int n_features = X.cols();
-    int subset_size = std::min(n_samples, n_features + 1);
-    int n_subsamples = n_subsamples_ <= 0 ? 100 : n_subsamples_;
-
-    std::mt19937 rng(static_cast<unsigned>(random_state_ == -1 ? std::random_device{}() : random_state_));
-    std::vector<int> indices(n_samples);
-    std::iota(indices.begin(), indices.end(), 0);
-
-    MatrixXd coef_samples(n_subsamples, n_features);
-    VectorXd intercept_samples(n_subsamples);
-
-    for (int s = 0; s < n_subsamples; ++s) {
-        std::shuffle(indices.begin(), indices.end(), rng);
-        MatrixXd X_subset(subset_size, n_features);
-        VectorXd y_subset(subset_size);
-        for (int i = 0; i < subset_size; ++i) {
-            X_subset.row(i) = X.row(indices[i]);
-            y_subset(i) = y(indices[i]);
-        }
-        VectorXd coef_tmp;
-        double intercept_tmp = 0.0;
-        fit_ridge_closed_form(X_subset, y_subset, 0.0, fit_intercept_, coef_tmp, intercept_tmp);
-        coef_samples.row(s) = coef_tmp.transpose();
-        intercept_samples(s) = intercept_tmp;
+    const int n_samples = static_cast<int>(X.rows());
+    const int n_features = static_cast<int>(X.cols());
+    const int dimension = n_features + (fit_intercept_ ? 1 : 0);
+    int subset_size = n_subsamples_;
+    if (subset_size <= 0) {
+        subset_size = std::min(dimension, n_samples);
+    } else if (subset_size > n_samples) {
+        throw std::invalid_argument("n_subsamples must not exceed n_samples");
+    } else if (n_samples >= n_features && dimension > subset_size) {
+        throw std::invalid_argument("n_subsamples must be at least the number of features plus intercept");
+    } else if (n_samples < n_features && subset_size != n_samples) {
+        throw std::invalid_argument("n_subsamples must equal n_samples when n_samples is below n_features");
     }
 
-    coef_ = VectorXd::Zero(n_features);
-    for (int j = 0; j < n_features; ++j) {
-        std::vector<double> values(coef_samples.rows());
-        for (int i = 0; i < coef_samples.rows(); ++i) {
-            values[i] = coef_samples(i, j);
+    std::vector<std::vector<int>> subsets;
+    if (combinations_within_limit(n_samples, subset_size, max_subpopulation_)) {
+        std::vector<int> current;
+        append_combinations(0, n_samples, subset_size, current, subsets);
+    } else {
+        const int draws = std::max(1, static_cast<int>(max_subpopulation_));
+        TheilSenNumpyStream stream(static_cast<uint32_t>(std::max(random_state_, 0)));
+        subsets.reserve(static_cast<size_t>(draws));
+        for (int draw = 0; draw < draws; ++draw) {
+            subsets.push_back(stream.choice(n_samples, subset_size));
         }
-        std::nth_element(values.begin(), values.begin() + values.size() / 2, values.end());
-        coef_(j) = values[values.size() / 2];
     }
-    std::vector<double> intercept_vals(intercept_samples.data(), intercept_samples.data() + intercept_samples.size());
-    std::nth_element(intercept_vals.begin(), intercept_vals.begin() + intercept_vals.size() / 2, intercept_vals.end());
-    intercept_ = intercept_vals[intercept_vals.size() / 2];
+    if (subsets.empty()) {
+        throw std::invalid_argument("TheilSenRegressor could not form a subset");
+    }
 
+    MatrixXd weights(static_cast<int>(subsets.size()), dimension);
+    for (int subset_index = 0; subset_index < static_cast<int>(subsets.size()); ++subset_index) {
+        MatrixXd design = MatrixXd::Ones(subset_size, dimension);
+        VectorXd target(subset_size);
+        const int feature_start = fit_intercept_ ? 1 : 0;
+        for (int row = 0; row < subset_size; ++row) {
+            const int sample = subsets[static_cast<size_t>(subset_index)][static_cast<size_t>(row)];
+            if (fit_intercept_) {
+                design(row, 0) = 1.0;
+            }
+            for (int feature = 0; feature < n_features; ++feature) {
+                design(row, feature_start + feature) = X(sample, feature);
+            }
+            target(row) = y(sample);
+        }
+        weights.row(subset_index) = least_squares_solution(design, target).transpose();
+    }
+
+    const VectorXd median = spatial_median(weights, max_iter_, tol_);
+    if (fit_intercept_) {
+        intercept_ = median(0);
+        coef_ = median.tail(n_features);
+    } else {
+        intercept_ = 0.0;
+        coef_ = median;
+    }
     fitted_ = true;
     return *this;
 }
@@ -931,7 +1204,10 @@ Params TheilSenRegressor::get_params() const {
     return {
         {"n_subsamples", std::to_string(n_subsamples_)},
         {"random_state", std::to_string(random_state_)},
-        {"fit_intercept", fit_intercept_ ? "true" : "false"}
+        {"fit_intercept", fit_intercept_ ? "true" : "false"},
+        {"max_subpopulation", std::to_string(max_subpopulation_)},
+        {"max_iter", std::to_string(max_iter_)},
+        {"tol", std::to_string(tol_)}
     };
 }
 
@@ -939,6 +1215,9 @@ Estimator& TheilSenRegressor::set_params(const Params& params) {
     n_subsamples_ = utils::get_param_int(params, "n_subsamples", n_subsamples_);
     random_state_ = utils::get_param_int(params, "random_state", random_state_);
     fit_intercept_ = utils::get_param_bool(params, "fit_intercept", fit_intercept_);
+    max_subpopulation_ = utils::get_param_double(params, "max_subpopulation", max_subpopulation_);
+    max_iter_ = utils::get_param_int(params, "max_iter", max_iter_);
+    tol_ = utils::get_param_double(params, "tol", tol_);
     return *this;
 }
 
@@ -2337,12 +2616,47 @@ bool ElasticNetCV::is_fitted() const {
 }
 
 BayesianRidge::BayesianRidge(double alpha_1, double alpha_2, double lambda_1, double lambda_2,
-                             bool fit_intercept, int max_iter, double tol)
+                             bool fit_intercept, int max_iter, double tol, bool has_alpha_init, double alpha_init,
+                             bool has_lambda_init, double lambda_init, bool compute_score)
     : coef_(), intercept_(0.0), fitted_(false), alpha_1_(alpha_1), alpha_2_(alpha_2),
       lambda_1_(lambda_1), lambda_2_(lambda_2), fit_intercept_(fit_intercept),
-      max_iter_(max_iter), tol_(tol) {}
+      max_iter_(max_iter), tol_(tol), has_alpha_init_(has_alpha_init), alpha_init_(alpha_init),
+      has_lambda_init_(has_lambda_init), lambda_init_(lambda_init), compute_score_(compute_score) {
+    if (has_alpha_init_ && alpha_init_ <= 0.0) {
+        throw std::invalid_argument("alpha_init must be positive");
+    }
+    if (has_lambda_init_ && lambda_init_ < 0.0) {
+        throw std::invalid_argument("lambda_init must be non-negative");
+    }
+}
+
+namespace {
+
+double bayesian_log_marginal(int n_samples, int n_features, double sw_sum, const VectorXd& eigen, double alpha,
+                             double lambda, const VectorXd& coef, double sse, double alpha_1, double alpha_2,
+                             double lambda_1, double lambda_2) {
+    double logdet_sigma = 0.0;
+    if (n_samples > n_features) {
+        logdet_sigma = -(lambda + alpha * eigen.array()).log().sum();
+    } else {
+        VectorXd padded = VectorXd::Constant(n_features, lambda);
+        padded.head(eigen.size()) += alpha * eigen;
+        logdet_sigma = -padded.array().log().sum();
+    }
+    double score = lambda_1 * std::log(lambda) - lambda_2 * lambda;
+    score += alpha_1 * std::log(alpha) - alpha_2 * alpha;
+    score += 0.5 * (static_cast<double>(n_features) * std::log(lambda) + sw_sum * std::log(alpha) - alpha * sse
+                    - lambda * coef.squaredNorm() + logdet_sigma - sw_sum * std::log(2.0 * 3.14159265358979323846));
+    return score;
+}
+
+} // namespace
 
 Estimator& BayesianRidge::fit(const MatrixXd& X, const VectorXd& y) {
+    return fit(X, y, VectorXd());
+}
+
+Estimator& BayesianRidge::fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight) {
     validation::check_X_y(X, y);
     if (alpha_1_ <= 0.0 || alpha_2_ <= 0.0 || lambda_1_ <= 0.0 || lambda_2_ <= 0.0) {
         throw std::invalid_argument("alpha_1, alpha_2, lambda_1, lambda_2 must be positive");
@@ -2353,47 +2667,118 @@ Estimator& BayesianRidge::fit(const MatrixXd& X, const VectorXd& y) {
     if (tol_ <= 0.0) {
         throw std::invalid_argument("tol must be positive");
     }
-
-    MatrixXd X_work;
-    VectorXd y_work;
-    VectorXd X_mean;
-    double y_mean = 0.0;
-    center_data(X, y, fit_intercept_, X_work, y_work, X_mean, y_mean);
-
-    int n_samples = X_work.rows();
-    int n_features = X_work.cols();
-    MatrixXd XtX = X_work.transpose() * X_work;
-    VectorXd Xty = X_work.transpose() * y_work;
-
-    double alpha = 1.0;
-    double lambda = 1.0;
-    VectorXd coef = VectorXd::Zero(n_features);
-
-    for (int iter = 0; iter < max_iter_; ++iter) {
-        MatrixXd A = alpha * XtX;
-        A.diagonal().array() += lambda;
-        MatrixXd Sigma = A.ldlt().solve(MatrixXd::Identity(n_features, n_features));
-        VectorXd mu = alpha * Sigma * Xty;
-
-        double gamma = (VectorXd::Ones(n_features) - lambda * Sigma.diagonal()).sum();
-        double residual_norm = (y_work - X_work * mu).squaredNorm();
-
-        double lambda_new = (gamma + 2.0 * lambda_1_) / (mu.squaredNorm() + 2.0 * lambda_2_);
-        double alpha_new = (n_samples - gamma + 2.0 * alpha_1_) / (residual_norm + 2.0 * alpha_2_);
-
-        double coef_change = (mu - coef).norm();
-        if (std::abs(alpha_new - alpha) < tol_ && std::abs(lambda_new - lambda) < tol_ && coef_change < tol_) {
-            coef = mu;
-            alpha = alpha_new;
-            lambda = lambda_new;
-            break;
-        }
-
-        coef = mu;
-        alpha = alpha_new;
-        lambda = lambda_new;
+    if (sample_weight.size() != 0 && sample_weight.size() != X.rows()) {
+        throw std::invalid_argument("sample_weight must have one value per sample");
+    }
+    if (sample_weight.size() != 0 && (sample_weight.array() < 0.0).any()) {
+        throw std::invalid_argument("sample_weight must be non-negative");
     }
 
+    const int n_samples = static_cast<int>(X.rows());
+    const int n_features = static_cast<int>(X.cols());
+    const bool weighted = sample_weight.size() != 0;
+    const double sw_sum = weighted ? sample_weight.sum() : static_cast<double>(n_samples);
+    if (sw_sum <= 0.0) {
+        throw std::invalid_argument("sample_weight must contain at least one positive value");
+    }
+
+    double y_var = 0.0;
+    double weighted_y_mean = 0.0;
+    if (weighted) {
+        weighted_y_mean = y.dot(sample_weight) / sw_sum;
+        y_var = ((y.array() - weighted_y_mean).square() * sample_weight.array()).sum() / sw_sum;
+    } else {
+        const double raw_mean = y.mean();
+        y_var = (y.array() - raw_mean).square().sum() / static_cast<double>(n_samples);
+    }
+
+    MatrixXd X_work = X;
+    VectorXd y_work = y;
+    VectorXd X_mean = VectorXd::Zero(n_features);
+    double y_mean = 0.0;
+    if (fit_intercept_) {
+        if (weighted) {
+            for (int feature = 0; feature < n_features; ++feature) {
+                X_mean(feature) = X.col(feature).dot(sample_weight) / sw_sum;
+            }
+            y_mean = weighted_y_mean;
+        } else {
+            for (int feature = 0; feature < n_features; ++feature) {
+                X_mean(feature) = X.col(feature).mean();
+            }
+            y_mean = y.mean();
+        }
+        for (int row = 0; row < n_samples; ++row) {
+            X_work.row(row) -= X_mean.transpose();
+        }
+        y_work.array() -= y_mean;
+    }
+    if (weighted) {
+        for (int row = 0; row < n_samples; ++row) {
+            const double scale = std::sqrt(sample_weight(row));
+            X_work.row(row) *= scale;
+            y_work(row) *= scale;
+        }
+    }
+
+    double alpha = has_alpha_init_ ? alpha_init_ : 1.0 / (y_var + std::numeric_limits<double>::epsilon());
+    double lambda = has_lambda_init_ ? lambda_init_ : 1.0;
+    Eigen::JacobiSVD<MatrixXd> svd(X_work, Eigen::ComputeThinU | Eigen::ComputeThinV);
+    const VectorXd eigen = svd.singularValues().array().square().matrix();
+    const MatrixXd U = svd.matrixU();
+    const MatrixXd Vh = svd.matrixV().transpose();
+    const VectorXd Xty = X_work.transpose() * y_work;
+    const int rank = static_cast<int>(eigen.size());
+
+    auto update_coef = [&](double noise_precision, double weight_precision) {
+        const VectorXd denom = eigen.array() + weight_precision / noise_precision;
+        VectorXd coef(n_features);
+        if (n_samples > n_features) {
+            MatrixXd scaled = Vh;
+            for (int component = 0; component < rank; ++component) {
+                scaled.row(component) /= denom(component);
+            }
+            coef = Vh.transpose() * (scaled * Xty);
+        } else {
+            MatrixXd scaled = U;
+            for (int component = 0; component < rank; ++component) {
+                scaled.col(component) /= denom(component);
+            }
+            coef = X_work.transpose() * (scaled * (U.transpose() * y_work));
+        }
+        const double sse = (y_work - X_work * coef).squaredNorm();
+        return std::make_pair(coef, sse);
+    };
+
+    scores_.clear();
+    VectorXd coef = VectorXd::Zero(n_features);
+    VectorXd coef_old = coef;
+    for (int iter = 0; iter < max_iter_; ++iter) {
+        const auto updated = update_coef(alpha, lambda);
+        coef = updated.first;
+        const double sse = updated.second;
+        if (compute_score_) {
+            scores_.push_back(bayesian_log_marginal(n_samples, n_features, sw_sum, eigen, alpha, lambda, coef, sse,
+                                                    alpha_1_, alpha_2_, lambda_1_, lambda_2_));
+        }
+        double gamma = 0.0;
+        for (int component = 0; component < rank; ++component) {
+            gamma += (alpha * eigen(component)) / (lambda + alpha * eigen(component));
+        }
+        lambda = (gamma + 2.0 * lambda_1_) / (coef.squaredNorm() + 2.0 * lambda_2_);
+        alpha = (sw_sum - gamma + 2.0 * alpha_1_) / (sse + 2.0 * alpha_2_);
+        if (iter != 0 && (coef - coef_old).cwiseAbs().sum() < tol_) {
+            break;
+        }
+        coef_old = coef;
+    }
+
+    const auto final_update = update_coef(alpha, lambda);
+    coef = final_update.first;
+    if (compute_score_) {
+        scores_.push_back(bayesian_log_marginal(n_samples, n_features, sw_sum, eigen, alpha, lambda, coef,
+                                                final_update.second, alpha_1_, alpha_2_, lambda_1_, lambda_2_));
+    }
     coef_ = coef;
     intercept_ = fit_intercept_ ? (y_mean - X_mean.dot(coef_)) : 0.0;
     fitted_ = true;
@@ -2420,7 +2805,10 @@ Params BayesianRidge::get_params() const {
         {"lambda_2", std::to_string(lambda_2_)},
         {"fit_intercept", fit_intercept_ ? "true" : "false"},
         {"max_iter", std::to_string(max_iter_)},
-        {"tol", std::to_string(tol_)}
+        {"tol", std::to_string(tol_)},
+        {"compute_score", compute_score_ ? "true" : "false"},
+        {"alpha_init", has_alpha_init_ ? std::to_string(alpha_init_) : "None"},
+        {"lambda_init", has_lambda_init_ ? std::to_string(lambda_init_) : "None"}
     };
 }
 
@@ -2440,10 +2828,68 @@ bool BayesianRidge::is_fitted() const {
 }
 
 ARDRegression::ARDRegression(double alpha_1, double alpha_2, double lambda_1, double lambda_2,
-                             bool fit_intercept, int max_iter, double tol)
+                             bool fit_intercept, int max_iter, double tol,
+                             bool compute_score, double threshold_lambda)
     : coef_(), intercept_(0.0), fitted_(false), alpha_1_(alpha_1), alpha_2_(alpha_2),
       lambda_1_(lambda_1), lambda_2_(lambda_2), fit_intercept_(fit_intercept),
-      max_iter_(max_iter), tol_(tol) {}
+      max_iter_(max_iter), tol_(tol), compute_score_(compute_score),
+      threshold_lambda_(threshold_lambda) {}
+
+namespace {
+
+MatrixXd ard_sigma(const MatrixXd& X, double alpha, const VectorXd& lambda, const std::vector<int>& keep) {
+    const int n_samples = static_cast<int>(X.rows());
+    const int n_keep = static_cast<int>(keep.size());
+    MatrixXd kept(n_samples, n_keep);
+    VectorXd kept_lambda(n_keep);
+    for (int column = 0; column < n_keep; ++column) {
+        kept.col(column) = X.col(keep[static_cast<size_t>(column)]);
+        kept_lambda(column) = lambda(keep[static_cast<size_t>(column)]);
+    }
+    if (n_samples >= n_keep) {
+        MatrixXd precision = alpha * (kept.transpose() * kept);
+        precision.diagonal() += kept_lambda;
+        return precision.ldlt().solve(MatrixXd::Identity(n_keep, n_keep));
+    }
+    VectorXd inv_lambda = kept_lambda.cwiseInverse();
+    MatrixXd scaled = kept;
+    for (int column = 0; column < n_keep; ++column) {
+        scaled.col(column) *= inv_lambda(column);
+    }
+    MatrixXd gram = MatrixXd::Identity(n_samples, n_samples) / alpha + scaled * kept.transpose();
+    MatrixXd gram_inverse = gram.ldlt().solve(MatrixXd::Identity(n_samples, n_samples));
+    MatrixXd sigma = -(scaled.transpose() * (gram_inverse * scaled));
+    sigma.diagonal() += inv_lambda;
+    return sigma;
+}
+
+double ard_logdet(const MatrixXd& sigma) {
+    Eigen::SelfAdjointEigenSolver<MatrixXd> solver(sigma);
+    if (solver.info() != Eigen::Success) {
+        return -std::numeric_limits<double>::infinity();
+    }
+    double logdet = 0.0;
+    for (int index = 0; index < solver.eigenvalues().size(); ++index) {
+        const double eigenvalue = solver.eigenvalues()(index);
+        if (eigenvalue <= 0.0) {
+            return -std::numeric_limits<double>::infinity();
+        }
+        logdet += std::log(eigenvalue);
+    }
+    return logdet;
+}
+
+std::vector<int> kept_features(const VectorXd& lambda, double threshold) {
+    std::vector<int> keep;
+    for (int feature = 0; feature < lambda.size(); ++feature) {
+        if (lambda(feature) < threshold) {
+            keep.push_back(feature);
+        }
+    }
+    return keep;
+}
+
+} // namespace
 
 Estimator& ARDRegression::fit(const MatrixXd& X, const VectorXd& y) {
     validation::check_X_y(X, y);
@@ -2456,6 +2902,9 @@ Estimator& ARDRegression::fit(const MatrixXd& X, const VectorXd& y) {
     if (tol_ <= 0.0) {
         throw std::invalid_argument("tol must be positive");
     }
+    if (threshold_lambda_ < 0.0) {
+        throw std::invalid_argument("threshold_lambda must be non-negative");
+    }
 
     MatrixXd X_work;
     VectorXd y_work;
@@ -2463,46 +2912,81 @@ Estimator& ARDRegression::fit(const MatrixXd& X, const VectorXd& y) {
     double y_mean = 0.0;
     center_data(X, y, fit_intercept_, X_work, y_work, X_mean, y_mean);
 
-    int n_samples = X_work.rows();
-    int n_features = X_work.cols();
-    MatrixXd XtX = X_work.transpose() * X_work;
-    VectorXd Xty = X_work.transpose() * y_work;
-
-    double alpha = 1.0;
+    const int n_samples = static_cast<int>(X_work.rows());
+    const int n_features = static_cast<int>(X_work.cols());
+    const double y_variance = y_work.squaredNorm() / static_cast<double>(n_samples);
+    double alpha = 1.0 / (y_variance + std::numeric_limits<double>::epsilon());
     VectorXd lambda = VectorXd::Ones(n_features);
     VectorXd coef = VectorXd::Zero(n_features);
+    VectorXd coef_old = coef;
+    scores_.clear();
+    n_iter_ = 0;
+    std::vector<int> keep(static_cast<size_t>(n_features));
+    std::iota(keep.begin(), keep.end(), 0);
 
     for (int iter = 0; iter < max_iter_; ++iter) {
-        MatrixXd A = alpha * XtX;
-        A.diagonal().array() += lambda.array();
-        MatrixXd Sigma = A.ldlt().solve(MatrixXd::Identity(n_features, n_features));
-        VectorXd mu = alpha * Sigma * Xty;
-
-        VectorXd gamma = VectorXd::Ones(n_features) - lambda.cwiseProduct(Sigma.diagonal());
-        double residual_norm = (y_work - X_work * mu).squaredNorm();
-
-        VectorXd lambda_new = (gamma.array() + 2.0 * lambda_1_) / (mu.array().square() + 2.0 * lambda_2_);
-        for (int i = 0; i < lambda_new.size(); ++i) {
-            if (lambda_new(i) <= 0.0) {
-                lambda_new(i) = lambda(i);
-            }
-        }
-        double alpha_new = (n_samples - gamma.sum() + 2.0 * alpha_1_) / (residual_norm + 2.0 * alpha_2_);
-
-        double coef_change = (mu - coef).norm();
-        if ((lambda_new - lambda).norm() < tol_ && std::abs(alpha_new - alpha) < tol_ && coef_change < tol_) {
-            coef = mu;
-            alpha = alpha_new;
-            lambda = lambda_new;
+        n_iter_ = iter + 1;
+        if (keep.empty()) {
+            coef.setZero();
             break;
         }
+        MatrixXd sigma = ard_sigma(X_work, alpha, lambda, keep);
+        VectorXd kept_target(static_cast<int>(keep.size()));
+        MatrixXd kept(n_samples, static_cast<int>(keep.size()));
+        for (int column = 0; column < static_cast<int>(keep.size()); ++column) {
+            kept.col(column) = X_work.col(keep[static_cast<size_t>(column)]);
+        }
+        kept_target = alpha * sigma * (kept.transpose() * y_work);
+        coef.setZero();
+        VectorXd gamma(static_cast<int>(keep.size()));
+        for (int column = 0; column < static_cast<int>(keep.size()); ++column) {
+            const int feature = keep[static_cast<size_t>(column)];
+            coef(feature) = kept_target(column);
+            const double denominator = coef(feature) * coef(feature) + 2.0 * lambda_2_;
+            gamma(column) = 1.0 - lambda(feature) * sigma(column, column);
+            lambda(feature) = (gamma(column) + 2.0 * lambda_1_) / denominator;
+        }
+        const double residual = (y_work - X_work * coef).squaredNorm();
+        alpha = (static_cast<double>(n_samples) - gamma.sum() + 2.0 * alpha_1_) / (residual + 2.0 * alpha_2_);
+        keep = kept_features(lambda, threshold_lambda_);
+        for (int feature = 0; feature < n_features; ++feature) {
+            if (!(lambda(feature) < threshold_lambda_)) {
+                coef(feature) = 0.0;
+            }
+        }
+        if (compute_score_) {
+            double score = (lambda_1_ * lambda.array().log() - lambda_2_ * lambda.array()).sum();
+            score += alpha_1_ * std::log(alpha) - alpha_2_ * alpha;
+            score += 0.5 * (ard_logdet(sigma) + static_cast<double>(n_samples) * std::log(alpha) + lambda.array().log().sum());
+            score -= 0.5 * (alpha * residual + lambda.dot(coef.array().square().matrix()));
+            scores_.push_back(score);
+        }
+        if (iter > 0 && (coef - coef_old).cwiseAbs().sum() < tol_) {
+            break;
+        }
+        coef_old = coef;
+        if (keep.empty()) {
+            break;
+        }
+    }
 
-        coef = mu;
-        alpha = alpha_new;
-        lambda = lambda_new;
+    keep = kept_features(lambda, threshold_lambda_);
+    if (!keep.empty()) {
+        MatrixXd sigma = ard_sigma(X_work, alpha, lambda, keep);
+        MatrixXd kept(n_samples, static_cast<int>(keep.size()));
+        for (int column = 0; column < static_cast<int>(keep.size()); ++column) {
+            kept.col(column) = X_work.col(keep[static_cast<size_t>(column)]);
+        }
+        VectorXd kept_target = alpha * sigma * (kept.transpose() * y_work);
+        coef.setZero();
+        for (int column = 0; column < static_cast<int>(keep.size()); ++column) {
+            coef(keep[static_cast<size_t>(column)]) = kept_target(column);
+        }
     }
 
     coef_ = coef;
+    lambda_ = lambda;
+    alpha_ = alpha;
     intercept_ = fit_intercept_ ? (y_mean - X_mean.dot(coef_)) : 0.0;
     fitted_ = true;
     return *this;
@@ -2528,7 +3012,9 @@ Params ARDRegression::get_params() const {
         {"lambda_2", std::to_string(lambda_2_)},
         {"fit_intercept", fit_intercept_ ? "true" : "false"},
         {"max_iter", std::to_string(max_iter_)},
-        {"tol", std::to_string(tol_)}
+        {"tol", std::to_string(tol_)},
+        {"compute_score", compute_score_ ? "true" : "false"},
+        {"threshold_lambda", std::to_string(threshold_lambda_)}
     };
 }
 
@@ -2540,6 +3026,11 @@ Estimator& ARDRegression::set_params(const Params& params) {
     fit_intercept_ = utils::get_param_bool(params, "fit_intercept", fit_intercept_);
     max_iter_ = utils::get_param_int(params, "max_iter", max_iter_);
     tol_ = utils::get_param_double(params, "tol", tol_);
+    threshold_lambda_ = utils::get_param_double(params, "threshold_lambda", threshold_lambda_);
+    auto score = params.find("compute_score");
+    if (score != params.end()) {
+        compute_score_ = score->second == "true" || score->second == "1";
+    }
     return *this;
 }
 

@@ -1,5 +1,9 @@
 #include "ingenuityml/ensemble_wrappers.hpp"
 #include "ingenuityml/base.hpp"
+#include "ingenuityml/dummy.hpp"
+#include "ingenuityml/linear_model.hpp"
+#include "ingenuityml/naive_bayes.hpp"
+#include <cmath>
 #include "ingenuityml/extratree.hpp"
 #include "ingenuityml/model_selection.hpp"
 #include <random>
@@ -411,98 +415,178 @@ Estimator& BaggingRegressor::set_params(const Params& params) {
 
 VotingClassifier::VotingClassifier(
     const std::vector<std::pair<std::string, std::shared_ptr<Classifier>>>& estimators,
-    const std::string& voting
-) : estimators_(estimators), voting_(voting), fitted_(false) {
+    const std::string& voting,
+    const VectorXd& weights,
+    bool flatten_transform
+) : estimators_(estimators), voting_(voting), weights_(weights), flatten_transform_(flatten_transform), fitted_(false) {
     if (estimators_.empty()) {
         throw std::invalid_argument("VotingClassifier must have at least one estimator");
     }
+    if (voting_ != "hard" && voting_ != "soft") {
+        throw std::invalid_argument("voting must be 'hard' or 'soft'");
+    }
+    if (weights_.size() != 0 && weights_.size() != static_cast<Eigen::Index>(estimators_.size())) {
+        throw std::invalid_argument("Number of weights must match number of estimators");
+    }
+}
+
+VectorXd VotingClassifier::estimator_weights() const {
+    if (weights_.size() == 0) {
+        return VectorXd::Ones(static_cast<Eigen::Index>(estimators_.size()));
+    }
+    return weights_;
+}
+
+Estimator& VotingClassifier::fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight) {
+    validation::check_X_y(X, y);
+    if (sample_weight.size() != 0 && sample_weight.size() != X.rows()) {
+        throw std::invalid_argument("sample_weight must have one value per sample");
+    }
+
+    std::set<int> unique_classes_set;
+    for (int i = 0; i < y.size(); ++i) {
+        unique_classes_set.insert(static_cast<int>(std::lround(y(i))));
+    }
+    classes_.resize(static_cast<Eigen::Index>(unique_classes_set.size()));
+    std::unordered_map<int, int> encoded_index;
+    int idx = 0;
+    for (int cls : unique_classes_set) {
+        classes_(idx) = cls;
+        encoded_index[cls] = idx;
+        ++idx;
+    }
+    VectorXd encoded(y.size());
+    for (int i = 0; i < y.size(); ++i) {
+        encoded(i) = static_cast<double>(encoded_index[static_cast<int>(std::lround(y(i)))]);
+    }
+
+    for (auto& [name, estimator] : estimators_) {
+        if (sample_weight.size() != 0) {
+            if (auto* gaussian = dynamic_cast<naive_bayes::GaussianNB*>(estimator.get())) {
+                gaussian->fit(X, encoded, sample_weight);
+                continue;
+            }
+            if (auto* dummy = dynamic_cast<DummyClassifier*>(estimator.get())) {
+                dummy->fit(X, encoded, sample_weight);
+                continue;
+            }
+            throw std::invalid_argument("sample_weight is not supported for this classifier");
+        }
+        Estimator* est = dynamic_cast<Estimator*>(estimator.get());
+        if (est == nullptr) {
+            throw std::runtime_error("Estimator must inherit from both Estimator and Classifier");
+        }
+        est->fit(X, encoded);
+    }
+
+    fitted_ = true;
+    return *this;
 }
 
 Estimator& VotingClassifier::fit(const MatrixXd& X, const VectorXd& y) {
-    validation::check_X_y(X, y);
-    
-    // Find unique classes
-    std::set<int> unique_classes_set;
-    for (int i = 0; i < y.size(); ++i) {
-        unique_classes_set.insert(static_cast<int>(y(i)));
+    return fit(X, y, VectorXd());
+}
+
+std::vector<MatrixXd> VotingClassifier::collected_probabilities(const MatrixXd& X) const {
+    if (!fitted_) {
+        throw std::runtime_error("VotingClassifier must be fitted before transform");
     }
-    classes_.resize(unique_classes_set.size());
-    int idx = 0;
-    for (int cls : unique_classes_set) {
-        classes_(idx++) = cls;
+    std::vector<MatrixXd> probabilities;
+    probabilities.reserve(estimators_.size());
+    for (const auto& [name, estimator] : estimators_) {
+        probabilities.push_back(estimator->predict_proba(X));
     }
-    
-    // Fit all estimators
-    for (auto& [name, estimator] : estimators_) {
-        // Cast Classifier to Estimator to access fit
-        Estimator* est = dynamic_cast<Estimator*>(estimator.get());
-        if (est) {
-            est->fit(X, y);
-        } else {
-            throw std::runtime_error("Estimator must inherit from both Estimator and Classifier");
+    return probabilities;
+}
+
+MatrixXd VotingClassifier::transform(const MatrixXd& X) const {
+    if (voting_ == "soft") {
+        const std::vector<MatrixXd> probabilities = collected_probabilities(X);
+        Eigen::Index columns = 0;
+        for (const MatrixXd& probability : probabilities) {
+            columns += probability.cols();
         }
+        MatrixXd stacked(X.rows(), columns);
+        Eigen::Index offset = 0;
+        for (const MatrixXd& probability : probabilities) {
+            stacked.middleCols(offset, probability.cols()) = probability;
+            offset += probability.cols();
+        }
+        return stacked;
     }
-    
-    fitted_ = true;
-    return *this;
+    if (!fitted_) {
+        throw std::runtime_error("VotingClassifier must be fitted before transform");
+    }
+    MatrixXd labels(X.rows(), static_cast<Eigen::Index>(estimators_.size()));
+    for (Eigen::Index index = 0; index < labels.cols(); ++index) {
+        labels.col(index) = estimators_[static_cast<size_t>(index)].second->predict_classes(X).cast<double>();
+    }
+    return labels;
+}
+
+MatrixXd VotingClassifier::fit_transform(const MatrixXd& X, const VectorXd& y) {
+    return fit_transform(X, y, VectorXd());
+}
+
+MatrixXd VotingClassifier::fit_transform(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight) {
+    fit(X, y, sample_weight);
+    return transform(X);
 }
 
 VectorXi VotingClassifier::predict_classes(const MatrixXd& X) const {
     if (!fitted_) {
         throw std::runtime_error("VotingClassifier must be fitted before predict");
     }
-    
-    VectorXi predictions = VectorXi::Zero(X.rows());
-    
+
+    VectorXi predictions(X.rows());
     if (voting_ == "hard") {
-        // Hard voting
-        for (int i = 0; i < X.rows(); ++i) {
-            std::unordered_map<int, int> votes;
-            for (const auto& [name, estimator] : estimators_) {
-                VectorXi pred = estimator->predict_classes(X.row(i));
-                votes[pred(0)]++;
+        const MatrixXd votes = transform(X);
+        const VectorXd weights = estimator_weights();
+        for (int i = 0; i < votes.rows(); ++i) {
+            std::vector<double> bins(static_cast<size_t>(classes_.size()), 0.0);
+            for (int j = 0; j < votes.cols(); ++j) {
+                const int label = static_cast<int>(std::lround(votes(i, j)));
+                if (label < 0 || label >= static_cast<int>(bins.size())) {
+                    throw std::runtime_error("VotingClassifier estimator predicted a class outside the training labels");
+                }
+                bins[static_cast<size_t>(label)] += weights(j);
             }
-            
-            int max_votes = -1;
-            int predicted_class = classes_(0);
-            for (const auto& [cls, count] : votes) {
-                if (count > max_votes || (count == max_votes && cls < predicted_class)) {
-                    max_votes = count;
-                    predicted_class = cls;
+            int best = 0;
+            for (int label = 1; label < static_cast<int>(bins.size()); ++label) {
+                if (bins[static_cast<size_t>(label)] > bins[static_cast<size_t>(best)]) {
+                    best = label;
                 }
             }
-            predictions(i) = predicted_class;
+            predictions(i) = classes_(best);
         }
-    } else {
-        // Soft voting - use predict_proba
-        MatrixXd proba = predict_proba(X);
-        for (int i = 0; i < X.rows(); ++i) {
-            int max_idx = 0;
-            for (int j = 1; j < proba.cols(); ++j) {
-                if (proba(i, j) > proba(i, max_idx)) {
-                    max_idx = j;
-                }
-            }
-            predictions(i) = classes_(max_idx);
-        }
+        return predictions;
     }
-    
+
+    const MatrixXd proba = predict_proba(X);
+    for (int i = 0; i < proba.rows(); ++i) {
+        int max_idx = 0;
+        for (int j = 1; j < proba.cols(); ++j) {
+            if (proba(i, j) > proba(i, max_idx)) {
+                max_idx = j;
+            }
+        }
+        predictions(i) = classes_(max_idx);
+    }
     return predictions;
 }
 
 MatrixXd VotingClassifier::predict_proba(const MatrixXd& X) const {
-    if (!fitted_) {
-        throw std::runtime_error("VotingClassifier must be fitted before predict_proba");
+    const std::vector<MatrixXd> probabilities = collected_probabilities(X);
+    const VectorXd weights = estimator_weights();
+    const double total = weights.sum();
+    if (!(total > 0.0)) {
+        throw std::invalid_argument("weights must sum to a positive number");
     }
-    
     MatrixXd proba = MatrixXd::Zero(X.rows(), classes_.size());
-    
-    for (const auto& [name, estimator] : estimators_) {
-        proba += estimator->predict_proba(X);
+    for (size_t index = 0; index < probabilities.size(); ++index) {
+        proba += probabilities[index] * weights(static_cast<Eigen::Index>(index));
     }
-    
-    proba /= estimators_.size();
-    return proba;
+    return proba / total;
 }
 
 VectorXd VotingClassifier::decision_function(const MatrixXd& X) const {
@@ -537,43 +621,84 @@ Estimator& VotingClassifier::set_params(const Params& params) {
 // VotingRegressor implementation
 
 VotingRegressor::VotingRegressor(
-    const std::vector<std::pair<std::string, std::shared_ptr<Regressor>>>& estimators
-) : estimators_(estimators), fitted_(false) {
+    const std::vector<std::pair<std::string, std::shared_ptr<Regressor>>>& estimators,
+    const VectorXd& weights
+) : estimators_(estimators), weights_(weights), fitted_(false) {
     if (estimators_.empty()) {
         throw std::invalid_argument("VotingRegressor must have at least one estimator");
     }
+    if (weights_.size() != 0 && weights_.size() != static_cast<Eigen::Index>(estimators_.size())) {
+        throw std::invalid_argument("Number of weights must match number of estimators");
+    }
 }
 
-Estimator& VotingRegressor::fit(const MatrixXd& X, const VectorXd& y) {
+Estimator& VotingRegressor::fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight) {
     validation::check_X_y(X, y);
-    
+    if (sample_weight.size() != 0 && sample_weight.size() != X.rows()) {
+        throw std::invalid_argument("sample_weight must have one value per sample");
+    }
     for (auto& [name, estimator] : estimators_) {
-        // Cast Regressor to Estimator to access fit
+        if (sample_weight.size() != 0) {
+            if (auto* ridge = dynamic_cast<linear_model::Ridge*>(estimator.get())) {
+                ridge->fit(X, y, sample_weight);
+                continue;
+            }
+            if (auto* linear = dynamic_cast<linear_model::LinearRegression*>(estimator.get())) {
+                linear->fit(X, y, sample_weight);
+                continue;
+            }
+            if (auto* dummy = dynamic_cast<DummyRegressor*>(estimator.get())) {
+                dummy->fit(X, y, sample_weight);
+                continue;
+            }
+            throw std::invalid_argument("sample_weight is not supported for this regressor");
+        }
         Estimator* est = dynamic_cast<Estimator*>(estimator.get());
-        if (est) {
-            est->fit(X, y);
-        } else {
+        if (est == nullptr) {
             throw std::runtime_error("Estimator must inherit from both Estimator and Regressor");
         }
+        est->fit(X, y);
     }
-    
     fitted_ = true;
     return *this;
 }
 
-VectorXd VotingRegressor::predict(const MatrixXd& X) const {
+Estimator& VotingRegressor::fit(const MatrixXd& X, const VectorXd& y) {
+    return fit(X, y, VectorXd());
+}
+
+MatrixXd VotingRegressor::transform(const MatrixXd& X) const {
     if (!fitted_) {
-        throw std::runtime_error("VotingRegressor must be fitted before predict");
+        throw std::runtime_error("VotingRegressor must be fitted before transform");
     }
-    
-    VectorXd predictions = VectorXd::Zero(X.rows());
-    
-    for (const auto& [name, estimator] : estimators_) {
-        predictions += estimator->predict(X);
+    MatrixXd columns(X.rows(), static_cast<Eigen::Index>(estimators_.size()));
+    for (Eigen::Index index = 0; index < columns.cols(); ++index) {
+        columns.col(index) = estimators_[static_cast<size_t>(index)].second->predict(X);
     }
-    
-    predictions /= estimators_.size();
-    return predictions;
+    return columns;
+}
+
+MatrixXd VotingRegressor::fit_transform(const MatrixXd& X, const VectorXd& y) {
+    return fit_transform(X, y, VectorXd());
+}
+
+MatrixXd VotingRegressor::fit_transform(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight) {
+    fit(X, y, sample_weight);
+    return transform(X);
+}
+
+VectorXd VotingRegressor::predict(const MatrixXd& X) const {
+    const MatrixXd columns = transform(X);
+    VectorXd weights = weights_.size() == 0 ? VectorXd::Ones(columns.cols()) : weights_;
+    const double total = weights.sum();
+    if (!(total > 0.0)) {
+        throw std::invalid_argument("weights must sum to a positive number");
+    }
+    VectorXd predictions = VectorXd::Zero(columns.rows());
+    for (Eigen::Index index = 0; index < columns.cols(); ++index) {
+        predictions += columns.col(index) * weights(index);
+    }
+    return predictions / total;
 }
 
 Params VotingRegressor::get_params() const {

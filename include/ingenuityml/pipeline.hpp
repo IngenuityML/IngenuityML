@@ -4,6 +4,7 @@
 #include <vector>
 #include <string>
 #include <memory>
+#include <unordered_map>
 
 namespace ingenuityml {
 namespace pipeline {
@@ -18,14 +19,20 @@ namespace pipeline {
 class Pipeline : public Estimator {
 private:
     std::vector<std::pair<std::string, std::shared_ptr<Estimator>>> steps_;
+    std::vector<std::string> transform_input_;
+    bool verbose_;
     bool fitted_;
+
+    MatrixXd transform_until(const MatrixXd& X, size_t end) const;
+    MatrixXd route_matrix(const MatrixXd& source, size_t step_index, const std::string& name) const;
 
 public:
     /**
      * Constructor
      * @param steps Vector of (name, estimator) pairs
      */
-    Pipeline(const std::vector<std::pair<std::string, std::shared_ptr<Estimator>>>& steps);
+    Pipeline(const std::vector<std::pair<std::string, std::shared_ptr<Estimator>>>& steps,
+             const std::vector<std::string>& transform_input = {}, bool verbose = false);
     
     /**
      * Fit all steps in the pipeline
@@ -33,6 +40,9 @@ public:
      * @param y Target values (optional, only needed for final estimator)
      */
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const Params& fit_params);
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const std::unordered_map<std::string, MatrixXd>& fit_params);
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const std::unordered_map<std::string, VectorXd>& fit_params);
     
     /**
      * Transform data through the pipeline
@@ -56,6 +66,10 @@ public:
      * Predict probabilities (for classifiers)
      */
     MatrixXd predict_proba(const MatrixXd& X) const;
+    MatrixXd predict_log_proba(const MatrixXd& X) const;
+    VectorXd decision_function(const MatrixXd& X) const;
+    VectorXd score_samples(const MatrixXd& X) const;
+    MatrixXd inverse_transform(const MatrixXd& X) const;
     
     /**
      * Fit and transform in one step
@@ -97,6 +111,10 @@ public:
 class FeatureUnion : public Estimator, public Transformer {
 private:
     std::vector<std::pair<std::string, std::shared_ptr<Transformer>>> transformers_;
+    std::unordered_map<std::string, double> transformer_weights_;
+    std::vector<int> output_widths_;
+    bool verbose_;
+    bool verbose_feature_names_out_;
     bool fitted_;
 
 public:
@@ -104,7 +122,12 @@ public:
      * Constructor
      * @param transformers Vector of (name, transformer) pairs
      */
-    FeatureUnion(const std::vector<std::pair<std::string, std::shared_ptr<Transformer>>>& transformers);
+    FeatureUnion(const std::vector<std::pair<std::string, std::shared_ptr<Transformer>>>& transformers,
+                 const std::unordered_map<std::string, double>& transformer_weights = {}, bool verbose = false,
+                 bool verbose_feature_names_out = true);
+
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const Params& fit_params);
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight);
     
     /**
      * Fit all transformers
@@ -152,6 +175,7 @@ public:
      * Get all transformer names
      */
     std::vector<std::string> get_transformer_names() const;
+    std::vector<std::string> get_feature_names_out(const std::vector<std::string>& input_features = {}) const;
 };
 
 } // namespace pipeline

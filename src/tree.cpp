@@ -96,6 +96,10 @@ int rand_int(int low, int high, uint32_t& seed) {
     return low + static_cast<int>(our_rand_r(seed) % static_cast<uint32_t>(high - low));
 }
 
+double rand_uniform(double low, double high, uint32_t& seed) {
+    return (high - low) * static_cast<double>(our_rand_r(seed)) / static_cast<double>(kRandMax) + low;
+}
+
 double gini_proxy(const std::vector<int>& left_counts, const std::vector<int>& right_counts) {
     const auto impurity = [](const std::vector<int>& counts) {
         double total = 0.0;
@@ -106,6 +110,51 @@ double gini_proxy(const std::vector<int>& left_counts, const std::vector<int>& r
             squares += value * value;
         }
         return std::pair<double, double>{total, 1.0 - squares / (total * total)};
+    };
+    const auto left = impurity(left_counts);
+    const auto right = impurity(right_counts);
+    return -right.first * right.second - left.first * left.second;
+}
+
+double entropy_proxy(const std::vector<int>& left_counts, const std::vector<int>& right_counts) {
+    const auto impurity = [](const std::vector<int>& counts) {
+        double total = 0.0;
+        for (int count : counts) {
+            total += static_cast<double>(count);
+        }
+        double entropy = 0.0;
+        for (int count : counts) {
+            if (count <= 0) {
+                continue;
+            }
+            const double probability = static_cast<double>(count) / total;
+            entropy -= probability * std::log(probability);
+        }
+        return std::pair<double, double>{total, entropy};
+    };
+    const auto left = impurity(left_counts);
+    const auto right = impurity(right_counts);
+    return -right.first * right.second - left.first * left.second;
+}
+
+double weighted_entropy_proxy(const std::vector<double>& left_counts, const std::vector<double>& right_counts) {
+    const auto impurity = [](const std::vector<double>& counts) {
+        double total = 0.0;
+        for (double count : counts) {
+            total += count;
+        }
+        double entropy = 0.0;
+        if (!(total > 0.0)) {
+            return std::pair<double, double>{0.0, 0.0};
+        }
+        for (double count : counts) {
+            if (!(count > 0.0)) {
+                continue;
+            }
+            const double probability = count / total;
+            entropy -= probability * std::log(probability);
+        }
+        return std::pair<double, double>{total, entropy};
     };
     const auto left = impurity(left_counts);
     const auto right = impurity(right_counts);
@@ -132,12 +181,14 @@ struct BestSplit {
     std::vector<int> left;
     std::vector<int> right;
     int n_constants = 0;
+    double proxy = -std::numeric_limits<double>::infinity();
 };
 
 BestSplit find_best_gini_split(const ingenuityml::MatrixXd& X, const std::vector<int>& labels,
                                const std::vector<int>& samples, int n_classes, int min_samples_leaf,
                                std::vector<int>& features, std::vector<int>& constant_features, int n_constants,
-                               uint32_t& seed, int max_features) {
+                               uint32_t& seed, int max_features, bool entropy = false, bool random_split = false,
+                               double min_weight_leaf = 0.0, const std::vector<int>* monotonic = nullptr) {
     const int n_features = static_cast<int>(features.size());
     const int feature_limit = max_features > 0 ? max_features : n_features;
     int frontier = n_features;
@@ -179,6 +230,54 @@ BestSplit find_best_gini_split(const ingenuityml::MatrixXd& X, const std::vector
             ++right_counts[static_cast<size_t>(labels[static_cast<size_t>(sample)])];
         }
         const int count = static_cast<int>(order.size());
+        const auto consider = [&](int n_left, double threshold) {
+            const int n_right = count - n_left;
+            if (n_left < min_samples_leaf || n_right < min_samples_leaf) {
+                return;
+            }
+            if (min_weight_leaf > 0.0 &&
+                (static_cast<double>(n_left) < min_weight_leaf || static_cast<double>(n_right) < min_weight_leaf)) {
+                return;
+            }
+            if (monotonic != nullptr && (*monotonic)[static_cast<size_t>(feature)] != 0 && n_classes > 0) {
+                const int positive = n_classes - 1;
+                const double left_mean = static_cast<double>(left_counts[static_cast<size_t>(positive)]) /
+                                         static_cast<double>(n_left);
+                const double right_mean = static_cast<double>(right_counts[static_cast<size_t>(positive)]) /
+                                          static_cast<double>(n_right);
+                const int direction = (*monotonic)[static_cast<size_t>(feature)];
+                if ((direction > 0 && left_mean > right_mean) || (direction < 0 && left_mean < right_mean)) {
+                    return;
+                }
+            }
+            const double proxy = entropy ? entropy_proxy(left_counts, right_counts) : gini_proxy(left_counts, right_counts);
+            if (proxy > best_proxy) {
+                best_proxy = proxy;
+                best.found = true;
+                best.proxy = proxy;
+                best.feature = feature;
+                best.threshold = threshold;
+                best.left.assign(order.begin(), order.begin() + n_left);
+                best.right.assign(order.begin() + n_left, order.end());
+            }
+        };
+        if (random_split) {
+            double threshold = rand_uniform(static_cast<double>(minimum), static_cast<double>(maximum), seed);
+            if (threshold == static_cast<double>(maximum)) {
+                threshold = static_cast<double>(minimum);
+            }
+            int n_left = 0;
+            for (int sample : order) {
+                if (static_cast<float>(X(sample, feature)) <= static_cast<float>(threshold)) {
+                    const int coded = labels[static_cast<size_t>(sample)];
+                    ++left_counts[static_cast<size_t>(coded)];
+                    --right_counts[static_cast<size_t>(coded)];
+                    ++n_left;
+                }
+            }
+            consider(n_left, threshold);
+            continue;
+        }
         for (int index = 0; index < count - 1; ++index) {
             const int sample = order[static_cast<size_t>(index)];
             const int coded = labels[static_cast<size_t>(sample)];
@@ -190,19 +289,8 @@ BestSplit find_best_gini_split(const ingenuityml::MatrixXd& X, const std::vector
                 continue;
             }
             const int n_left = index + 1;
-            const int n_right = count - n_left;
-            if (n_left < min_samples_leaf || n_right < min_samples_leaf) {
-                continue;
-            }
-            const double proxy = gini_proxy(left_counts, right_counts);
-            if (proxy > best_proxy) {
-                best_proxy = proxy;
-                best.found = true;
-                best.feature = feature;
-                best.threshold = static_cast<double>(previous) / 2.0 + static_cast<double>(next) / 2.0;
-                best.left.assign(order.begin(), order.begin() + n_left);
-                best.right.assign(order.begin() + n_left, order.end());
-            }
+            const double threshold = static_cast<double>(previous) / 2.0 + static_cast<double>(next) / 2.0;
+            consider(n_left, threshold);
         }
     }
     for (int index = 0; index < n_constants; ++index) {
@@ -267,7 +355,8 @@ BestSplit find_best_weighted_gini_split(const ingenuityml::MatrixXd& X, const st
                                         const std::vector<int>& samples, const ingenuityml::VectorXd& weights,
                                         int n_classes, int min_samples_leaf, std::vector<int>& features,
                                         std::vector<int>& constant_features, int n_constants, uint32_t& seed,
-                                        int max_features) {
+                                        int max_features, bool entropy = false, bool random_split = false,
+                                        double min_weight_leaf = 0.0, const std::vector<int>* monotonic = nullptr) {
     const int n_features = static_cast<int>(features.size());
     const int feature_limit = max_features > 0 ? max_features : n_features;
     int frontier = n_features;
@@ -315,6 +404,49 @@ BestSplit find_best_weighted_gini_split(const ingenuityml::MatrixXd& X, const st
         double weight_left = 0.0;
         int position = 0;
         const int count = static_cast<int>(order.size());
+        if (random_split) {
+            double threshold = rand_uniform(static_cast<double>(minimum), static_cast<double>(maximum), seed);
+            if (threshold == static_cast<double>(maximum)) {
+                threshold = static_cast<double>(minimum);
+            }
+            int n_left = 0;
+            while (n_left < count &&
+                   static_cast<float>(X(order[static_cast<size_t>(n_left)], feature)) <= static_cast<float>(threshold)) {
+                ++n_left;
+            }
+            const int n_right = count - n_left;
+            if (n_left >= min_samples_leaf && n_right >= min_samples_leaf) {
+                move_class_weights(left_counts, right_counts, weight_left, total_counts, weight_total, order, labels,
+                                   weights, position, n_left);
+                const double weight_right = weight_total - weight_left;
+                if (!(min_weight_leaf > 0.0 && (weight_left < min_weight_leaf || weight_right < min_weight_leaf))) {
+                    bool monotonic_ok = true;
+                    if (monotonic != nullptr && (*monotonic)[static_cast<size_t>(feature)] != 0 && n_classes > 0 &&
+                        weight_left > 0.0 && weight_right > 0.0) {
+                        const int positive = n_classes - 1;
+                        const double left_mean = left_counts[static_cast<size_t>(positive)] / weight_left;
+                        const double right_mean = right_counts[static_cast<size_t>(positive)] / weight_right;
+                        const int direction = (*monotonic)[static_cast<size_t>(feature)];
+                        monotonic_ok = !((direction > 0 && left_mean > right_mean) || (direction < 0 && left_mean < right_mean));
+                    }
+                    if (monotonic_ok) {
+                        const double proxy = entropy ? weighted_entropy_proxy(left_counts, right_counts)
+                                                     : -weight_right * weighted_gini(right_counts, weight_right) -
+                                                           weight_left * weighted_gini(left_counts, weight_left);
+                        if (proxy > best_proxy) {
+                            best_proxy = proxy;
+                            best.found = true;
+                            best.proxy = proxy;
+                            best.feature = feature;
+                            best.threshold = threshold;
+                            best.left.assign(order.begin(), order.begin() + n_left);
+                            best.right.assign(order.begin() + n_left, order.end());
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         for (int index = 0; index < count - 1; ++index) {
             const float previous = static_cast<float>(X(order[static_cast<size_t>(index)], feature));
             const float next = static_cast<float>(X(order[static_cast<size_t>(index + 1)], feature));
@@ -329,11 +461,25 @@ BestSplit find_best_weighted_gini_split(const ingenuityml::MatrixXd& X, const st
             move_class_weights(left_counts, right_counts, weight_left, total_counts, weight_total, order, labels,
                                weights, position, n_left);
             const double weight_right = weight_total - weight_left;
-            const double proxy = -weight_right * weighted_gini(right_counts, weight_right) -
-                                 weight_left * weighted_gini(left_counts, weight_left);
+            if (min_weight_leaf > 0.0 && (weight_left < min_weight_leaf || weight_right < min_weight_leaf)) {
+                continue;
+            }
+            if (monotonic != nullptr && (*monotonic)[static_cast<size_t>(feature)] != 0 && n_classes > 0) {
+                const int positive = n_classes - 1;
+                const double left_mean = left_counts[static_cast<size_t>(positive)] / weight_left;
+                const double right_mean = right_counts[static_cast<size_t>(positive)] / weight_right;
+                const int direction = (*monotonic)[static_cast<size_t>(feature)];
+                if ((direction > 0 && left_mean > right_mean) || (direction < 0 && left_mean < right_mean)) {
+                    continue;
+                }
+            }
+            const double proxy = entropy ? weighted_entropy_proxy(left_counts, right_counts)
+                                         : -weight_right * weighted_gini(right_counts, weight_right) -
+                                               weight_left * weighted_gini(left_counts, weight_left);
             if (proxy > best_proxy) {
                 best_proxy = proxy;
                 best.found = true;
+                best.proxy = proxy;
                 best.feature = feature;
                 best.threshold = static_cast<double>(previous) / 2.0 + static_cast<double>(next) / 2.0;
                 best.left.assign(order.begin(), order.begin() + n_left);
@@ -440,7 +586,9 @@ void update_mse_sum(double& sum_left, double& weight_left, int& position, double
 BestSplit find_best_mse_split(const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y,
                               const std::vector<int>& samples, int min_samples_leaf, std::vector<int>& features,
                               std::vector<int>& constant_features, int n_constants, uint32_t& seed, int max_features,
-                              double sum_total, double weight_total, const ingenuityml::VectorXd* weights) {
+                              double sum_total, double weight_total, const ingenuityml::VectorXd* weights,
+                              double min_weight_leaf = 0.0, const std::vector<int>* monotonic = nullptr,
+                              bool random_split = false, bool poisson = false, bool absolute = false) {
     const int n_features = static_cast<int>(features.size());
     const int feature_limit = max_features > 0 ? max_features : n_features;
     int frontier = n_features;
@@ -480,6 +628,84 @@ BestSplit find_best_mse_split(const ingenuityml::MatrixXd& X, const ingenuityml:
         double weight_left = 0.0;
         int position = 0;
         const int count = static_cast<int>(order.size());
+        const auto score_split = [&](int n_left, double threshold) {
+            const int n_right = count - n_left;
+            if (n_left < min_samples_leaf || n_right < min_samples_leaf) {
+                return;
+            }
+            update_mse_sum(sum_left, weight_left, position, sum_total, weight_total, order, y, weights, n_left);
+            const double sum_right = sum_total - sum_left;
+            const double weight_right = weight_total - weight_left;
+            const double left_weight = weights == nullptr ? static_cast<double>(n_left) : weight_left;
+            const double right_weight = weights == nullptr ? static_cast<double>(n_right) : weight_right;
+            if (!(left_weight > 0.0) || !(right_weight > 0.0)) {
+                return;
+            }
+            if (min_weight_leaf > 0.0 && (left_weight < min_weight_leaf || right_weight < min_weight_leaf)) {
+                return;
+            }
+            const double left_mean = sum_left / left_weight;
+            const double right_mean = sum_right / right_weight;
+            if (monotonic != nullptr && (*monotonic)[static_cast<size_t>(feature)] != 0) {
+                const int direction = (*monotonic)[static_cast<size_t>(feature)];
+                if ((direction > 0 && left_mean > right_mean) || (direction < 0 && left_mean < right_mean)) {
+                    return;
+                }
+            }
+            double proxy = (sum_left * sum_left) / left_weight + (sum_right * sum_right) / right_weight;
+            if (absolute) {
+                const auto deviation = [&](int begin, int end, double weight_sum, double value_sum) {
+                    std::vector<double> values;
+                    values.reserve(static_cast<size_t>(end - begin));
+                    for (int index = begin; index < end; ++index) {
+                        values.push_back(y(order[static_cast<size_t>(index)]));
+                    }
+                    std::nth_element(values.begin(), values.begin() + static_cast<std::ptrdiff_t>(values.size() / 2), values.end());
+                    const double median = values[values.size() / 2];
+                    double cost = 0.0;
+                    for (int index = begin; index < end; ++index) {
+                        const int sample = order[static_cast<size_t>(index)];
+                        const double weight = weights == nullptr ? 1.0 : (*weights)(sample);
+                        cost += weight * std::abs(y(sample) - median);
+                    }
+                    (void)weight_sum;
+                    (void)value_sum;
+                    return cost;
+                };
+                proxy = -(deviation(0, n_left, left_weight, sum_left) + deviation(n_left, count, right_weight, sum_right));
+            } else if (poisson) {
+                const auto poisson_score = [](double sum, double weight) {
+                    if (!(sum > 0.0) || !(weight > 0.0)) {
+                        return -std::numeric_limits<double>::infinity();
+                    }
+                    const double mean = sum / weight;
+                    return sum * std::log(mean) - weight * mean;
+                };
+                proxy = poisson_score(sum_left, left_weight) + poisson_score(sum_right, right_weight);
+            }
+            if (proxy > best_proxy) {
+                best_proxy = proxy;
+                best.found = true;
+                best.proxy = proxy;
+                best.feature = feature;
+                best.threshold = threshold;
+                best.left.assign(order.begin(), order.begin() + n_left);
+                best.right.assign(order.begin() + n_left, order.end());
+            }
+        };
+        if (random_split) {
+            double threshold = rand_uniform(static_cast<double>(minimum), static_cast<double>(maximum), seed);
+            if (threshold == static_cast<double>(maximum)) {
+                threshold = static_cast<double>(minimum);
+            }
+            int n_left = 0;
+            while (n_left < count &&
+                   static_cast<float>(X(order[static_cast<size_t>(n_left)], feature)) <= static_cast<float>(threshold)) {
+                ++n_left;
+            }
+            score_split(n_left, threshold);
+            continue;
+        }
         for (int index = 0; index < count - 1; ++index) {
             const float previous = static_cast<float>(X(order[static_cast<size_t>(index)], feature));
             const float next = static_cast<float>(X(order[static_cast<size_t>(index + 1)], feature));
@@ -491,20 +717,8 @@ BestSplit find_best_mse_split(const ingenuityml::MatrixXd& X, const ingenuityml:
             if (n_left < min_samples_leaf || n_right < min_samples_leaf) {
                 continue;
             }
-            update_mse_sum(sum_left, weight_left, position, sum_total, weight_total, order, y, weights, n_left);
-            const double sum_right = sum_total - sum_left;
-            const double weight_right = weight_total - weight_left;
-            const double left_weight = weights == nullptr ? static_cast<double>(n_left) : weight_left;
-            const double right_weight = weights == nullptr ? static_cast<double>(n_right) : weight_right;
-            const double proxy = (sum_left * sum_left) / left_weight + (sum_right * sum_right) / right_weight;
-            if (proxy > best_proxy) {
-                best_proxy = proxy;
-                best.found = true;
-                best.feature = feature;
-                best.threshold = static_cast<double>(previous) / 2.0 + static_cast<double>(next) / 2.0;
-                best.left.assign(order.begin(), order.begin() + n_left);
-                best.right.assign(order.begin() + n_left, order.end());
-            }
+            const double threshold = static_cast<double>(previous) / 2.0 + static_cast<double>(next) / 2.0;
+            score_split(n_left, threshold);
         }
     }
     for (int index = 0; index < n_constants; ++index) {
@@ -548,16 +762,42 @@ namespace tree {
 // DecisionTreeClassifier implementation
 DecisionTreeClassifier::DecisionTreeClassifier(const std::string& criterion, int max_depth,
                                                int min_samples_split, int min_samples_leaf,
-                                               double min_impurity_decrease, int random_state, int max_features)
+                                               double min_impurity_decrease, int random_state, int max_features,
+                                               const std::string& splitter, double min_weight_fraction_leaf,
+                                               int max_leaf_nodes, const std::string& class_weight,
+                                               const std::vector<int>& class_weight_labels,
+                                               const std::vector<double>& class_weight_values, double ccp_alpha,
+                                               const std::vector<int>& monotonic_cst)
     : root_(nullptr), fitted_(false), criterion_(criterion), max_depth_(max_depth),
       min_samples_split_(min_samples_split), min_samples_leaf_(min_samples_leaf),
       min_impurity_decrease_(min_impurity_decrease), random_state_(random_state), max_features_(max_features),
+      splitter_(splitter), min_weight_fraction_leaf_(min_weight_fraction_leaf), max_leaf_nodes_(max_leaf_nodes),
+      class_weight_(class_weight), class_weight_labels_(class_weight_labels),
+      class_weight_values_(class_weight_values), ccp_alpha_(ccp_alpha), monotonic_cst_(monotonic_cst),
       n_classes_(0), n_features_(0) {
-    if (criterion != "gini" && criterion != "entropy") {
-        throw std::invalid_argument("Criterion must be 'gini' or 'entropy'");
+    if (criterion != "gini" && criterion != "entropy" && criterion != "log_loss") {
+        throw std::invalid_argument("criterion must be 'gini', 'entropy', or 'log_loss'");
+    }
+    if (splitter != "best" && splitter != "random") {
+        throw std::invalid_argument("splitter must be 'best' or 'random'");
     }
     if (min_samples_split < 2) {
         throw std::invalid_argument("min_samples_split must be at least 2");
+    }
+    if (min_samples_leaf < 1) {
+        throw std::invalid_argument("min_samples_leaf must be at least 1");
+    }
+    if (min_weight_fraction_leaf < 0.0 || min_weight_fraction_leaf > 0.5) {
+        throw std::invalid_argument("min_weight_fraction_leaf must be in [0, 0.5]");
+    }
+    if (max_leaf_nodes != -1 && max_leaf_nodes < 2) {
+        throw std::invalid_argument("max_leaf_nodes must be None or at least 2");
+    }
+    if (ccp_alpha < 0.0) {
+        throw std::invalid_argument("ccp_alpha must be non-negative");
+    }
+    if (class_weight != "none" && class_weight != "balanced" && class_weight != "dict") {
+        throw std::invalid_argument("class_weight must be None, 'balanced', or a dict");
     }
 }
 
@@ -567,11 +807,28 @@ Estimator& DecisionTreeClassifier::fit(const MatrixXd& X, const VectorXd& y) {
 
 Estimator& DecisionTreeClassifier::fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight) {
     validation::check_X_y(X, y);
-    const VectorXd* weights = sample_weight.size() == 0 ? nullptr : &sample_weight;
-    if (weights != nullptr && sample_weight.size() != y.size()) {
-        throw std::invalid_argument("sample_weight must have one value per sample");
+    if (!monotonic_cst_.empty() && static_cast<int>(monotonic_cst_.size()) != X.cols()) {
+        throw std::invalid_argument("monotonic_cst must have one constraint per feature");
     }
-    
+    for (int constraint : monotonic_cst_) {
+        if (constraint != -1 && constraint != 0 && constraint != 1) {
+            throw std::invalid_argument("monotonic_cst values must be -1, 0, or 1");
+        }
+    }
+    VectorXd owned_weights;
+    const VectorXd* weights = nullptr;
+    if (sample_weight.size() != 0) {
+        if (sample_weight.size() != y.size()) {
+            throw std::invalid_argument("sample_weight must have one value per sample");
+        }
+        for (Eigen::Index row = 0; row < sample_weight.size(); ++row) {
+            if (!(sample_weight(row) >= 0.0)) {
+                throw std::invalid_argument("sample_weight must be non-negative");
+            }
+        }
+        owned_weights = sample_weight;
+        weights = &owned_weights;
+    }
     n_features_ = X.cols();
     
     // Convert y to integer vector
@@ -585,9 +842,50 @@ Estimator& DecisionTreeClassifier::fit(const MatrixXd& X, const VectorXd& y, con
     
     classes_ = std::vector<int>(unique_classes.begin(), unique_classes.end());
     n_classes_ = classes_.size();
+    if (!monotonic_cst_.empty() && n_classes_ > 2) {
+        throw std::invalid_argument("monotonic_cst is only supported for binary classification");
+    }
+    if (class_weight_ != "none") {
+        if (owned_weights.size() == 0) {
+            owned_weights = VectorXd::Ones(y.size());
+        }
+        std::vector<double> counts(static_cast<size_t>(n_classes_), 0.0);
+        for (Eigen::Index row = 0; row < y_int.size(); ++row) {
+            const int coded = static_cast<int>(std::find(classes_.begin(), classes_.end(), y_int(row)) - classes_.begin());
+            counts[static_cast<size_t>(coded)] += 1.0;
+        }
+        std::vector<double> multipliers(static_cast<size_t>(n_classes_), 1.0);
+        if (class_weight_ == "balanced") {
+            for (int cls = 0; cls < n_classes_; ++cls) {
+                if (!(counts[static_cast<size_t>(cls)] > 0.0)) {
+                    throw std::invalid_argument("class_weight balanced requires every class to be present");
+                }
+                multipliers[static_cast<size_t>(cls)] =
+                    static_cast<double>(y.size()) / (static_cast<double>(n_classes_) * counts[static_cast<size_t>(cls)]);
+            }
+        } else {
+            int matched = 0;
+            for (int cls = 0; cls < n_classes_; ++cls) {
+                const auto found = std::find(class_weight_labels_.begin(), class_weight_labels_.end(), classes_[static_cast<size_t>(cls)]);
+                if (found == class_weight_labels_.end()) {
+                    continue;
+                }
+                multipliers[static_cast<size_t>(cls)] = class_weight_values_[static_cast<size_t>(std::distance(class_weight_labels_.begin(), found))];
+                ++matched;
+            }
+            if ((n_classes_ - matched) > 0 && matched != static_cast<int>(class_weight_labels_.size())) {
+                throw std::invalid_argument("class_weight is missing a class label that is present in y");
+            }
+        }
+        for (Eigen::Index row = 0; row < y_int.size(); ++row) {
+            const int coded = static_cast<int>(std::find(classes_.begin(), classes_.end(), y_int(row)) - classes_.begin());
+            owned_weights(row) *= multipliers[static_cast<size_t>(coded)];
+        }
+        weights = &owned_weights;
+    }
     X_train_ = X;
 
-    if (criterion_ == "gini") {
+    {
         std::vector<int> labels(static_cast<size_t>(X.rows()));
         for (Eigen::Index row = 0; row < y_int.size(); ++row) {
             labels[static_cast<size_t>(row)] = static_cast<int>(
@@ -616,47 +914,122 @@ Estimator& DecisionTreeClassifier::fit(const MatrixXd& X, const VectorXd& y, con
                 }
             }
         }
+        double root_weight = 0.0;
+        if (weights == nullptr) {
+            root_weight = static_cast<double>(root_samples.size());
+        } else {
+            for (int sample : root_samples) {
+                root_weight += (*weights)(sample);
+            }
+        }
+        if (!(root_weight > 0.0)) {
+            throw std::invalid_argument("sample_weight must contain a positive value");
+        }
+        const double min_weight_leaf = min_weight_fraction_leaf_ * root_weight;
+        const bool use_entropy = criterion_ != "gini";
+        const bool random_split = splitter_ == "random";
+        const std::vector<int>* monotonic = monotonic_cst_.empty() ? nullptr : &monotonic_cst_;
         stack.push_back({std::move(root_samples), 0, 0});
         std::vector<std::unique_ptr<TreeNode>*> slots;
         slots.push_back(&root_);
+        const auto node_weight_of = [&](const std::vector<int>& samples) {
+            if (weights == nullptr) {
+                return static_cast<double>(samples.size());
+            }
+            double total = 0.0;
+            for (int sample : samples) {
+                total += (*weights)(sample);
+            }
+            return total;
+        };
+        const auto entropy_impurity = [&](const std::vector<int>& samples) {
+            std::vector<double> counts(static_cast<size_t>(n_classes_), 0.0);
+            double total = 0.0;
+            for (int sample : samples) {
+                const double weight = weights == nullptr ? 1.0 : (*weights)(sample);
+                counts[static_cast<size_t>(labels[static_cast<size_t>(sample)])] += weight;
+                total += weight;
+            }
+            double entropy = 0.0;
+            for (double count : counts) {
+                if (!(count > 0.0)) {
+                    continue;
+                }
+                const double probability = count / total;
+                entropy -= probability * std::log(probability);
+            }
+            return entropy;
+        };
+        const auto make_leaf = [&](const std::vector<int>& samples, double impurity, double node_weight) {
+            auto leaf = weights == nullptr ? make_gini_leaf(classes_, labels, samples)
+                                           : make_weighted_gini_leaf(classes_, labels, samples, *weights);
+            leaf->impurity = impurity;
+            leaf->weighted_samples = node_weight;
+            leaf->sample_count = static_cast<int>(samples.size());
+            if (weights != nullptr) {
+                leaf->class_proba.assign(static_cast<size_t>(n_classes_), 0.0);
+                for (int sample : samples) {
+                    leaf->class_proba[static_cast<size_t>(labels[static_cast<size_t>(sample)])] += (*weights)(sample);
+                }
+            }
+            return leaf;
+        };
         while (!stack.empty()) {
             Task task = std::move(stack.back());
             stack.pop_back();
             std::unique_ptr<TreeNode>* slot = slots.back();
             slots.pop_back();
             const int count = static_cast<int>(task.samples.size());
-            const double impurity = weights == nullptr ? node_gini(labels, task.samples, n_classes_)
-                                                        : weighted_node_gini(labels, task.samples, *weights, n_classes_);
+            const double node_weight = node_weight_of(task.samples);
+            const double impurity = use_entropy ? entropy_impurity(task.samples)
+                                                : (weights == nullptr ? node_gini(labels, task.samples, n_classes_)
+                                                                      : weighted_node_gini(labels, task.samples, *weights, n_classes_));
             const bool limited_depth = max_depth_ >= 0 && task.depth >= max_depth_;
             const bool too_small = count < min_samples_split_ || count < 2 * min_samples_leaf_;
-            if (limited_depth || too_small || impurity <= kEpsilon) {
-                *slot = weights == nullptr ? make_gini_leaf(classes_, labels, task.samples)
-                                           : make_weighted_gini_leaf(classes_, labels, task.samples, *weights);
+            const bool too_light = min_weight_leaf > 0.0 && node_weight < 2.0 * min_weight_leaf;
+            if (limited_depth || too_small || too_light || impurity <= kEpsilon) {
+                *slot = make_leaf(task.samples, impurity, node_weight);
                 continue;
             }
             BestSplit split = weights == nullptr
                                   ? find_best_gini_split(X, labels, task.samples, n_classes_, min_samples_leaf_, features,
-                                                         constant_features, task.n_constants, seed, max_features_)
+                                                         constant_features, task.n_constants, seed, max_features_,
+                                                         use_entropy, random_split, min_weight_leaf, monotonic)
                                   : find_best_weighted_gini_split(X, labels, task.samples, *weights, n_classes_,
                                                                   min_samples_leaf_, features, constant_features,
-                                                                  task.n_constants, seed, max_features_);
-            if (!split.found) {
-                *slot = weights == nullptr ? make_gini_leaf(classes_, labels, task.samples)
-                                           : make_weighted_gini_leaf(classes_, labels, task.samples, *weights);
+                                                                  task.n_constants, seed, max_features_, use_entropy,
+                                                                  random_split, min_weight_leaf, monotonic);
+            const double improvement = split.found ? (node_weight / root_weight) * impurity + split.proxy / root_weight : 0.0;
+            if (!split.found || (min_impurity_decrease_ > 0.0 && improvement + kEpsilon < min_impurity_decrease_)) {
+                *slot = make_leaf(task.samples, impurity, node_weight);
                 continue;
             }
             auto node = std::make_unique<TreeNode>();
             node->feature_index = split.feature;
             node->threshold = split.threshold;
+            node->impurity = impurity;
+            node->weighted_samples = node_weight;
+            node->sample_count = count;
+            node->split_improvement = improvement;
+            auto parent_leaf = weights == nullptr ? make_gini_leaf(classes_, labels, task.samples)
+                                                  : make_weighted_gini_leaf(classes_, labels, task.samples, *weights);
+            node->class_label = parent_leaf->class_label;
+            node->value = parent_leaf->value;
+            node->class_counts = parent_leaf->class_counts;
             stack.push_back({std::move(split.right), task.depth + 1, split.n_constants});
             slots.push_back(&node->right);
             stack.push_back({std::move(split.left), task.depth + 1, split.n_constants});
             slots.push_back(&node->left);
             *slot = std::move(node);
         }
-    } else {
-        build_tree(X, y_int);
     }
+    if (max_leaf_nodes_ >= 2) {
+        limit_leaf_nodes(root_.get(), max_leaf_nodes_);
+    }
+    if (ccp_alpha_ > 0.0) {
+        cost_complexity_prune(root_.get(), ccp_alpha_);
+    }
+    n_nodes_ = assign_node_ids(root_.get(), 0);
     
     fitted_ = true;
     return *this;
@@ -696,6 +1069,51 @@ MatrixXd DecisionTreeClassifier::predict_proba(const MatrixXd& X) const {
     return probabilities;
 }
 
+MatrixXd DecisionTreeClassifier::predict_log_proba(const MatrixXd& X) const {
+    return predict_proba(X).array().log().matrix();
+}
+
+VectorXi DecisionTreeClassifier::apply(const MatrixXd& X) const {
+    if (!fitted_) {
+        throw std::runtime_error("DecisionTreeClassifier must be fitted before apply");
+    }
+    if (X.cols() != n_features_) {
+        throw std::invalid_argument("X must have the same number of features as training data");
+    }
+    VectorXi leaves(X.rows());
+    for (int row = 0; row < X.rows(); ++row) {
+        const TreeNode* node = root_.get();
+        while (node != nullptr && !node->is_leaf) {
+            node = static_cast<float>(X(row, node->feature_index)) <= node->threshold ? node->left.get() : node->right.get();
+        }
+        leaves(row) = node == nullptr ? -1 : node->node_id;
+    }
+    return leaves;
+}
+
+MatrixXi DecisionTreeClassifier::decision_path(const MatrixXd& X) const {
+    if (!fitted_) {
+        throw std::runtime_error("DecisionTreeClassifier must be fitted before decision_path");
+    }
+    if (X.cols() != n_features_) {
+        throw std::invalid_argument("X must have the same number of features as training data");
+    }
+    MatrixXi path = MatrixXi::Zero(X.rows(), std::max(n_nodes_, 1));
+    for (int row = 0; row < X.rows(); ++row) {
+        const TreeNode* node = root_.get();
+        while (node != nullptr) {
+            if (node->node_id >= 0 && node->node_id < path.cols()) {
+                path(row, node->node_id) = 1;
+            }
+            if (node->is_leaf) {
+                break;
+            }
+            node = static_cast<float>(X(row, node->feature_index)) <= node->threshold ? node->left.get() : node->right.get();
+        }
+    }
+    return path;
+}
+
 VectorXd DecisionTreeClassifier::decision_function(const MatrixXd& X) const {
     if (!fitted_) {
         throw std::runtime_error("DecisionTreeClassifier must be fitted before decision_function");
@@ -722,7 +1140,13 @@ Params DecisionTreeClassifier::get_params() const {
         {"min_samples_split", std::to_string(min_samples_split_)},
         {"min_samples_leaf", std::to_string(min_samples_leaf_)},
         {"min_impurity_decrease", std::to_string(min_impurity_decrease_)},
-        {"random_state", std::to_string(random_state_)}
+        {"random_state", std::to_string(random_state_)},
+        {"max_features", std::to_string(max_features_)},
+        {"splitter", splitter_},
+        {"min_weight_fraction_leaf", std::to_string(min_weight_fraction_leaf_)},
+        {"max_leaf_nodes", std::to_string(max_leaf_nodes_)},
+        {"class_weight", class_weight_},
+        {"ccp_alpha", std::to_string(ccp_alpha_)}
     };
 }
 
@@ -733,6 +1157,12 @@ Estimator& DecisionTreeClassifier::set_params(const Params& params) {
     min_samples_leaf_ = utils::get_param_int(params, "min_samples_leaf", min_samples_leaf_);
     min_impurity_decrease_ = utils::get_param_double(params, "min_impurity_decrease", min_impurity_decrease_);
     random_state_ = utils::get_param_int(params, "random_state", random_state_);
+    max_features_ = utils::get_param_int(params, "max_features", max_features_);
+    splitter_ = utils::get_param_string(params, "splitter", splitter_);
+    min_weight_fraction_leaf_ = utils::get_param_double(params, "min_weight_fraction_leaf", min_weight_fraction_leaf_);
+    max_leaf_nodes_ = utils::get_param_int(params, "max_leaf_nodes", max_leaf_nodes_);
+    class_weight_ = utils::get_param_string(params, "class_weight", class_weight_);
+    ccp_alpha_ = utils::get_param_double(params, "ccp_alpha", ccp_alpha_);
     return *this;
 }
 
@@ -934,8 +1364,21 @@ VectorXd DecisionTreeClassifier::predict_proba_single(const VectorXd& x) const {
         }
     }
     
-    // Return probability vector based on class distribution at leaf
     VectorXd probs = VectorXd::Zero(n_classes_);
+    if (static_cast<int>(current->class_proba.size()) == n_classes_) {
+        double total = 0.0;
+        for (double count : current->class_proba) {
+            total += count;
+        }
+        if (total > 0.0) {
+            for (int i = 0; i < n_classes_; ++i) {
+                probs(i) = current->class_proba[static_cast<size_t>(i)] / total;
+            }
+        }
+        return probs;
+    }
+    
+    // Return probability vector based on class distribution at leaf
     
     // Calculate total samples at this leaf
     int total_samples = 0;
@@ -961,16 +1404,36 @@ VectorXd DecisionTreeClassifier::predict_proba_single(const VectorXd& x) const {
 // DecisionTreeRegressor implementation
 DecisionTreeRegressor::DecisionTreeRegressor(const std::string& criterion, int max_depth,
                                            int min_samples_split, int min_samples_leaf,
-                                           double min_impurity_decrease, int random_state, int max_features)
+                                           double min_impurity_decrease, int random_state, int max_features,
+                                           const std::string& splitter, double min_weight_fraction_leaf,
+                                           int max_leaf_nodes, double ccp_alpha, const std::vector<int>& monotonic_cst)
     : root_(nullptr), fitted_(false), criterion_(criterion), max_depth_(max_depth),
       min_samples_split_(min_samples_split), min_samples_leaf_(min_samples_leaf),
       min_impurity_decrease_(min_impurity_decrease), random_state_(random_state), max_features_(max_features),
-      n_features_(0) {
-    if (criterion != "mse") {
-        throw std::invalid_argument("Criterion must be 'mse'");
+      splitter_(splitter), min_weight_fraction_leaf_(min_weight_fraction_leaf), max_leaf_nodes_(max_leaf_nodes),
+      ccp_alpha_(ccp_alpha), monotonic_cst_(monotonic_cst), n_features_(0) {
+    if (criterion != "mse" && criterion != "squared_error" && criterion != "friedman_mse" &&
+        criterion != "absolute_error" && criterion != "poisson") {
+        throw std::invalid_argument(
+            "criterion must be 'mse', 'squared_error', 'friedman_mse', 'absolute_error', or 'poisson'");
+    }
+    if (splitter != "best" && splitter != "random") {
+        throw std::invalid_argument("splitter must be 'best' or 'random'");
     }
     if (min_samples_split < 2) {
         throw std::invalid_argument("min_samples_split must be at least 2");
+    }
+    if (min_samples_leaf < 1) {
+        throw std::invalid_argument("min_samples_leaf must be at least 1");
+    }
+    if (min_weight_fraction_leaf < 0.0 || min_weight_fraction_leaf > 0.5) {
+        throw std::invalid_argument("min_weight_fraction_leaf must be in [0, 0.5]");
+    }
+    if (max_leaf_nodes != -1 && max_leaf_nodes < 2) {
+        throw std::invalid_argument("max_leaf_nodes must be None or at least 2");
+    }
+    if (ccp_alpha < 0.0) {
+        throw std::invalid_argument("ccp_alpha must be non-negative");
     }
 }
 
@@ -983,6 +1446,28 @@ Estimator& DecisionTreeRegressor::fit(const MatrixXd& X, const VectorXd& y, cons
     const VectorXd* weights = sample_weight.size() == 0 ? nullptr : &sample_weight;
     if (weights != nullptr && sample_weight.size() != y.size()) {
         throw std::invalid_argument("sample_weight must have one value per sample");
+    }
+    if (weights != nullptr) {
+        for (Eigen::Index row = 0; row < sample_weight.size(); ++row) {
+            if (!(sample_weight(row) >= 0.0)) {
+                throw std::invalid_argument("sample_weight must be non-negative");
+            }
+        }
+    }
+    if (criterion_ == "poisson") {
+        for (Eigen::Index row = 0; row < y.size(); ++row) {
+            if (!(y(row) >= 0.0)) {
+                throw std::invalid_argument("poisson criterion requires non-negative y");
+            }
+        }
+    }
+    if (!monotonic_cst_.empty() && static_cast<int>(monotonic_cst_.size()) != X.cols()) {
+        throw std::invalid_argument("monotonic_cst must have one constraint per feature");
+    }
+    for (int constraint : monotonic_cst_) {
+        if (constraint != -1 && constraint != 0 && constraint != 1) {
+            throw std::invalid_argument("monotonic_cst values must be -1, 0, or 1");
+        }
     }
     
     n_features_ = X.cols();
@@ -1016,6 +1501,22 @@ Estimator& DecisionTreeRegressor::fit(const MatrixXd& X, const VectorXd& y, cons
             }
         }
     }
+    double root_weight = 0.0;
+    if (weights == nullptr) {
+        root_weight = static_cast<double>(root_samples.size());
+    } else {
+        for (int sample : root_samples) {
+            root_weight += (*weights)(sample);
+        }
+    }
+    if (!(root_weight > 0.0)) {
+        throw std::invalid_argument("sample_weight must contain a positive value");
+    }
+    const double min_weight_leaf = min_weight_fraction_leaf_ * root_weight;
+    const bool random_split = splitter_ == "random";
+    const bool poisson = criterion_ == "poisson";
+    const bool absolute = criterion_ == "absolute_error";
+    const std::vector<int>* monotonic = monotonic_cst_.empty() ? nullptr : &monotonic_cst_;
     stack.push_back({std::move(root_samples), 0, 0});
     std::vector<std::unique_ptr<TreeNode>*> slots;
     slots.push_back(&root_);
@@ -1026,58 +1527,76 @@ Estimator& DecisionTreeRegressor::fit(const MatrixXd& X, const VectorXd& y, cons
         slots.pop_back();
         const int count = static_cast<int>(task.samples.size());
         const double impurity = node_mse(y, task.samples);
-        const bool limited_depth = max_depth_ >= 0 && task.depth >= max_depth_;
-        const bool too_small = count < min_samples_split_ || count < 2 * min_samples_leaf_;
-        if (limited_depth || too_small || impurity <= kEpsilon) {
-            auto leaf = std::make_unique<TreeNode>();
-            leaf->is_leaf = true;
+            const bool limited_depth = max_depth_ >= 0 && task.depth >= max_depth_;
+            const bool too_small = count < min_samples_split_ || count < 2 * min_samples_leaf_;
+            double sum_total = 0.0;
+            double weight_total = 0.0;
             if (weights == nullptr) {
-                leaf->value = node_sum(y, task.samples) / static_cast<double>(count);
+                sum_total = node_sum(y, task.samples);
+                weight_total = static_cast<double>(count);
             } else {
-                double weighted_sum = 0.0;
-                double weight_total = 0.0;
                 for (int sample : task.samples) {
-                const double weight = (*weights)(sample);
-                const double weighted_value = weight * y(sample);
-                weighted_sum += weighted_value;
-                weight_total += weight;
+                    const double weight = (*weights)(sample);
+                    sum_total += weight * y(sample);
+                    weight_total += weight;
                 }
-                leaf->value = weighted_sum / weight_total;
             }
-            *slot = std::move(leaf);
-            continue;
-        }
-        double sum_total = 0.0;
-        double weight_total = 0.0;
-        if (weights == nullptr) {
-            sum_total = node_sum(y, task.samples);
-            weight_total = static_cast<double>(count);
-        } else {
-            for (int sample : task.samples) {
-                const double weight = (*weights)(sample);
-                const double weighted_value = weight * y(sample);
-                sum_total += weighted_value;
-                weight_total += weight;
+            const double prediction = weights == nullptr ? (count > 0 ? sum_total / static_cast<double>(count) : 0.0)
+                                                         : (weight_total > 0.0 ? sum_total / weight_total : 0.0);
+            const bool too_light = min_weight_leaf > 0.0 && weight_total < 2.0 * min_weight_leaf;
+            if (limited_depth || too_small || too_light || impurity <= kEpsilon) {
+                auto leaf = std::make_unique<TreeNode>();
+                leaf->is_leaf = true;
+                leaf->value = prediction;
+                leaf->impurity = impurity;
+                leaf->weighted_samples = weight_total;
+                leaf->sample_count = count;
+                *slot = std::move(leaf);
+                continue;
             }
-        }
-        BestSplit split = find_best_mse_split(X, y, task.samples, min_samples_leaf_, features, constant_features,
-                                              task.n_constants, seed, max_features_, sum_total, weight_total, weights);
-        if (!split.found) {
-            auto leaf = std::make_unique<TreeNode>();
-            leaf->is_leaf = true;
-            leaf->value = weights == nullptr ? sum_total / static_cast<double>(count) : sum_total / weight_total;
-            *slot = std::move(leaf);
-            continue;
-        }
-        auto node = std::make_unique<TreeNode>();
-        node->feature_index = split.feature;
-        node->threshold = split.threshold;
-        stack.push_back({std::move(split.right), task.depth + 1, split.n_constants});
-        slots.push_back(&node->right);
-        stack.push_back({std::move(split.left), task.depth + 1, split.n_constants});
-        slots.push_back(&node->left);
-        *slot = std::move(node);
+            BestSplit split = find_best_mse_split(X, y, task.samples, min_samples_leaf_, features, constant_features,
+                                                  task.n_constants, seed, max_features_, sum_total, weight_total, weights,
+                                                  min_weight_leaf, monotonic, random_split, poisson, absolute);
+            double improvement = 0.0;
+            if (split.found) {
+                const double left_impurity = node_mse(y, split.left);
+                const double right_impurity = node_mse(y, split.right);
+                const double left_w = static_cast<double>(split.left.size());
+                const double right_w = static_cast<double>(split.right.size());
+                const double child_mass = left_w * left_impurity + right_w * right_impurity;
+                improvement = (weight_total / root_weight) * (impurity - child_mass / std::max(left_w + right_w, 1.0));
+            }
+            if (!split.found || (min_impurity_decrease_ > 0.0 && improvement + kEpsilon < min_impurity_decrease_)) {
+                auto leaf = std::make_unique<TreeNode>();
+                leaf->is_leaf = true;
+                leaf->value = prediction;
+                leaf->impurity = impurity;
+                leaf->weighted_samples = weight_total;
+                leaf->sample_count = count;
+                *slot = std::move(leaf);
+                continue;
+            }
+            auto node = std::make_unique<TreeNode>();
+            node->feature_index = split.feature;
+            node->threshold = split.threshold;
+            node->value = prediction;
+            node->impurity = impurity;
+            node->weighted_samples = weight_total;
+            node->sample_count = count;
+            node->split_improvement = improvement;
+            stack.push_back({std::move(split.right), task.depth + 1, split.n_constants});
+            slots.push_back(&node->right);
+            stack.push_back({std::move(split.left), task.depth + 1, split.n_constants});
+            slots.push_back(&node->left);
+            *slot = std::move(node);
     }
+    if (max_leaf_nodes_ >= 2) {
+        limit_leaf_nodes(root_.get(), max_leaf_nodes_);
+    }
+    if (ccp_alpha_ > 0.0) {
+        cost_complexity_prune(root_.get(), ccp_alpha_);
+    }
+    n_nodes_ = assign_node_ids(root_.get(), 0);
     
     fitted_ = true;
     return *this;
@@ -1100,13 +1619,60 @@ VectorXd DecisionTreeRegressor::predict(const MatrixXd& X) const {
     return predictions;
 }
 
+VectorXi DecisionTreeRegressor::apply(const MatrixXd& X) const {
+    if (!fitted_) {
+        throw std::runtime_error("DecisionTreeRegressor must be fitted before apply");
+    }
+    if (X.cols() != n_features_) {
+        throw std::invalid_argument("X must have the same number of features as training data");
+    }
+    VectorXi leaves(X.rows());
+    for (int row = 0; row < X.rows(); ++row) {
+        const TreeNode* node = root_.get();
+        while (node != nullptr && !node->is_leaf) {
+            node = static_cast<float>(X(row, node->feature_index)) <= node->threshold ? node->left.get() : node->right.get();
+        }
+        leaves(row) = node == nullptr ? -1 : node->node_id;
+    }
+    return leaves;
+}
+
+MatrixXi DecisionTreeRegressor::decision_path(const MatrixXd& X) const {
+    if (!fitted_) {
+        throw std::runtime_error("DecisionTreeRegressor must be fitted before decision_path");
+    }
+    if (X.cols() != n_features_) {
+        throw std::invalid_argument("X must have the same number of features as training data");
+    }
+    MatrixXi path = MatrixXi::Zero(X.rows(), std::max(n_nodes_, 1));
+    for (int row = 0; row < X.rows(); ++row) {
+        const TreeNode* node = root_.get();
+        while (node != nullptr) {
+            if (node->node_id >= 0 && node->node_id < path.cols()) {
+                path(row, node->node_id) = 1;
+            }
+            if (node->is_leaf) {
+                break;
+            }
+            node = static_cast<float>(X(row, node->feature_index)) <= node->threshold ? node->left.get() : node->right.get();
+        }
+    }
+    return path;
+}
+
 Params DecisionTreeRegressor::get_params() const {
     return {
         {"criterion", criterion_},
         {"max_depth", std::to_string(max_depth_)},
         {"min_samples_split", std::to_string(min_samples_split_)},
         {"min_samples_leaf", std::to_string(min_samples_leaf_)},
-        {"min_impurity_decrease", std::to_string(min_impurity_decrease_)}
+        {"min_impurity_decrease", std::to_string(min_impurity_decrease_)},
+        {"random_state", std::to_string(random_state_)},
+        {"max_features", std::to_string(max_features_)},
+        {"splitter", splitter_},
+        {"min_weight_fraction_leaf", std::to_string(min_weight_fraction_leaf_)},
+        {"max_leaf_nodes", std::to_string(max_leaf_nodes_)},
+        {"ccp_alpha", std::to_string(ccp_alpha_)}
     };
 }
 
@@ -1116,6 +1682,12 @@ Estimator& DecisionTreeRegressor::set_params(const Params& params) {
     min_samples_split_ = utils::get_param_int(params, "min_samples_split", min_samples_split_);
     min_samples_leaf_ = utils::get_param_int(params, "min_samples_leaf", min_samples_leaf_);
     min_impurity_decrease_ = utils::get_param_double(params, "min_impurity_decrease", min_impurity_decrease_);
+    random_state_ = utils::get_param_int(params, "random_state", random_state_);
+    max_features_ = utils::get_param_int(params, "max_features", max_features_);
+    splitter_ = utils::get_param_string(params, "splitter", splitter_);
+    min_weight_fraction_leaf_ = utils::get_param_double(params, "min_weight_fraction_leaf", min_weight_fraction_leaf_);
+    max_leaf_nodes_ = utils::get_param_int(params, "max_leaf_nodes", max_leaf_nodes_);
+    ccp_alpha_ = utils::get_param_double(params, "ccp_alpha", ccp_alpha_);
     return *this;
 }
 

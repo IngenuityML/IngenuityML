@@ -17,6 +17,7 @@
 #include <unordered_map>
 
 #include "ingenuityml/agglomerative.hpp"
+#include "ingenuityml/lapack_detail.hpp"
 
 namespace ingenuityml {
 namespace cluster {
@@ -233,7 +234,8 @@ double validation_inertia(const ingenuityml::MatrixXd& data, const std::vector<i
 }
 
 double minibatch_update(ingenuityml::MatrixXd& centers, std::vector<double>& counts, int& since_reassign,
-                        const ingenuityml::MatrixXd& batch_data, double reassignment_ratio, NumpyStream& random_state) {
+                        const ingenuityml::MatrixXd& batch_data, double reassignment_ratio, NumpyStream& random_state,
+                        const std::vector<double>* sample_weight = nullptr) {
     const int batch_size = static_cast<int>(batch_data.rows());
     const int n_features = static_cast<int>(batch_data.cols());
     const int n_clusters = static_cast<int>(centers.rows());
@@ -280,12 +282,25 @@ double minibatch_update(ingenuityml::MatrixXd& centers, std::vector<double>& cou
             for (int feature = 0; feature < n_features; ++feature) {
                 updated(cluster, feature) = centers(cluster, feature) * counts[static_cast<size_t>(cluster)];
             }
+            double weight_sum = 0.0;
             for (int member : members) {
+                const double point_weight =
+                    sample_weight == nullptr ? 1.0 : (*sample_weight)[static_cast<size_t>(member)];
+                weight_sum += point_weight;
                 for (int feature = 0; feature < n_features; ++feature) {
-                    updated(cluster, feature) += batch_data(member, feature);
+                    updated(cluster, feature) += batch_data(member, feature) * point_weight;
                 }
             }
+            if (sample_weight != nullptr) {
+                weight = weight_sum;
+            }
             counts[static_cast<size_t>(cluster)] += weight;
+            if (counts[static_cast<size_t>(cluster)] == 0.0) {
+                for (int feature = 0; feature < n_features; ++feature) {
+                    updated(cluster, feature) = centers(cluster, feature);
+                }
+                continue;
+            }
             const double scale = 1.0 / counts[static_cast<size_t>(cluster)];
             for (int feature = 0; feature < n_features; ++feature) {
                 updated(cluster, feature) *= scale;
@@ -346,8 +361,22 @@ double minibatch_update(ingenuityml::MatrixXd& centers, std::vector<double>& cou
     return inertia;
 }
 
+bool nonconstant_weights(const std::vector<double>* weights) {
+    if (weights == nullptr || weights->empty()) {
+        return false;
+    }
+    const double first = weights->front();
+    for (double weight : *weights) {
+        if (weight != first) {
+            return true;
+        }
+    }
+    return false;
+}
+
 ingenuityml::MatrixXd initial_centers(const ingenuityml::MatrixXd& X, NumpyStream& random_state, const std::string& init,
-                                     int n_clusters, int init_size, bool draw_validation) {
+                                     int n_clusters, int init_size, bool draw_validation, int n_init_override = -1,
+                                     const std::vector<double>* sample_weight = nullptr) {
     const int n_samples = static_cast<int>(X.rows());
     const int n_features = static_cast<int>(X.cols());
     std::vector<double> squared_norms(static_cast<size_t>(n_samples));
@@ -365,7 +394,7 @@ ingenuityml::MatrixXd initial_centers(const ingenuityml::MatrixXd& X, NumpyStrea
     if (init == "random") {
         ingenuityml::MatrixXd best_centers;
         double best_inertia = std::numeric_limits<double>::infinity();
-        const int n_init = draw_validation ? 3 : 1;
+        const int n_init = n_init_override > 0 ? n_init_override : (draw_validation ? 3 : 1);
         for (int trial = 0; trial < n_init; ++trial) {
             std::vector<int> pool(static_cast<size_t>(init_size));
             if (init_size < n_samples) {
@@ -399,7 +428,27 @@ ingenuityml::MatrixXd initial_centers(const ingenuityml::MatrixXd& X, NumpyStrea
         }
     }
     const int trials = 2 + static_cast<int>(std::log(static_cast<double>(n_clusters)));
-    const auto init_cdf = probability_cdf(static_cast<int>(init_rows.size()));
+    const int repeats = n_init_override > 1 ? n_init_override : 1;
+    ingenuityml::MatrixXd best_centers;
+    double best_repeat_inertia = std::numeric_limits<double>::infinity();
+    const bool weighted_init = nonconstant_weights(sample_weight);
+    for (int repeat = 0; repeat < repeats; ++repeat) {
+    std::vector<double> init_cdf_values;
+    if (weighted_init) {
+        double total = 0.0;
+        for (int row : init_rows) {
+            total += (*sample_weight)[static_cast<size_t>(row)];
+        }
+        init_cdf_values.resize(init_rows.size());
+        double running = 0.0;
+        for (int index = 0; index < static_cast<int>(init_rows.size()); ++index) {
+            running += (*sample_weight)[static_cast<size_t>(init_rows[static_cast<size_t>(index)])] / total;
+            init_cdf_values[static_cast<size_t>(index)] = running;
+        }
+    } else {
+        init_cdf_values = probability_cdf(static_cast<int>(init_rows.size()));
+    }
+    const auto& init_cdf = init_cdf_values;
     int first = searchsorted_right(init_cdf, random_state.random());
     if (first >= static_cast<int>(init_rows.size())) {
         first = static_cast<int>(init_rows.size()) - 1;
@@ -413,13 +462,16 @@ ingenuityml::MatrixXd initial_centers(const ingenuityml::MatrixXd& X, NumpyStrea
         const int sample = init_rows[static_cast<size_t>(index)];
         closest[static_cast<size_t>(index)] =
             expanded_squared_distance(centers, 0, X, sample, first_norm, squared_norms[static_cast<size_t>(sample)]);
-        potential += closest[static_cast<size_t>(index)];
+        const double point_weight = weighted_init ? (*sample_weight)[static_cast<size_t>(sample)] : 1.0;
+        potential += closest[static_cast<size_t>(index)] * point_weight;
     }
     for (int center = 1; center < n_clusters; ++center) {
         std::vector<double> cumulative(init_rows.size());
         double running = 0.0;
         for (int index = 0; index < static_cast<int>(init_rows.size()); ++index) {
-            running += closest[static_cast<size_t>(index)];
+            const int sample = init_rows[static_cast<size_t>(index)];
+            const double point_weight = weighted_init ? (*sample_weight)[static_cast<size_t>(sample)] : 1.0;
+            running += closest[static_cast<size_t>(index)] * point_weight;
             cumulative[static_cast<size_t>(index)] = running;
         }
         std::vector<int> candidates(static_cast<size_t>(trials));
@@ -445,7 +497,8 @@ ingenuityml::MatrixXd initial_centers(const ingenuityml::MatrixXd& X, NumpyStrea
                                                                   squared_norms[static_cast<size_t>(sample)]);
                 const double nearest = std::min(closest[static_cast<size_t>(index)], distance);
                 distances[static_cast<size_t>(index)] = nearest;
-                candidate_potential += nearest;
+                const double point_weight = weighted_init ? (*sample_weight)[static_cast<size_t>(sample)] : 1.0;
+                candidate_potential += nearest * point_weight;
             }
             if (candidate_potential < best_potential) {
                 best_potential = candidate_potential;
@@ -457,7 +510,13 @@ ingenuityml::MatrixXd initial_centers(const ingenuityml::MatrixXd& X, NumpyStrea
         closest = std::move(best_distances);
         centers.row(center) = X.row(init_rows[static_cast<size_t>(candidates[static_cast<size_t>(best_trial)])]);
     }
-    return centers;
+    const double repeat_inertia = draw_validation ? validation_inertia(X, validation, centers) : 0.0;
+    if (repeat == 0 || repeat_inertia < best_repeat_inertia) {
+        best_repeat_inertia = repeat_inertia;
+        best_centers = centers;
+    }
+    }
+    return best_centers;
 }
 
 }  // namespace
@@ -465,13 +524,26 @@ ingenuityml::MatrixXd initial_centers(const ingenuityml::MatrixXd& X, NumpyStrea
 // MiniBatchKMeans implementation
 
 MiniBatchKMeans::MiniBatchKMeans(int n_clusters, int max_iter, double tol, int batch_size, int random_state,
-                                 int max_no_improvement, double reassignment_ratio, std::string init)
+                                 int max_no_improvement, double reassignment_ratio, std::string init,
+                                 bool compute_labels, int init_size, int n_init, const VectorXd& sample_weight)
     : n_clusters_(n_clusters), max_iter_(max_iter), tol_(tol), batch_size_(batch_size), random_state_(random_state),
       init_(std::move(init)), fitted_(false), max_no_improvement_(max_no_improvement),
-      reassignment_ratio_(reassignment_ratio) {
+      reassignment_ratio_(reassignment_ratio), compute_labels_(compute_labels), init_size_(init_size), n_init_(n_init),
+      sample_weight_(sample_weight) {
     if (init_ != "k-means++" && init_ != "random") {
         throw std::invalid_argument("init must be k-means++ or random");
     }
+    if (n_init_ == 0 || n_init_ < -1) {
+        throw std::invalid_argument("n_init must be positive or negative for auto");
+    }
+}
+
+Estimator& MiniBatchKMeans::fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight) {
+    if (sample_weight.size() != 0 && sample_weight.size() != X.rows()) {
+        throw std::invalid_argument("sample_weight must have one value per sample");
+    }
+    sample_weight_ = sample_weight;
+    return fit(X, y);
 }
 
 Estimator& MiniBatchKMeans::fit(const MatrixXd& X, const VectorXd& y) {
@@ -486,11 +558,28 @@ Estimator& MiniBatchKMeans::fit(const MatrixXd& X, const VectorXd& y) {
         throw std::invalid_argument("batch_size must be positive and reassignment_ratio must be non-negative");
     }
     const int batch_size = std::min(batch_size_, n_samples);
-    int init_size = 3 * batch_size;
+    int init_size = init_size_ > 0 ? init_size_ : 3 * batch_size;
     if (init_size < n_clusters_) {
         init_size = 3 * n_clusters_;
     }
     init_size = std::min(init_size, n_samples);
+    std::vector<double> weights;
+    const std::vector<double>* weight_pointer = nullptr;
+    if (sample_weight_.size() != 0) {
+        if (sample_weight_.size() != n_samples) {
+            throw std::invalid_argument("sample_weight must have one value per sample");
+        }
+        weights.resize(static_cast<size_t>(n_samples));
+        for (int row = 0; row < n_samples; ++row) {
+            if (sample_weight_(row) < 0.0) {
+                throw std::invalid_argument("sample_weight must be non-negative");
+            }
+            weights[static_cast<size_t>(row)] = sample_weight_(row);
+        }
+        if (nonconstant_weights(&weights)) {
+            weight_pointer = &weights;
+        }
+    }
     uint32_t seed = 0;
     if (random_state_ >= 0) {
         seed = static_cast<uint32_t>(random_state_);
@@ -498,7 +587,7 @@ Estimator& MiniBatchKMeans::fit(const MatrixXd& X, const VectorXd& y) {
         seed = std::random_device{}();
     }
     NumpyStream random_state(seed);
-    cluster_centers_ = initial_centers(X, random_state, init_, n_clusters_, init_size, true);
+    cluster_centers_ = initial_centers(X, random_state, init_, n_clusters_, init_size, true, n_init_, weight_pointer);
     counts_.assign(static_cast<size_t>(n_clusters_), 0.0);
     since_reassign_ = 0;
     rng_ready_ = false;
@@ -509,7 +598,25 @@ Estimator& MiniBatchKMeans::fit(const MatrixXd& X, const VectorXd& y) {
     bool have_minimum = false;
     int without_improvement = 0;
     const int n_steps = (max_iter_ * n_samples) / batch_size;
-    const auto sample_cdf = probability_cdf(n_samples);
+    std::vector<double> sample_cdf = probability_cdf(n_samples);
+    if (weight_pointer != nullptr) {
+        double total = 0.0;
+        for (double weight : weights) {
+            total += weight;
+        }
+        if (total <= 0.0) {
+            throw std::invalid_argument("sample_weight must contain a positive weight");
+        }
+        double running = 0.0;
+        for (int row = 0; row < n_samples; ++row) {
+            running += weights[static_cast<size_t>(row)] / total;
+            sample_cdf[static_cast<size_t>(row)] = running;
+        }
+        const double scale = sample_cdf.back();
+        for (double& value : sample_cdf) {
+            value /= scale;
+        }
+    }
     int completed_steps = 0;
     for (int step = 0; step < n_steps; ++step) {
         std::vector<int> batch(static_cast<size_t>(batch_size));
@@ -565,18 +672,22 @@ Estimator& MiniBatchKMeans::fit(const MatrixXd& X, const VectorXd& y) {
         }
     }
     (void)completed_steps;
-    labels_ = VectorXi::Zero(n_samples);
-    for (int row = 0; row < n_samples; ++row) {
-        double best = std::numeric_limits<double>::infinity();
-        int chosen = 0;
-        for (int cluster = 0; cluster < n_clusters_; ++cluster) {
-            const double distance = plain_squared_distance(X, row, cluster_centers_, cluster);
-            if (distance < best) {
-                best = distance;
-                chosen = cluster;
+    if (compute_labels_) {
+        labels_ = VectorXi::Zero(n_samples);
+        for (int row = 0; row < n_samples; ++row) {
+            double best = std::numeric_limits<double>::infinity();
+            int chosen = 0;
+            for (int cluster = 0; cluster < n_clusters_; ++cluster) {
+                const double distance = plain_squared_distance(X, row, cluster_centers_, cluster);
+                if (distance < best) {
+                    best = distance;
+                    chosen = cluster;
+                }
             }
+            labels_(row) = chosen;
         }
-        labels_(row) = chosen;
+    } else {
+        labels_.resize(0);
     }
     fitted_ = true;
     return *this;
@@ -601,42 +712,77 @@ Estimator& MiniBatchKMeans::partial_fit(const MatrixXd& X, const VectorXd& y) {
             throw std::invalid_argument("n_clusters must be in [1, n_samples]");
         }
         const int batch_size = std::min(batch_size_, n_samples);
-        int init_size = 3 * batch_size;
+        int init_size = init_size_ > 0 ? init_size_ : 3 * batch_size;
         if (init_size < n_clusters_) {
             init_size = 3 * n_clusters_;
         }
         init_size = std::min(init_size, n_samples);
+        std::vector<double> weights;
+        const std::vector<double>* weight_pointer = nullptr;
+        if (sample_weight_.size() != 0) {
+            if (sample_weight_.size() != n_samples) {
+                throw std::invalid_argument("sample_weight must have one value per sample");
+            }
+            weights.resize(static_cast<size_t>(n_samples));
+            for (int row = 0; row < n_samples; ++row) {
+                if (sample_weight_(row) < 0.0) {
+                    throw std::invalid_argument("sample_weight must be non-negative");
+                }
+                weights[static_cast<size_t>(row)] = sample_weight_(row);
+            }
+            if (nonconstant_weights(&weights)) {
+                weight_pointer = &weights;
+            }
+        }
         NumpyStream random_state(seed);
-        cluster_centers_ = initial_centers(X, random_state, init_, n_clusters_, init_size, false);
+        cluster_centers_ = initial_centers(X, random_state, init_, n_clusters_, init_size, false, n_init_, weight_pointer);
         counts_.assign(static_cast<size_t>(n_clusters_), 0.0);
         since_reassign_ = 0;
-        minibatch_update(cluster_centers_, counts_, since_reassign_, X, reassignment_ratio_, random_state);
+        minibatch_update(cluster_centers_, counts_, since_reassign_, X, reassignment_ratio_, random_state, weight_pointer);
         random_state.capture(rng_key_, rng_position_);
         rng_ready_ = true;
     } else {
         if (n_features != cluster_centers_.cols()) {
             throw std::invalid_argument("partial_fit received a different number of features");
         }
+        std::vector<double> weights;
+        const std::vector<double>* weight_pointer = nullptr;
+        if (sample_weight_.size() != 0) {
+            if (sample_weight_.size() != n_samples) {
+                throw std::invalid_argument("sample_weight must have one value per sample");
+            }
+            weights.resize(static_cast<size_t>(n_samples));
+            for (int row = 0; row < n_samples; ++row) {
+                weights[static_cast<size_t>(row)] = sample_weight_(row);
+            }
+            if (nonconstant_weights(&weights)) {
+                weight_pointer = &weights;
+            }
+        }
         NumpyStream random_state(seed);
         if (rng_ready_) {
             random_state.restore(rng_key_, rng_position_);
         }
-        minibatch_update(cluster_centers_, counts_, since_reassign_, X, reassignment_ratio_, random_state);
+        minibatch_update(cluster_centers_, counts_, since_reassign_, X, reassignment_ratio_, random_state, weight_pointer);
         random_state.capture(rng_key_, rng_position_);
         rng_ready_ = true;
     }
-    labels_ = VectorXi::Zero(n_samples);
-    for (int row = 0; row < n_samples; ++row) {
-        double best = std::numeric_limits<double>::infinity();
-        int chosen = 0;
-        for (int cluster = 0; cluster < n_clusters_; ++cluster) {
-            const double distance = plain_squared_distance(X, row, cluster_centers_, cluster);
-            if (distance < best) {
-                best = distance;
-                chosen = cluster;
+    if (compute_labels_) {
+        labels_ = VectorXi::Zero(n_samples);
+        for (int row = 0; row < n_samples; ++row) {
+            double best = std::numeric_limits<double>::infinity();
+            int chosen = 0;
+            for (int cluster = 0; cluster < n_clusters_; ++cluster) {
+                const double distance = plain_squared_distance(X, row, cluster_centers_, cluster);
+                if (distance < best) {
+                    best = distance;
+                    chosen = cluster;
+                }
             }
+            labels_(row) = chosen;
         }
-        labels_(row) = chosen;
+    } else {
+        labels_.resize(0);
     }
     fitted_ = true;
     return *this;
@@ -695,15 +841,32 @@ SpectralClustering::SpectralClustering(
     const std::string& affinity,
     double gamma,
     int n_neighbors,
-    int random_state
+    int random_state,
+    const std::string& eigen_solver,
+    int n_components,
+    int n_init,
+    double eigen_tol,
+    const std::string& assign_labels,
+    double degree,
+    double coef0,
+    double kernel_gamma
 ) : n_clusters_(n_clusters), affinity_(affinity), gamma_(gamma),
-    n_neighbors_(n_neighbors), random_state_(random_state), fitted_(false) {
+    n_neighbors_(n_neighbors), random_state_(random_state), eigen_solver_(eigen_solver),
+    n_components_(n_components), n_init_(n_init), eigen_tol_(eigen_tol), assign_labels_(assign_labels),
+    degree_(degree), coef0_(coef0), kernel_gamma_(kernel_gamma), fitted_(false) {
+    if (n_init_ < 1) {
+        throw std::invalid_argument("n_init must be at least 1");
+    }
+    if (assign_labels_ != "kmeans" && assign_labels_ != "discretize" && assign_labels_ != "cluster_qr") {
+        throw std::invalid_argument("assign_labels must be kmeans, discretize, or cluster_qr");
+    }
 }
 
 MatrixXd SpectralClustering::build_affinity_matrix(const MatrixXd& X) const {
     int n_samples = X.rows();
     MatrixXd affinity = MatrixXd::Zero(n_samples, n_samples);
     
+    const double used_gamma = std::isnan(kernel_gamma_) ? gamma_ : kernel_gamma_;
     if (affinity_ == "rbf") {
         for (int i = 0; i < n_samples; ++i) {
             for (int j = 0; j < n_samples; ++j) {
@@ -711,16 +874,18 @@ MatrixXd SpectralClustering::build_affinity_matrix(const MatrixXd& X) const {
                     affinity(i, j) = 1.0;
                 } else {
                     double dist_sq = (X.row(i) - X.row(j)).squaredNorm();
-                    affinity(i, j) = std::exp(-gamma_ * dist_sq);
+                    affinity(i, j) = std::exp(-used_gamma * dist_sq);
                 }
             }
         }
-    } else if (affinity_ == "nearest_neighbors") {
+    } else if (affinity_ == "nearest_neighbors" || affinity_ == "precomputed_nearest_neighbors") {
         // KNN-based affinity
         for (int i = 0; i < n_samples; ++i) {
             std::vector<std::pair<double, int>> distances;
             for (int j = 0; j < n_samples; ++j) {
-                if (i != j) {
+                if (affinity_ == "precomputed_nearest_neighbors") {
+                    distances.push_back({X(i, j), j});
+                } else if (i != j) {
                     double dist = (X.row(i) - X.row(j)).norm();
                     distances.push_back({dist, j});
                 }
@@ -733,6 +898,42 @@ MatrixXd SpectralClustering::build_affinity_matrix(const MatrixXd& X) const {
                 affinity(j, i) = 1.0;
             }
         }
+        affinity = 0.5 * (affinity + affinity.transpose());
+    } else if (affinity_ == "precomputed") {
+        if (X.rows() != X.cols()) {
+            throw std::invalid_argument("precomputed affinity must be square");
+        }
+        affinity = X;
+    } else if (affinity_ == "linear" || affinity_ == "polynomial" || affinity_ == "sigmoid" || affinity_ == "cosine" ||
+               affinity_ == "laplacian") {
+        for (int i = 0; i < n_samples; ++i) {
+            for (int j = 0; j < n_samples; ++j) {
+                if (affinity_ == "laplacian") {
+                    affinity(i, j) = std::exp(-used_gamma * (X.row(i) - X.row(j)).lpNorm<1>());
+                    continue;
+                }
+                double dot = 0.0;
+                double left_norm = 0.0;
+                double right_norm = 0.0;
+                for (int feature = 0; feature < X.cols(); ++feature) {
+                    dot += X(i, feature) * X(j, feature);
+                    left_norm += X(i, feature) * X(i, feature);
+                    right_norm += X(j, feature) * X(j, feature);
+                }
+                if (affinity_ == "linear") {
+                    affinity(i, j) = dot;
+                } else if (affinity_ == "cosine") {
+                    const double denom = std::sqrt(left_norm) * std::sqrt(right_norm);
+                    affinity(i, j) = denom == 0.0 ? 0.0 : dot / denom;
+                } else if (affinity_ == "polynomial") {
+                    affinity(i, j) = std::pow(used_gamma * dot + coef0_, degree_);
+                } else {
+                    affinity(i, j) = std::tanh(used_gamma * dot + coef0_);
+                }
+            }
+        }
+    } else {
+        throw std::invalid_argument("affinity is not supported");
     }
     
     return affinity;
@@ -773,13 +974,93 @@ void SpectralClustering::perform_clustering(const MatrixXd& X) {
         }
     }
 
-    Eigen::SelfAdjointEigenSolver<MatrixXd> solver(laplacian);
-    if (solver.info() != Eigen::Success) {
-        throw std::runtime_error("Spectral clustering failed to decompose the Laplacian");
+    const int n_embed = n_components_ < 0 ? n_clusters_ : n_components_;
+    if (n_embed < 1 || n_embed > n_samples) {
+        throw std::invalid_argument("n_components must be between 1 and the number of samples");
     }
-    MatrixXd embedding = solver.eigenvectors().leftCols(n_clusters_);
+    if (eigen_solver_ == "amg") {
+        throw std::invalid_argument("eigen_solver amg requires pyamg");
+    }
+    if (!eigen_solver_.empty() && eigen_solver_ != "arpack" && eigen_solver_ != "lobpcg") {
+        throw std::invalid_argument("eigen_solver must be arpack, lobpcg, or amg");
+    }
+    MatrixXd embedding(n_samples, n_embed);
+    const bool dense_solver = eigen_solver_.empty() || eigen_solver_ == "arpack";
+    const bool small_lobpcg = eigen_solver_ == "lobpcg" && n_samples < 5 * n_embed + 1;
+    if ((dense_solver && eigen_tol_ < 0.0) || small_lobpcg) {
+        Eigen::SelfAdjointEigenSolver<MatrixXd> solver(laplacian);
+        if (solver.info() != Eigen::Success) {
+            throw std::runtime_error("Spectral clustering failed to decompose the Laplacian");
+        }
+        embedding = solver.eigenvectors().leftCols(n_embed);
+    } else {
+        const double tolerance = eigen_tol_ < 0.0 ? 1e-6 : eigen_tol_;
+        MatrixXd basis = MatrixXd::Zero(n_samples, n_embed);
+        uint32_t state = static_cast<uint32_t>(std::max(random_state_, 0));
+        for (int column = 0; column < n_embed; ++column) {
+            for (int row = 0; row < n_samples; ++row) {
+                state = 1664525u * state + 1013904223u;
+                basis(row, column) = static_cast<double>(state >> 8) / 16777216.0 - 0.5;
+            }
+        }
+        MatrixXd shifted = laplacian;
+        for (int row = 0; row < n_samples; ++row) {
+            shifted(row, row) += 1e-5;
+        }
+        for (int iteration = 0; iteration < 40; ++iteration) {
+            MatrixXd next = MatrixXd::Zero(n_samples, n_embed);
+            for (int column = 0; column < n_embed; ++column) {
+                VectorXd solution = basis.col(column);
+                for (int sweep = 0; sweep < 8; ++sweep) {
+                    for (int row = 0; row < n_samples; ++row) {
+                        double value = solution(row);
+                        for (int column_index = 0; column_index < n_samples; ++column_index) {
+                            if (column_index != row) {
+                                value -= shifted(row, column_index) * solution(column_index);
+                            }
+                        }
+                        solution(row) = value / shifted(row, row);
+                    }
+                }
+                next.col(column) = solution;
+            }
+            for (int column = 0; column < n_embed; ++column) {
+                for (int earlier = 0; earlier < column; ++earlier) {
+                    double projection = 0.0;
+                    for (int row = 0; row < n_samples; ++row) {
+                        projection += next(row, column) * next(row, earlier);
+                    }
+                    for (int row = 0; row < n_samples; ++row) {
+                        next(row, column) -= projection * next(row, earlier);
+                    }
+                }
+                double norm = 0.0;
+                for (int row = 0; row < n_samples; ++row) {
+                    norm += next(row, column) * next(row, column);
+                }
+                norm = std::sqrt(norm);
+                if (norm > 0.0) {
+                    for (int row = 0; row < n_samples; ++row) {
+                        next(row, column) /= norm;
+                    }
+                }
+            }
+            double change = 0.0;
+            for (int row = 0; row < n_samples; ++row) {
+                for (int column = 0; column < n_embed; ++column) {
+                    const double delta = next(row, column) - basis(row, column);
+                    change += delta * delta;
+                }
+            }
+            basis = next;
+            if (change <= tolerance) {
+                break;
+            }
+        }
+        embedding = basis;
+    }
     embedding.array().colwise() /= scale.array();
-    for (int component = 0; component < n_clusters_; ++component) {
+    for (int component = 0; component < n_embed; ++component) {
         int pivot = 0;
         double peak = std::abs(embedding(0, component));
         for (int row = 1; row < n_samples; ++row) {
@@ -795,9 +1076,123 @@ void SpectralClustering::perform_clustering(const MatrixXd& X) {
     }
     embedding_ = embedding;
 
-    KMeans kmeans(n_clusters_, 300, 1e-4, "k-means++", random_state_);
-    kmeans.fit(embedding_, VectorXd());
-    labels_ = kmeans.predict_labels(embedding_);
+    if (assign_labels_ == "kmeans") {
+        const KMeansSolution solution =
+            run_kmeans(embedding_, n_clusters_, 300, 1e-4, "k-means++", random_state_, n_init_, "lloyd", VectorXd());
+        labels_ = solution.labels;
+    } else if (assign_labels_ == "cluster_qr") {
+        const int width = static_cast<int>(embedding_.cols());
+        Eigen::ColPivHouseholderQR<MatrixXd> qr(embedding_.transpose());
+        std::vector<int> pivots(static_cast<size_t>(width));
+        for (int index = 0; index < width; ++index) {
+            pivots[static_cast<size_t>(index)] = qr.colsPermutation().indices()(index);
+        }
+        MatrixXd selected(width, width);
+        for (int row = 0; row < width; ++row) {
+            selected.row(row) = embedding_.row(pivots[static_cast<size_t>(row)]);
+        }
+        Eigen::JacobiSVD<MatrixXd> svd(selected.transpose(), Eigen::ComputeThinU | Eigen::ComputeThinV);
+        MatrixXd rotated = embedding_ * (svd.matrixU() * svd.matrixV().transpose());
+        labels_ = VectorXi::Zero(n_samples);
+        for (int row = 0; row < n_samples; ++row) {
+            int best = 0;
+            double peak = std::abs(rotated(row, 0));
+            for (int column = 1; column < width; ++column) {
+                const double value = std::abs(rotated(row, column));
+                if (value > peak) {
+                    peak = value;
+                    best = column;
+                }
+            }
+            labels_(row) = best;
+        }
+    } else {
+        MatrixXd vectors = embedding_;
+        const double norm_ones = std::sqrt(static_cast<double>(n_samples));
+        for (int column = 0; column < vectors.cols(); ++column) {
+            double norm = 0.0;
+            for (int row = 0; row < n_samples; ++row) {
+                norm += vectors(row, column) * vectors(row, column);
+            }
+            norm = std::sqrt(norm);
+            if (norm > 0.0) {
+                for (int row = 0; row < n_samples; ++row) {
+                    vectors(row, column) = vectors(row, column) / norm * norm_ones;
+                }
+            }
+            if (vectors(0, column) != 0.0) {
+                const double sign = vectors(0, column) > 0.0 ? -1.0 : 1.0;
+                for (int row = 0; row < n_samples; ++row) {
+                    vectors(row, column) *= sign;
+                }
+            }
+        }
+        for (int row = 0; row < n_samples; ++row) {
+            double norm = 0.0;
+            for (int column = 0; column < vectors.cols(); ++column) {
+                norm += vectors(row, column) * vectors(row, column);
+            }
+            norm = std::sqrt(norm);
+            if (norm > 0.0) {
+                for (int column = 0; column < vectors.cols(); ++column) {
+                    vectors(row, column) /= norm;
+                }
+            }
+        }
+        std::mt19937 generator(static_cast<unsigned>(std::max(random_state_, 0)));
+        std::uniform_int_distribution<int> pick(0, n_samples - 1);
+        const int width = static_cast<int>(vectors.cols());
+        MatrixXd rotation = MatrixXd::Zero(width, width);
+        rotation.col(0) = vectors.row(pick(generator)).transpose();
+        std::vector<double> accumulated(static_cast<size_t>(n_samples), 0.0);
+        for (int column = 1; column < width; ++column) {
+            for (int row = 0; row < n_samples; ++row) {
+                double dot = 0.0;
+                for (int feature = 0; feature < width; ++feature) {
+                    dot += vectors(row, feature) * rotation(feature, column - 1);
+                }
+                accumulated[static_cast<size_t>(row)] += std::abs(dot);
+            }
+            int chosen = 0;
+            for (int row = 1; row < n_samples; ++row) {
+                if (accumulated[static_cast<size_t>(row)] < accumulated[static_cast<size_t>(chosen)]) {
+                    chosen = row;
+                }
+            }
+            rotation.col(column) = vectors.row(chosen).transpose();
+        }
+        labels_ = VectorXi::Zero(n_samples);
+        double last_objective = 0.0;
+        for (int iteration = 0; iteration < 20; ++iteration) {
+            MatrixXd discrete = vectors * rotation;
+            for (int row = 0; row < n_samples; ++row) {
+                int best = 0;
+                double peak = discrete(row, 0);
+                for (int column = 1; column < width; ++column) {
+                    if (discrete(row, column) > peak) {
+                        peak = discrete(row, column);
+                        best = column;
+                    }
+                }
+                labels_(row) = best;
+            }
+            MatrixXd aligned = MatrixXd::Zero(width, n_samples);
+            for (int row = 0; row < n_samples; ++row) {
+                aligned(labels_(row), row) = 1.0;
+            }
+            Eigen::JacobiSVD<MatrixXd> svd(aligned * vectors, Eigen::ComputeThinU | Eigen::ComputeThinV);
+            double singular_sum = 0.0;
+            for (int index = 0; index < svd.singularValues().size(); ++index) {
+                singular_sum += svd.singularValues()(index);
+            }
+            const double objective = 2.0 * (static_cast<double>(n_samples) - singular_sum);
+            rotation = svd.matrixV() * svd.matrixU().transpose();
+            if (std::abs(objective - last_objective) < std::numeric_limits<double>::epsilon() && iteration > 0) {
+                break;
+            }
+            last_objective = objective;
+        }
+    }
 }
 
 Estimator& SpectralClustering::fit(const MatrixXd& X, const VectorXd& y) {
@@ -821,6 +1216,13 @@ Params SpectralClustering::get_params() const {
     params["gamma"] = std::to_string(gamma_);
     params["n_neighbors"] = std::to_string(n_neighbors_);
     params["random_state"] = std::to_string(random_state_);
+    params["eigen_solver"] = eigen_solver_.empty() ? "None" : eigen_solver_;
+    params["n_components"] = n_components_ < 0 ? "None" : std::to_string(n_components_);
+    params["n_init"] = std::to_string(n_init_);
+    params["eigen_tol"] = eigen_tol_ < 0.0 ? "auto" : std::to_string(eigen_tol_);
+    params["assign_labels"] = assign_labels_;
+    params["degree"] = std::to_string(degree_);
+    params["coef0"] = std::to_string(coef0_);
     return params;
 }
 
@@ -830,6 +1232,26 @@ Estimator& SpectralClustering::set_params(const Params& params) {
     gamma_ = utils::get_param_double(params, "gamma", gamma_);
     n_neighbors_ = utils::get_param_int(params, "n_neighbors", n_neighbors_);
     random_state_ = utils::get_param_int(params, "random_state", random_state_);
+    if (params.count("eigen_solver")) {
+        const std::string& value = params.at("eigen_solver");
+        eigen_solver_ = value == "None" ? "" : value;
+    }
+    if (params.count("n_components")) {
+        const std::string& value = params.at("n_components");
+        n_components_ = value == "None" ? -1 : std::stoi(value);
+    }
+    n_init_ = utils::get_param_int(params, "n_init", n_init_);
+    if (params.count("eigen_tol")) {
+        const std::string& value = params.at("eigen_tol");
+        eigen_tol_ = value == "auto" ? -1.0 : std::stod(value);
+    }
+    assign_labels_ = utils::get_param_string(params, "assign_labels", assign_labels_);
+    degree_ = utils::get_param_double(params, "degree", degree_);
+    coef0_ = utils::get_param_double(params, "coef0", coef0_);
+    if (params.count("kernel_gamma")) {
+        const std::string& value = params.at("kernel_gamma");
+        kernel_gamma_ = value == "None" ? std::numeric_limits<double>::quiet_NaN() : std::stod(value);
+    }
     return *this;
 }
 
@@ -1122,8 +1544,58 @@ double around_decimals(double value, int decimals) {
     return std::nearbyint(value * scale) / scale;
 }
 
-double row_distance(const ingenuityml::MatrixXd& X, int left, int right) {
-    return (X.row(left) - X.row(right)).norm();
+double row_distance(const ingenuityml::MatrixXd& X, int left, int right, const std::string& metric, double p,
+                    const ingenuityml::VectorXd& weights) {
+    if (left == right) {
+        return 0.0;
+    }
+    const int features = static_cast<int>(X.cols());
+    const bool weighted = weights.size() != 0;
+    std::string effective = metric == "l2" ? "euclidean" : metric;
+    if (effective == "minkowski" && !weighted) {
+        if (p == 1.0) {
+            effective = "manhattan";
+        } else if (p == 2.0) {
+            effective = "euclidean";
+        } else if (std::isinf(p)) {
+            effective = "chebyshev";
+        }
+    }
+    if (effective == "euclidean" && !weighted) {
+        return (X.row(left) - X.row(right)).norm();
+    }
+    if (effective == "manhattan" && !weighted) {
+        return (X.row(left) - X.row(right)).cwiseAbs().sum();
+    }
+    if (effective == "chebyshev" && !weighted) {
+        return (X.row(left) - X.row(right)).cwiseAbs().maxCoeff();
+    }
+    if (effective != "minkowski" && effective != "euclidean" && effective != "manhattan" && effective != "chebyshev") {
+        throw std::invalid_argument("Unsupported metric: " + metric);
+    }
+    if (!(p > 0.0) && !std::isinf(p)) {
+        throw std::invalid_argument("p must be positive");
+    }
+    if (std::isinf(p)) {
+        double distance = 0.0;
+        for (int feature = 0; feature < features; ++feature) {
+            double term = std::abs(X(left, feature) - X(right, feature));
+            if (weighted) {
+                term *= weights(feature);
+            }
+            distance = std::max(distance, term);
+        }
+        return distance;
+    }
+    double distance = 0.0;
+    for (int feature = 0; feature < features; ++feature) {
+        double term = std::pow(std::abs(X(left, feature) - X(right, feature)), p);
+        if (weighted) {
+            term *= weights(feature);
+        }
+        distance += term;
+    }
+    return std::pow(distance, 1.0 / p);
 }
 
 int resolved_count(double requested, int n_samples) {
@@ -1285,15 +1757,31 @@ std::vector<std::pair<int, int>> xi_clusters(const std::vector<double>& ordered_
 
 // OPTICS implementation
 OPTICS::OPTICS(int min_samples, double max_eps, const std::string& metric, double eps, const std::string& cluster_method,
-               double xi, bool predecessor_correction, int min_cluster_size)
+               double xi, bool predecessor_correction, int min_cluster_size, double p, const VectorXd& feature_weights,
+               const std::string& algorithm, int leaf_size)
     : min_samples_(min_samples), max_eps_(max_eps), metric_(metric), eps_(eps), cluster_method_(cluster_method), xi_(xi),
-      predecessor_correction_(predecessor_correction), min_cluster_size_(min_cluster_size), fitted_(false) {}
+      predecessor_correction_(predecessor_correction), min_cluster_size_(min_cluster_size), p_(p),
+      feature_weights_(feature_weights), algorithm_(algorithm), leaf_size_(leaf_size), fitted_(false) {
+    if (algorithm_ != "auto" && algorithm_ != "brute" && algorithm_ != "kd_tree" && algorithm_ != "ball_tree") {
+        throw std::invalid_argument("algorithm must be 'auto', 'brute', 'kd_tree', or 'ball_tree'");
+    }
+    if (leaf_size_ < 1) {
+        throw std::invalid_argument("leaf_size must be positive");
+    }
+    if (feature_weights_.size() != 0 && algorithm_ != "brute") {
+        throw std::invalid_argument("metric_params w is only valid for algorithm='brute'");
+    }
+}
 
 Estimator& OPTICS::fit(const MatrixXd& X, const VectorXd& y) {
     (void)y;
     validation::check_X(X);
-    if (metric_ != "euclidean" && metric_ != "minkowski" && metric_ != "l2") {
-        throw std::invalid_argument("OPTICS currently supports euclidean distance");
+    if (metric_ != "euclidean" && metric_ != "minkowski" && metric_ != "l2" && metric_ != "manhattan" &&
+        metric_ != "chebyshev") {
+        throw std::invalid_argument("Unsupported metric: " + metric_);
+    }
+    if (feature_weights_.size() != 0 && feature_weights_.size() != X.cols()) {
+        throw std::invalid_argument("metric_params w must have one weight per feature");
     }
     const int n_samples = static_cast<int>(X.rows());
     const int min_samples = resolved_count(min_samples_, n_samples);
@@ -1310,7 +1798,7 @@ Estimator& OPTICS::fit(const MatrixXd& X, const VectorXd& y) {
     std::vector<double> distances(static_cast<size_t>(n_samples));
     for (int row = 0; row < n_samples; ++row) {
         for (int other = 0; other < n_samples; ++other) {
-            distances[static_cast<size_t>(other)] = row_distance(X, row, other);
+            distances[static_cast<size_t>(other)] = row_distance(X, row, other, metric_, p_, feature_weights_);
         }
         std::nth_element(distances.begin(), distances.begin() + (min_samples - 1), distances.end());
         double core = distances[static_cast<size_t>(min_samples - 1)];
@@ -1341,7 +1829,7 @@ Estimator& OPTICS::fit(const MatrixXd& X, const VectorXd& y) {
             if (processed[static_cast<size_t>(neighbor)]) {
                 continue;
             }
-            const double distance = row_distance(X, point, neighbor);
+            const double distance = row_distance(X, point, neighbor, metric_, p_, feature_weights_);
             if (distance > max_eps_) {
                 continue;
             }
@@ -1470,7 +1958,10 @@ Params OPTICS::get_params() const {
         {"min_samples", std::to_string(min_samples_)},
         {"max_eps", std::to_string(max_eps_)},
         {"metric", metric_},
-        {"eps", std::to_string(eps_)}
+        {"eps", std::to_string(eps_)},
+        {"p", std::to_string(p_)},
+        {"algorithm", algorithm_},
+        {"leaf_size", std::to_string(leaf_size_)}
     };
 }
 
@@ -1957,30 +2448,36 @@ VectorXi nearest_subclusters(const MatrixXd& samples, const MatrixXd& centers) {
 
 }  // namespace
 
-// Birch implementation
-Birch::Birch(int n_clusters, double threshold, int branching_factor)
-    : n_clusters_(n_clusters), threshold_(threshold), branching_factor_(branching_factor), fitted_(false) {}
+struct BirchTreeHandle {
+    BirchTree tree;
+    BirchTreeHandle(double threshold, int branching_factor, int n_features)
+        : tree{threshold, branching_factor, n_features, {}, {}, nullptr, nullptr} {}
+};
 
-Estimator& Birch::fit(const MatrixXd& X, const VectorXd& y) {
-    (void)y;
-    validation::check_X(X);
-    if (!(threshold_ > 0.0)) {
-        throw std::invalid_argument("threshold must be positive");
+// Birch implementation
+Birch::Birch(int n_clusters, double threshold, int branching_factor, bool compute_labels)
+    : n_clusters_(n_clusters), threshold_(threshold), branching_factor_(branching_factor),
+      compute_labels_(compute_labels), fitted_(false), labels_ready_(false), n_features_(0) {}
+
+Birch::~Birch() = default;
+
+void Birch::start_tree(int n_features) {
+    tree_ = std::make_unique<BirchTreeHandle>(threshold_, branching_factor_, n_features);
+    tree_->tree.root = tree_->tree.make_node(true);
+    tree_->tree.dummy = tree_->tree.make_node(true);
+    tree_->tree.dummy->next_leaf = tree_->tree.root;
+    tree_->tree.root->previous_leaf = tree_->tree.dummy;
+    n_features_ = n_features;
+}
+
+void Birch::insert_points(const MatrixXd& X) {
+    if (!tree_) {
+        start_tree(static_cast<int>(X.cols()));
+    } else if (X.cols() != n_features_) {
+        throw std::invalid_argument("X must have the same number of features as the fitted data");
     }
-    if (branching_factor_ < 2) {
-        throw std::invalid_argument("branching_factor must be at least 2");
-    }
-    if (n_clusters_ == 0) {
-        throw std::invalid_argument("n_clusters must be positive or omitted");
-    }
-    const int n_samples = static_cast<int>(X.rows());
-    const int n_features = static_cast<int>(X.cols());
-    BirchTree tree{threshold_, branching_factor_, n_features, {}, {}, nullptr, nullptr};
-    tree.root = tree.make_node(true);
-    tree.dummy = tree.make_node(true);
-    tree.dummy->next_leaf = tree.root;
-    tree.root->previous_leaf = tree.dummy;
-    for (int row = 0; row < n_samples; ++row) {
+    BirchTree& tree = tree_->tree;
+    for (int row = 0; row < X.rows(); ++row) {
         const VectorXd point = X.row(row).transpose();
         BirchSubcluster* incoming = tree.make_point(point);
         if (tree.insert(tree.root, incoming)) {
@@ -1994,21 +2491,73 @@ Estimator& Birch::fit(const MatrixXd& X, const VectorXd& y) {
     for (BirchNode* leaf = tree.dummy->next_leaf; leaf != nullptr; leaf = leaf->next_leaf) {
         centers.insert(centers.end(), leaf->centroids.begin(), leaf->centroids.end());
     }
-    subcluster_centers_ = MatrixXd(static_cast<int>(centers.size()), n_features);
+    subcluster_centers_ = MatrixXd(static_cast<int>(centers.size()), n_features_);
     for (int row = 0; row < static_cast<int>(centers.size()); ++row) {
         subcluster_centers_.row(row) = centers[static_cast<size_t>(row)].transpose();
+    }
+}
+
+void Birch::global_clustering(const MatrixXd* samples) {
+    if (subcluster_centers_.rows() == 0) {
+        throw std::runtime_error("Birch has no subclusters");
     }
     if (n_clusters_ < 0 || subcluster_centers_.rows() < n_clusters_) {
         subcluster_labels_ = VectorXi::LinSpaced(subcluster_centers_.rows(), 0, subcluster_centers_.rows() - 1);
     } else {
         subcluster_labels_ = ward_labels(subcluster_centers_, n_clusters_);
     }
-    const VectorXi nearest = nearest_subclusters(X, subcluster_centers_);
-    labels_ = VectorXi(n_samples);
-    for (int row = 0; row < n_samples; ++row) {
-        labels_(row) = subcluster_labels_(nearest(row));
+    labels_ready_ = compute_labels_ && samples != nullptr;
+    if (labels_ready_) {
+        const VectorXi nearest = nearest_subclusters(*samples, subcluster_centers_);
+        labels_ = VectorXi(samples->rows());
+        for (int row = 0; row < samples->rows(); ++row) {
+            labels_(row) = subcluster_labels_(nearest(row));
+        }
     }
     fitted_ = true;
+}
+
+Estimator& Birch::fit(const MatrixXd& X, const VectorXd& y) {
+    (void)y;
+    validation::check_X(X);
+    if (!(threshold_ > 0.0)) {
+        throw std::invalid_argument("threshold must be positive");
+    }
+    if (branching_factor_ < 2) {
+        throw std::invalid_argument("branching_factor must be at least 2");
+    }
+    if (n_clusters_ == 0) {
+        throw std::invalid_argument("n_clusters must be positive or omitted");
+    }
+    tree_.reset();
+    labels_ready_ = false;
+    insert_points(X);
+    global_clustering(&X);
+    return *this;
+}
+
+Estimator& Birch::partial_fit(const MatrixXd& X, const VectorXd& y) {
+    (void)y;
+    validation::check_X(X);
+    if (!(threshold_ > 0.0)) {
+        throw std::invalid_argument("threshold must be positive");
+    }
+    if (branching_factor_ < 2) {
+        throw std::invalid_argument("branching_factor must be at least 2");
+    }
+    if (n_clusters_ == 0) {
+        throw std::invalid_argument("n_clusters must be positive or omitted");
+    }
+    insert_points(X);
+    global_clustering(&X);
+    return *this;
+}
+
+Estimator& Birch::partial_fit() {
+    if (!fitted_ || !tree_) {
+        throw std::runtime_error("Birch must be fitted before partial_fit");
+    }
+    global_clustering(nullptr);
     return *this;
 }
 
@@ -2033,11 +2582,41 @@ VectorXi Birch::predict(const MatrixXd& X) const {
     return predictions;
 }
 
+MatrixXd Birch::transform(const MatrixXd& X) const {
+    if (!fitted_) {
+        throw std::runtime_error("Birch must be fitted before transform");
+    }
+    validation::check_X(X);
+    if (X.cols() != subcluster_centers_.cols()) {
+        throw std::invalid_argument("X must have the same number of features as the fitted data");
+    }
+    const int rows = static_cast<int>(X.rows());
+    const int centers = static_cast<int>(subcluster_centers_.rows());
+    VectorXd sample_norm = X.rowwise().squaredNorm();
+    VectorXd center_norm = subcluster_centers_.rowwise().squaredNorm();
+    MatrixXd distances = -2.0 * (X * subcluster_centers_.transpose());
+    distances.colwise() += sample_norm;
+    distances.rowwise() += center_norm.transpose();
+    for (int row = 0; row < rows; ++row) {
+        for (int center = 0; center < centers; ++center) {
+            const double squared = distances(row, center);
+            distances(row, center) = std::sqrt(std::max(0.0, squared));
+        }
+    }
+    return distances;
+}
+
+MatrixXd Birch::fit_transform(const MatrixXd& X) {
+    fit(X, VectorXd());
+    return transform(X);
+}
+
 Params Birch::get_params() const {
     return {
         {"n_clusters", std::to_string(n_clusters_)},
         {"threshold", std::to_string(threshold_)},
-        {"branching_factor", std::to_string(branching_factor_)}
+        {"branching_factor", std::to_string(branching_factor_)},
+        {"compute_labels", compute_labels_ ? "true" : "false"}
     };
 }
 
@@ -2048,157 +2627,6 @@ Estimator& Birch::set_params(const Params& params) {
     return *this;
 }
 
-// BisectingKMeans implementation
-
-static double cluster_sse(const MatrixXd& X, const std::vector<int>& indices) {
-    if (indices.empty()) return 0.0;
-    VectorXd centroid = VectorXd::Zero(X.cols());
-    for (int idx : indices) {
-        centroid += X.row(idx).transpose();
-    }
-    centroid /= static_cast<double>(indices.size());
-
-    double sse = 0.0;
-    for (int idx : indices) {
-        VectorXd diff = X.row(idx).transpose() - centroid;
-        sse += diff.squaredNorm();
-    }
-    return sse;
-}
-
-Estimator& BisectingKMeans::fit(const MatrixXd& X, const VectorXd& y) {
-    (void)y;
-    validation::check_X(X);
-    if (n_clusters_ <= 0 || n_clusters_ > X.rows()) {
-        throw std::invalid_argument("n_clusters must be in (0, n_samples]");
-    }
-
-    std::vector<std::vector<int>> clusters;
-    clusters.resize(1);
-    clusters[0].resize(X.rows());
-    std::iota(clusters[0].begin(), clusters[0].end(), 0);
-
-    labels_ = VectorXi::Zero(X.rows());
-
-    std::mt19937 rng(random_state_ >= 0 ? random_state_ : std::random_device{}());
-
-    while (static_cast<int>(clusters.size()) < n_clusters_) {
-        int split_idx = -1;
-        double best_sse = -1.0;
-        for (int i = 0; i < static_cast<int>(clusters.size()); ++i) {
-            if (clusters[i].size() < 2) {
-                continue;
-            }
-            double sse = cluster_sse(X, clusters[i]);
-            if (sse > best_sse) {
-                best_sse = sse;
-                split_idx = i;
-            }
-        }
-
-        if (split_idx < 0) {
-            break;
-        }
-
-        const auto& indices = clusters[split_idx];
-        MatrixXd X_sub(indices.size(), X.cols());
-        for (size_t i = 0; i < indices.size(); ++i) {
-            X_sub.row(i) = X.row(indices[i]);
-        }
-
-        int split_seed = static_cast<int>(rng());
-        KMeans kmeans(2, max_iter_, tol_, init_, split_seed);
-        kmeans.fit(X_sub, VectorXd());
-        VectorXi sub_labels = kmeans.predict_labels(X_sub);
-
-        std::vector<int> left;
-        std::vector<int> right;
-        for (size_t i = 0; i < indices.size(); ++i) {
-            if (sub_labels(static_cast<int>(i)) == 0) {
-                left.push_back(indices[i]);
-            } else {
-                right.push_back(indices[i]);
-            }
-        }
-
-        if (left.empty() || right.empty()) {
-            break;
-        }
-
-        clusters[split_idx] = left;
-        clusters.push_back(right);
-        int new_id = static_cast<int>(clusters.size()) - 1;
-
-        for (int idx : left) {
-            labels_(idx) = split_idx;
-        }
-        for (int idx : right) {
-            labels_(idx) = new_id;
-        }
-    }
-
-    cluster_centers_ = MatrixXd::Zero(clusters.size(), X.cols());
-    for (int c = 0; c < static_cast<int>(clusters.size()); ++c) {
-        if (clusters[c].empty()) continue;
-        VectorXd centroid = VectorXd::Zero(X.cols());
-        for (int idx : clusters[c]) {
-            centroid += X.row(idx).transpose();
-        }
-        centroid /= static_cast<double>(clusters[c].size());
-        cluster_centers_.row(c) = centroid.transpose();
-    }
-
-    fitted_ = true;
-    return *this;
-}
-
-VectorXi BisectingKMeans::fit_predict(const MatrixXd& X) {
-    fit(X, VectorXd());
-    return labels_;
-}
-
-VectorXi BisectingKMeans::predict(const MatrixXd& X) const {
-    if (!fitted_) {
-        throw std::runtime_error("BisectingKMeans must be fitted before predict");
-    }
-    if (X.cols() != cluster_centers_.cols()) {
-        throw std::runtime_error("X must have the same number of features as training data");
-    }
-
-    VectorXi predictions = VectorXi::Zero(X.rows());
-    for (int i = 0; i < X.rows(); ++i) {
-        double min_dist = (X.row(i) - cluster_centers_.row(0)).squaredNorm();
-        int best_cluster = 0;
-        for (int k = 1; k < cluster_centers_.rows(); ++k) {
-            double dist = (X.row(i) - cluster_centers_.row(k)).squaredNorm();
-            if (dist < min_dist) {
-                min_dist = dist;
-                best_cluster = k;
-            }
-        }
-        predictions(i) = best_cluster;
-    }
-    return predictions;
-}
-
-Params BisectingKMeans::get_params() const {
-    Params params;
-    params["n_clusters"] = std::to_string(n_clusters_);
-    params["max_iter"] = std::to_string(max_iter_);
-    params["tol"] = std::to_string(tol_);
-    params["init"] = init_;
-    params["random_state"] = std::to_string(random_state_);
-    return params;
-}
-
-Estimator& BisectingKMeans::set_params(const Params& params) {
-    n_clusters_ = utils::get_param_int(params, "n_clusters", n_clusters_);
-    max_iter_ = utils::get_param_int(params, "max_iter", max_iter_);
-    tol_ = utils::get_param_double(params, "tol", tol_);
-    init_ = utils::get_param_string(params, "init", init_);
-    random_state_ = utils::get_param_int(params, "random_state", random_state_);
-    return *this;
-}
 
 // AffinityPropagation implementation
 
@@ -2207,12 +2635,20 @@ Estimator& AffinityPropagation::fit(const MatrixXd& X, const VectorXd& y) {
     validation::check_X(X);
 
     int n_samples = X.rows();
-    MatrixXd S = MatrixXd::Zero(n_samples, n_samples);
-    for (int i = 0; i < n_samples; ++i) {
-        for (int k = 0; k < n_samples; ++k) {
-            double dist_sq = (X.row(i) - X.row(k)).squaredNorm();
-            S(i, k) = -dist_sq;
+    MatrixXd S(n_samples, n_samples);
+    if (affinity_ == "precomputed") {
+        if (X.rows() != X.cols()) {
+            throw std::invalid_argument("A precomputed affinity must be square");
         }
+        S = X;
+    } else if (affinity_ == "euclidean") {
+        for (int i = 0; i < n_samples; ++i) {
+            for (int k = 0; k < n_samples; ++k) {
+                S(i, k) = -(X.row(i) - X.row(k)).squaredNorm();
+            }
+        }
+    } else {
+        throw std::invalid_argument("affinity must be 'euclidean' or 'precomputed'");
     }
 
     double preference = preference_;
@@ -2411,16 +2847,24 @@ Estimator& AffinityPropagation::set_params(const Params& params) {
 Estimator& FeatureAgglomeration::fit(const MatrixXd& X, const VectorXd& y) {
     (void)y;
     validation::check_X(X);
-    if (n_clusters_ <= 0 || n_clusters_ > X.cols()) {
+    if (pooling_func_ != "mean" && pooling_func_ != "median" && pooling_func_ != "max" && pooling_func_ != "min") {
+        throw std::invalid_argument("pooling_func must be mean, median, max, or min");
+    }
+    const bool use_threshold = !std::isnan(distance_threshold_);
+    if (!use_threshold && (n_clusters_ <= 0 || n_clusters_ > X.cols())) {
         throw std::invalid_argument("n_clusters must be in (0, n_features]");
     }
 
     n_features_ = X.cols();
     MatrixXd X_t = X.transpose();
-    AgglomerativeClustering agg(n_clusters_, linkage_, affinity_);
+    AgglomerativeClustering agg(use_threshold ? 0 : n_clusters_, linkage_, affinity_, metric_, connectivity_,
+                                compute_full_tree_, distance_threshold_, compute_distances_);
     agg.fit(X_t, VectorXd());
     feature_labels_ = agg.labels();
-
+    n_clusters_out_ = agg.n_clusters_found();
+    if (compute_distances_ || use_threshold) {
+        distances_ = agg.distances();
+    }
     fitted_ = true;
     return *this;
 }
@@ -2433,18 +2877,47 @@ MatrixXd FeatureAgglomeration::transform(const MatrixXd& X) const {
         throw std::invalid_argument("X must have the same number of features as training data");
     }
 
-    MatrixXd reduced = MatrixXd::Zero(X.rows(), n_clusters_);
-    std::vector<int> counts(n_clusters_, 0);
-
-    for (int j = 0; j < n_features_; ++j) {
-        int cluster = feature_labels_(j);
-        reduced.col(cluster) += X.col(j);
-        counts[cluster]++;
-    }
-
-    for (int k = 0; k < n_clusters_; ++k) {
-        if (counts[k] > 0) {
-            reduced.col(k) /= static_cast<double>(counts[k]);
+    const int clusters = n_clusters_out_ > 0 ? n_clusters_out_ : n_clusters_;
+    MatrixXd reduced = MatrixXd::Zero(X.rows(), clusters);
+    if (pooling_func_ == "mean") {
+        std::vector<int> counts(static_cast<size_t>(clusters), 0);
+        for (int feature = 0; feature < n_features_; ++feature) {
+            const int cluster = feature_labels_(feature);
+            reduced.col(cluster) += X.col(feature);
+            counts[static_cast<size_t>(cluster)]++;
+        }
+        for (int cluster = 0; cluster < clusters; ++cluster) {
+            if (counts[static_cast<size_t>(cluster)] > 0) {
+                reduced.col(cluster) /= static_cast<double>(counts[static_cast<size_t>(cluster)]);
+            }
+        }
+    } else {
+        for (int cluster = 0; cluster < clusters; ++cluster) {
+            std::vector<int> members;
+            for (int feature = 0; feature < n_features_; ++feature) {
+                if (feature_labels_(feature) == cluster) {
+                    members.push_back(feature);
+                }
+            }
+            for (int row = 0; row < X.rows(); ++row) {
+                std::vector<double> values;
+                values.reserve(members.size());
+                for (int feature : members) {
+                    values.push_back(X(row, feature));
+                }
+                if (values.empty()) {
+                    continue;
+                }
+                if (pooling_func_ == "median") {
+                    std::sort(values.begin(), values.end());
+                    const size_t mid = values.size() / 2;
+                    reduced(row, cluster) = values.size() % 2 == 0 ? 0.5 * (values[mid - 1] + values[mid]) : values[mid];
+                } else if (pooling_func_ == "max") {
+                    reduced(row, cluster) = *std::max_element(values.begin(), values.end());
+                } else {
+                    reduced(row, cluster) = *std::min_element(values.begin(), values.end());
+                }
+            }
         }
     }
 
@@ -2455,7 +2928,8 @@ MatrixXd FeatureAgglomeration::inverse_transform(const MatrixXd& X) const {
     if (!fitted_) {
         throw std::runtime_error("FeatureAgglomeration must be fitted before inverse_transform");
     }
-    if (X.cols() != n_clusters_) {
+    const int clusters = n_clusters_out_ > 0 ? n_clusters_out_ : n_clusters_;
+    if (X.cols() != clusters) {
         throw std::invalid_argument("X must have the same number of clusters as the model");
     }
 
@@ -2489,30 +2963,250 @@ Estimator& FeatureAgglomeration::set_params(const Params& params) {
 
 // SpectralBiclustering implementation
 
+namespace {
+
+MatrixXd make_nonnegative(const MatrixXd& input, double floor_value) {
+    double minimum = input(0, 0);
+    for (int row = 0; row < input.rows(); ++row) {
+        for (int column = 0; column < input.cols(); ++column) {
+            minimum = std::min(minimum, input(row, column));
+        }
+    }
+    if (minimum >= floor_value) {
+        return input;
+    }
+    MatrixXd shifted = input;
+    for (int row = 0; row < shifted.rows(); ++row) {
+        for (int column = 0; column < shifted.cols(); ++column) {
+            shifted(row, column) += floor_value - minimum;
+        }
+    }
+    return shifted;
+}
+
+struct ScaledMatrix {
+    MatrixXd values;
+    VectorXd row_diag;
+    VectorXd column_diag;
+};
+
+ScaledMatrix scale_normalize(const MatrixXd& input) {
+    const MatrixXd values = make_nonnegative(input, 0.0);
+    ScaledMatrix scaled;
+    scaled.row_diag = VectorXd::Zero(values.rows());
+    scaled.column_diag = VectorXd::Zero(values.cols());
+    for (int row = 0; row < values.rows(); ++row) {
+        double sum = 0.0;
+        for (int column = 0; column < values.cols(); ++column) {
+            sum += values(row, column);
+        }
+        scaled.row_diag(row) = sum > 0.0 ? 1.0 / std::sqrt(sum) : 0.0;
+    }
+    for (int column = 0; column < values.cols(); ++column) {
+        double sum = 0.0;
+        for (int row = 0; row < values.rows(); ++row) {
+            sum += values(row, column);
+        }
+        scaled.column_diag(column) = sum > 0.0 ? 1.0 / std::sqrt(sum) : 0.0;
+    }
+    scaled.values = MatrixXd::Zero(values.rows(), values.cols());
+    for (int row = 0; row < values.rows(); ++row) {
+        for (int column = 0; column < values.cols(); ++column) {
+            scaled.values(row, column) = scaled.row_diag(row) * values(row, column) * scaled.column_diag(column);
+        }
+    }
+    return scaled;
+}
+
+MatrixXd bistochastic_normalize(const MatrixXd& input) {
+    MatrixXd current = make_nonnegative(input, 0.0);
+    for (int iteration = 0; iteration < 1000; ++iteration) {
+        const MatrixXd next = scale_normalize(current).values;
+        double dist = 0.0;
+        for (int row = 0; row < current.rows(); ++row) {
+            for (int column = 0; column < current.cols(); ++column) {
+                const double delta = current(row, column) - next(row, column);
+                dist += delta * delta;
+            }
+        }
+        current = next;
+        if (std::sqrt(dist) < 1e-5) {
+            break;
+        }
+    }
+    return current;
+}
+
+MatrixXd log_normalize(const MatrixXd& input) {
+    const MatrixXd values = make_nonnegative(input, 1.0);
+    MatrixXd logged(values.rows(), values.cols());
+    double total = 0.0;
+    VectorXd row_sum = VectorXd::Zero(values.rows());
+    VectorXd column_sum = VectorXd::Zero(values.cols());
+    for (int row = 0; row < values.rows(); ++row) {
+        for (int column = 0; column < values.cols(); ++column) {
+            logged(row, column) = std::log(values(row, column));
+            row_sum(row) += logged(row, column);
+            column_sum(column) += logged(row, column);
+            total += logged(row, column);
+        }
+    }
+    const double grand = total / static_cast<double>(values.rows() * values.cols());
+    for (int row = 0; row < values.rows(); ++row) {
+        const double row_mean = row_sum(row) / static_cast<double>(values.cols());
+        for (int column = 0; column < values.cols(); ++column) {
+            const double column_mean = column_sum(column) / static_cast<double>(values.rows());
+            logged(row, column) = logged(row, column) - row_mean - column_mean + grand;
+        }
+    }
+    return logged;
+}
+
+struct SingularPair {
+    MatrixXd left;
+    MatrixXd right;
+};
+
+SingularPair spectral_svd(const MatrixXd& input, int components, const std::string& method, int n_svd_vecs,
+                          int random_state) {
+    const int rank_limit = std::min(static_cast<int>(input.rows()), static_cast<int>(input.cols()));
+    components = std::min(std::max(components, 1), rank_limit);
+    uint32_t seed = static_cast<uint32_t>(std::max(random_state, 0));
+    lapack_detail::NumpyStream stream(seed);
+    SingularPair pair;
+    if (method == "randomized" || (method == "arpack" && n_svd_vecs > 0 && n_svd_vecs < rank_limit)) {
+        int oversamples = n_svd_vecs > 0 ? n_svd_vecs : 10;
+        if (method == "arpack") {
+            oversamples = std::max(1, n_svd_vecs - components);
+        }
+        const int iterations = components < 0.1 * static_cast<double>(rank_limit) ? 7 : 4;
+        const lapack_detail::RandomizedParts parts =
+            lapack_detail::randomized_svd(input, components, iterations, oversamples, "auto", stream);
+        pair.left = parts.left;
+        pair.right = parts.vt.transpose();
+        if (method == "arpack") {
+            MatrixXd left = pair.left;
+            MatrixXd right = pair.right;
+            for (int column = 0; column < left.cols(); ++column) {
+                pair.left.col(column) = left.col(left.cols() - 1 - column);
+                pair.right.col(column) = right.col(right.cols() - 1 - column);
+            }
+        }
+    } else if (method == "arpack") {
+        Eigen::JacobiSVD<MatrixXd> svd(input, Eigen::ComputeThinU | Eigen::ComputeThinV);
+        const int kept = std::min(components, static_cast<int>(svd.singularValues().size()));
+        MatrixXd left = svd.matrixU().leftCols(kept);
+        MatrixXd right = svd.matrixV().leftCols(kept);
+        pair.left = left;
+        pair.right = right;
+        for (int column = 0; column < kept; ++column) {
+            pair.left.col(column) = left.col(kept - 1 - column);
+            pair.right.col(column) = right.col(kept - 1 - column);
+        }
+    } else {
+        throw std::invalid_argument("svd_method must be randomized or arpack");
+    }
+    return pair;
+}
+
+SingularPair discard_leading(SingularPair pair, int n_discard) {
+    if (n_discard <= 0) {
+        return pair;
+    }
+    if (n_discard >= pair.left.cols()) {
+        throw std::invalid_argument("SVD requested more components than the matrix rank");
+    }
+    pair.left = pair.left.rightCols(pair.left.cols() - n_discard);
+    pair.right = pair.right.rightCols(pair.right.cols() - n_discard);
+    return pair;
+}
+
+VectorXi cluster_embedding(const MatrixXd& data, int n_clusters, bool mini_batch, const std::string& init, int n_init,
+                           int random_state) {
+    if (mini_batch) {
+        MiniBatchKMeans model(n_clusters, 100, 0.0, 1024, random_state, 10, 0.01, init, true, -1, n_init);
+        model.fit(data, VectorXd());
+        return model.labels();
+    }
+    return run_kmeans(data, n_clusters, 300, 1e-4, init, random_state, n_init, "lloyd", VectorXd()).labels;
+}
+
+MatrixXd best_piecewise(const MatrixXd& vectors, int n_best, int n_clusters, bool mini_batch, const std::string& init,
+                        int n_init, int random_state) {
+    std::vector<double> residual(static_cast<size_t>(vectors.rows()));
+    for (int row = 0; row < vectors.rows(); ++row) {
+        MatrixXd column(vectors.cols(), 1);
+        for (int index = 0; index < vectors.cols(); ++index) {
+            column(index, 0) = vectors(row, index);
+        }
+        const VectorXi labels = cluster_embedding(column, n_clusters, mini_batch, init, n_init, random_state);
+        std::vector<double> sum(static_cast<size_t>(n_clusters), 0.0);
+        std::vector<int> count(static_cast<size_t>(n_clusters), 0);
+        for (int index = 0; index < labels.size(); ++index) {
+            sum[static_cast<size_t>(labels(index))] += column(index, 0);
+            count[static_cast<size_t>(labels(index))]++;
+        }
+        double error = 0.0;
+        for (int index = 0; index < labels.size(); ++index) {
+            const double center = count[static_cast<size_t>(labels(index))] == 0
+                                      ? 0.0
+                                      : sum[static_cast<size_t>(labels(index))] /
+                                            static_cast<double>(count[static_cast<size_t>(labels(index))]);
+            const double delta = column(index, 0) - center;
+            error += delta * delta;
+        }
+        residual[static_cast<size_t>(row)] = std::sqrt(error);
+    }
+    std::vector<int> order(static_cast<size_t>(vectors.rows()));
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int left, int right) {
+        return residual[static_cast<size_t>(left)] < residual[static_cast<size_t>(right)];
+    });
+    const int kept = std::min(n_best, static_cast<int>(order.size()));
+    MatrixXd chosen(kept, vectors.cols());
+    for (int row = 0; row < kept; ++row) {
+        chosen.row(row) = vectors.row(order[static_cast<size_t>(row)]);
+    }
+    return chosen;
+}
+
+}  // namespace
+
 Estimator& SpectralBiclustering::fit(const MatrixXd& X, const VectorXd& y) {
     (void)y;
     validation::check_X(X);
-    if (n_clusters_ <= 0 || n_clusters_ > X.rows() || n_clusters_ > X.cols()) {
-        throw std::invalid_argument("n_clusters must be in (0, min(n_samples, n_features)]");
+    if (method_ != "bistochastic" && method_ != "scale" && method_ != "log") {
+        throw std::invalid_argument("method must be bistochastic, scale, or log");
     }
-
-    decomposition::PCA pca_rows(n_clusters_);
-    pca_rows.fit(X, VectorXd());
-    MatrixXd row_embed = pca_rows.transform(X);
-
-    KMeans row_kmeans(n_clusters_, 100, 1e-4, "k-means++", random_state_);
-    row_kmeans.fit(row_embed, VectorXd());
-    row_labels_ = row_kmeans.predict_labels(row_embed);
-
-    MatrixXd X_t = X.transpose();
-    decomposition::PCA pca_cols(n_clusters_);
-    pca_cols.fit(X_t, VectorXd());
-    MatrixXd col_embed = pca_cols.transform(X_t);
-
-    KMeans col_kmeans(n_clusters_, 100, 1e-4, "k-means++", random_state_);
-    col_kmeans.fit(col_embed, VectorXd());
-    column_labels_ = col_kmeans.predict_labels(col_embed);
-
+    if (n_best_ > n_components_) {
+        throw std::invalid_argument("n_best must be less than or equal to n_components");
+    }
+    const int row_clusters = n_row_clusters_ > 0 ? n_row_clusters_ : n_clusters_;
+    const int column_clusters = n_column_clusters_ > 0 ? n_column_clusters_ : n_clusters_;
+    if (row_clusters < 1 || column_clusters < 1 || row_clusters > X.rows() || column_clusters > X.cols()) {
+        throw std::invalid_argument("n_clusters must be in [1, n_samples] and [1, n_features]");
+    }
+    MatrixXd normalized;
+    int n_sv = n_components_;
+    int n_discard = 1;
+    if (method_ == "bistochastic") {
+        normalized = bistochastic_normalize(X);
+        n_sv += 1;
+    } else if (method_ == "scale") {
+        normalized = scale_normalize(X).values;
+        n_sv += 1;
+    } else {
+        normalized = log_normalize(X);
+        n_discard = 0;
+    }
+    SingularPair vectors = discard_leading(spectral_svd(normalized, n_sv, svd_method_, n_svd_vecs_, random_state_), n_discard);
+    const MatrixXd best_rows = best_piecewise(vectors.left.transpose(), n_best_, row_clusters, mini_batch_, init_,
+                                              n_init_, random_state_);
+    const MatrixXd best_columns = best_piecewise(vectors.right.transpose(), n_best_, column_clusters, mini_batch_,
+                                                 init_, n_init_, random_state_);
+    row_labels_ = cluster_embedding(X * best_columns.transpose(), row_clusters, mini_batch_, init_, n_init_, random_state_);
+    column_labels_ =
+        cluster_embedding(X.transpose() * best_rows.transpose(), column_clusters, mini_batch_, init_, n_init_, random_state_);
     fitted_ = true;
     return *this;
 }
@@ -2535,27 +3229,29 @@ Estimator& SpectralBiclustering::set_params(const Params& params) {
 Estimator& SpectralCoclustering::fit(const MatrixXd& X, const VectorXd& y) {
     (void)y;
     validation::check_X(X);
-    if (n_clusters_ <= 0 || n_clusters_ > X.rows() || n_clusters_ > X.cols()) {
-        throw std::invalid_argument("n_clusters must be in (0, min(n_samples, n_features)]");
+    if (n_clusters_ < 1 || n_clusters_ > X.rows()) {
+        throw std::invalid_argument("n_clusters must be in [1, n_samples]");
     }
-
-    decomposition::PCA pca_rows(n_clusters_);
-    pca_rows.fit(X, VectorXd());
-    MatrixXd row_embed = pca_rows.transform(X);
-
-    KMeans row_kmeans(n_clusters_, 100, 1e-4, "k-means++", random_state_);
-    row_kmeans.fit(row_embed, VectorXd());
-    row_labels_ = row_kmeans.predict_labels(row_embed);
-
-    MatrixXd X_t = X.transpose();
-    decomposition::PCA pca_cols(n_clusters_);
-    pca_cols.fit(X_t, VectorXd());
-    MatrixXd col_embed = pca_cols.transform(X_t);
-
-    KMeans col_kmeans(n_clusters_, 100, 1e-4, "k-means++", random_state_);
-    col_kmeans.fit(col_embed, VectorXd());
-    column_labels_ = col_kmeans.predict_labels(col_embed);
-
+    if (svd_method_ != "randomized" && svd_method_ != "arpack") {
+        throw std::invalid_argument("svd_method must be randomized or arpack");
+    }
+    const ScaledMatrix scaled = scale_normalize(X);
+    const int n_sv = 1 + static_cast<int>(std::ceil(std::log2(static_cast<double>(n_clusters_))));
+    const SingularPair vectors = discard_leading(spectral_svd(scaled.values, n_sv, svd_method_, n_svd_vecs_, random_state_), 1);
+    MatrixXd stacked(X.rows() + X.cols(), vectors.left.cols());
+    for (int row = 0; row < X.rows(); ++row) {
+        for (int column = 0; column < vectors.left.cols(); ++column) {
+            stacked(row, column) = scaled.row_diag(row) * vectors.left(row, column);
+        }
+    }
+    for (int row = 0; row < X.cols(); ++row) {
+        for (int column = 0; column < vectors.right.cols(); ++column) {
+            stacked(X.rows() + row, column) = scaled.column_diag(row) * vectors.right(row, column);
+        }
+    }
+    const VectorXi labels = cluster_embedding(stacked, n_clusters_, mini_batch_, init_, n_init_, random_state_);
+    row_labels_ = labels.head(X.rows());
+    column_labels_ = labels.tail(X.cols());
     fitted_ = true;
     return *this;
 }

@@ -1,5 +1,7 @@
 #include "ingenuityml/calibration.hpp"
 #include "ingenuityml/model_selection.hpp"
+#include "ingenuityml/neural_network.hpp"
+#include "ingenuityml/tree.hpp"
 #include <algorithm>
 #include <cmath>
 #include <set>
@@ -14,15 +16,17 @@ double stable_expit(double value) {
     return tail / (1.0 + tail);
 }
 
-std::pair<double, double> fit_platt(const ingenuityml::VectorXd& scores, const ingenuityml::VectorXd& labels) {
+std::pair<double, double> fit_platt(const ingenuityml::VectorXd& scores, const ingenuityml::VectorXd& labels,
+                                    const ingenuityml::VectorXd& sample_weight = ingenuityml::VectorXd()) {
     const int n_samples = static_cast<int>(scores.size());
     double negative = 0.0;
     double positive = 0.0;
     for (int i = 0; i < n_samples; ++i) {
+        const double weight = sample_weight.size() == n_samples ? sample_weight(i) : 1.0;
         if (labels(i) > 0.0) {
-            positive += 1.0;
+            positive += weight;
         } else {
-            negative += 1.0;
+            negative += weight;
         }
     }
     ingenuityml::VectorXd target(n_samples);
@@ -45,11 +49,12 @@ std::pair<double, double> fit_platt(const ingenuityml::VectorXd& scores, const i
         double hess_cross = 0.0;
         double hess_offset = 0.0;
         for (int i = 0; i < n_samples; ++i) {
+            const double row_weight = sample_weight.size() == n_samples ? sample_weight(i) : 1.0;
             const double probability = stable_expit(-(slope * features(i) + offset));
             const double residual = probability - target(i);
-            const double weight = std::max(probability * (1.0 - probability), 1e-12);
-            grad_slope += residual * (-features(i));
-            grad_offset += -residual;
+            const double weight = std::max(probability * (1.0 - probability), 1e-12) * row_weight;
+            grad_slope += row_weight * residual * (-features(i));
+            grad_offset += row_weight * -residual;
             hess_slope += weight * features(i) * features(i);
             hess_cross += weight * features(i);
             hess_offset += weight;
@@ -104,6 +109,43 @@ CalibratedClassifierCV::CalibratedClassifierCV(
     }
 }
 
+namespace {
+void fit_base(ingenuityml::Classifier& classifier, const ingenuityml::MatrixXd& X, const ingenuityml::VectorXd& y,
+              const ingenuityml::Params& fit_params, const ingenuityml::VectorXd& sample_weight) {
+    auto* estimator = dynamic_cast<ingenuityml::Estimator*>(&classifier);
+    if (estimator == nullptr) {
+        throw std::runtime_error("Base estimator must inherit from both Estimator and Classifier");
+    }
+    if (!fit_params.empty()) {
+        estimator->set_params(fit_params);
+    }
+    if (sample_weight.size() == y.size()) {
+        if (auto* tree = dynamic_cast<ingenuityml::tree::DecisionTreeClassifier*>(&classifier)) {
+            tree->fit(X, y, sample_weight);
+            return;
+        }
+        if (auto* network = dynamic_cast<ingenuityml::neural_network::MLPClassifier*>(&classifier)) {
+            network->fit(X, y, sample_weight);
+            return;
+        }
+    }
+    estimator->fit(X, y);
+}
+}  // namespace
+
+Estimator& CalibratedClassifierCV::fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight) {
+    if (sample_weight.size() != 0 && sample_weight.size() != y.size()) {
+        throw std::invalid_argument("sample_weight must have one value per sample");
+    }
+    sample_weight_ = sample_weight;
+    return fit(X, y);
+}
+
+Estimator& CalibratedClassifierCV::fit(const MatrixXd& X, const VectorXd& y, const Params& fit_params) {
+    fit_params_ = fit_params;
+    return fit(X, y);
+}
+
 Estimator& CalibratedClassifierCV::fit(const MatrixXd& X, const VectorXd& y) {
     validation::check_X_y(X, y);
     if (cv_ < 2) {
@@ -141,7 +183,8 @@ Estimator& CalibratedClassifierCV::fit(const MatrixXd& X, const VectorXd& y) {
             if (fold_estimator == nullptr) {
                 throw std::runtime_error("Base estimator must inherit from both Estimator and Classifier");
             }
-            fold_estimator->fit(rows_at(X, split.first), values_at(y, split.first));
+            fit_base(*fold.estimator, rows_at(X, split.first), values_at(y, split.first), fit_params_,
+                     sample_weight_.size() == y.size() ? values_at(sample_weight_, split.first) : VectorXd());
             const MatrixXd X_test = rows_at(X, split.second);
             const VectorXd y_test = values_at(y, split.second);
             MatrixXd held_out(y_test.size(), n_maps);
@@ -162,13 +205,18 @@ Estimator& CalibratedClassifierCV::fit(const MatrixXd& X, const VectorXd& y) {
                 for (int row = 0; row < y_test.size(); ++row) {
                     indicators(row) = std::lround(y_test(row)) == positive_label ? 1.0 : 0.0;
                 }
+                const VectorXd fold_weight = sample_weight_.size() == y.size() ? values_at(sample_weight_, split.second) : VectorXd();
                 if (method_ == "sigmoid") {
-                    const auto coefficients = fit_platt(held_out.col(map), indicators);
+                    const auto coefficients = fit_platt(held_out.col(map), indicators, fold_weight);
                     fold.slope[static_cast<size_t>(map)] = coefficients.first;
                     fold.offset[static_cast<size_t>(map)] = coefficients.second;
                 } else {
                     MatrixXd column = held_out.col(map);
-                    fold.isotonic[static_cast<size_t>(map)].fit(column, indicators);
+                    if (fold_weight.size() == indicators.size()) {
+                        fold.isotonic[static_cast<size_t>(map)].fit(column, indicators, fold_weight);
+                    } else {
+                        fold.isotonic[static_cast<size_t>(map)].fit(column, indicators);
+                    }
                 }
             }
             folds_.push_back(std::move(fold));
@@ -184,7 +232,8 @@ Estimator& CalibratedClassifierCV::fit(const MatrixXd& X, const VectorXd& y) {
     const auto splits = splitter.split(X, y);
     MatrixXd held_out = MatrixXd::Zero(y.size(), n_maps);
     for (const auto& split : splits) {
-        estimator->fit(rows_at(X, split.first), values_at(y, split.first));
+        fit_base(*base_estimator_, rows_at(X, split.first), values_at(y, split.first), fit_params_,
+                 sample_weight_.size() == y.size() ? values_at(sample_weight_, split.first) : VectorXd());
         const MatrixXd X_test = rows_at(X, split.second);
         if (binary_scores_) {
             const VectorXd scores = base_estimator_->decision_function(X_test);
@@ -198,7 +247,7 @@ Estimator& CalibratedClassifierCV::fit(const MatrixXd& X, const VectorXd& y) {
             }
         }
     }
-    estimator->fit(X, y);
+    fit_base(*base_estimator_, X, y, fit_params_, sample_weight_);
 
     for (int map = 0; map < n_maps; ++map) {
         const int positive_label = binary_scores_ ? classes_(1) : classes_(map);
@@ -207,12 +256,16 @@ Estimator& CalibratedClassifierCV::fit(const MatrixXd& X, const VectorXd& y) {
             indicators(i) = std::lround(y(i)) == positive_label ? 1.0 : 0.0;
         }
         if (method_ == "sigmoid") {
-            const auto coefficients = fit_platt(held_out.col(map), indicators);
+            const auto coefficients = fit_platt(held_out.col(map), indicators, sample_weight_);
             slope_[static_cast<size_t>(map)] = coefficients.first;
             offset_[static_cast<size_t>(map)] = coefficients.second;
         } else {
             MatrixXd column = held_out.col(map);
-            isotonic_[static_cast<size_t>(map)].fit(column, indicators);
+            if (sample_weight_.size() == indicators.size()) {
+                isotonic_[static_cast<size_t>(map)].fit(column, indicators, sample_weight_);
+            } else {
+                isotonic_[static_cast<size_t>(map)].fit(column, indicators);
+            }
         }
     }
     fitted_ = true;

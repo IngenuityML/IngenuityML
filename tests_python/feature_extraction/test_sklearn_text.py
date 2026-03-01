@@ -6,6 +6,7 @@ import sys
 import unittest
 
 import numpy as np
+import scipy.sparse as sp
 from sklearn.feature_extraction import DictVectorizer as SkDictVectorizer
 from sklearn.feature_extraction import FeatureHasher as SkFeatureHasher
 from sklearn.feature_extraction.text import CountVectorizer as SkCountVectorizer
@@ -65,6 +66,26 @@ class TestTextFeatures(unittest.TestCase):
         transformed = ing_text.DictVectorizer().fit(rows).transform([{"foo": 4.0, "unseen": 3.0}])
         sk_dict = SkDictVectorizer(sparse=False).fit(rows)
         np.testing.assert_allclose(transformed, sk_dict.transform([{"foo": 4.0, "unseen": 3.0}]))
+
+        mixed = [{"city": "paris", "temp": 2.0, "tags": ["a", "b"]}, {"city": "lyon", "temp": 3.0, "tags": ["b"]}]
+        separated = ing_text.DictVectorizer(separator=":", sparse=False).fit(mixed)
+        sk_separated = SkDictVectorizer(separator=":", sparse=False).fit(mixed)
+        self.assertEqual(list(separated.feature_names()), list(sk_separated.feature_names_))
+        np.testing.assert_allclose(separated.transform(mixed), sk_separated.transform(mixed))
+        self.assertIn("city:paris", separated.feature_names())
+        default_names = ing_text.DictVectorizer(sparse=False).fit(mixed).feature_names()
+        self.assertIn("city=paris", default_names)
+        self.assertNotIn("city:paris", default_names)
+
+        sparse_encoded = ing_text.DictVectorizer(separator=":", sparse=True).fit_transform(mixed)
+        self.assertTrue(sp.issparse(sparse_encoded))
+        np.testing.assert_allclose(sparse_encoded.toarray(), sk_separated.transform(mixed))
+        restored = separated.inverse_transform(separated.transform(mixed))
+        reference = sk_separated.inverse_transform(sk_separated.transform(mixed))
+        for ours, expected in zip(restored, reference):
+            self.assertEqual(set(ours), set(expected))
+            for key, value in expected.items():
+                np.testing.assert_allclose(ours[key], float(value))
 
         hashed = ing_text.FeatureHasher(n_features=16).transform(rows)
         sk_hashed = SkFeatureHasher(n_features=16, input_type="dict").transform(rows).toarray()

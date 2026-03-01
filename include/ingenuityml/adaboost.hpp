@@ -34,6 +34,8 @@ public:
           random_state_(random_state), n_features_(0), n_classes_(0) {}
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight);
+    std::vector<VectorXi> staged_predict(const MatrixXd& X) const;
     VectorXi predict_classes(const MatrixXd& X) const override;
     MatrixXd predict_proba(const MatrixXd& X) const override;
     VectorXd decision_function(const MatrixXd& X) const override;
@@ -72,6 +74,8 @@ public:
           loss_(loss), random_state_(random_state), n_features_(0) {}
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight);
+    std::vector<VectorXd> staged_predict(const MatrixXd& X) const;
     VectorXd predict(const MatrixXd& X) const override;
     Params get_params() const override;
     Estimator& set_params(const Params& params) override;

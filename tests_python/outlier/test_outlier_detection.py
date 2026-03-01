@@ -41,10 +41,10 @@ class TestOutlierDetection(unittest.TestCase):
     def test_local_outlier_factor(self):
         """Test LocalOutlierFactor"""
         lof = ingenuityml.outlier_detection.LocalOutlierFactor(
-            n_neighbors=10, contamination=0.1
+            n_neighbors=10, contamination=0.1, novelty=True
         )
         lof.fit(self.X_outliers, None)
-        
+
         predictions = lof.predict(self.X_outliers)
         self.assertEqual(predictions.shape[0], self.X_outliers.shape[0])
         self.assertTrue(all(p in [-1, 1] for p in predictions))
@@ -52,8 +52,10 @@ class TestOutlierDetection(unittest.TestCase):
         scores = lof.decision_function(self.X_outliers)
         self.assertEqual(scores.shape[0], self.X_outliers.shape[0])
         
-        # Test fit_predict
-        predictions2 = lof.fit_predict(self.X_outliers)
+        training = ingenuityml.outlier_detection.LocalOutlierFactor(
+            n_neighbors=10, contamination=0.1, novelty=False
+        )
+        predictions2 = training.fit_predict(self.X_outliers)
         self.assertEqual(predictions2.shape[0], self.X_outliers.shape[0])
 
 if __name__ == '__main__':

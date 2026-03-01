@@ -1,6 +1,8 @@
 #include "ingenuityml/model_selection.hpp"
 #include "ingenuityml/base.hpp"
 #include "ingenuityml/metrics.hpp"
+#include "ingenuityml/density_estimation.hpp"
+#include "ingenuityml/pipeline.hpp"
 #include <Eigen/Dense>
 #include <algorithm>
 #include <array>
@@ -14,6 +16,7 @@
 #include <iomanip>
 #include <limits>
 #include <sstream>
+#include <unordered_set>
 
 namespace ingenuityml {
 namespace model_selection {
@@ -87,6 +90,43 @@ void numpy_shuffle(std::vector<int>& values, NumpyStream& rng) {
         const int swap_with = static_cast<int>(rng.randint(static_cast<uint32_t>(index + 1)));
         std::swap(values[static_cast<size_t>(index)], values[static_cast<size_t>(swap_with)]);
     }
+}
+
+std::vector<int> sample_without_replacement(int population, int samples, int random_state) {
+    if (population < 0 || samples < 0 || samples > population) {
+        throw std::invalid_argument("sample_without_replacement received an inconsistent population");
+    }
+    const uint32_t seed = random_state >= 0 ? static_cast<uint32_t>(random_state) : std::random_device{}();
+    NumpyStream generator(seed);
+    const double ratio = population == 0 ? 1.0 : static_cast<double>(samples) / static_cast<double>(population);
+    if (ratio > 0.01 && ratio < 0.99) {
+        std::vector<int> order(static_cast<size_t>(population));
+        std::iota(order.begin(), order.end(), 0);
+        numpy_shuffle(order, generator);
+        order.resize(static_cast<size_t>(samples));
+        return order;
+    }
+    if (ratio < 0.2) {
+        std::unordered_set<int> selected;
+        std::vector<int> chosen;
+        chosen.reserve(static_cast<size_t>(samples));
+        while (static_cast<int>(chosen.size()) < samples) {
+            const int draw = static_cast<int>(generator.randint(static_cast<uint32_t>(population)));
+            if (selected.insert(draw).second) {
+                chosen.push_back(draw);
+            }
+        }
+        return chosen;
+    }
+    std::vector<int> chosen(static_cast<size_t>(samples));
+    std::iota(chosen.begin(), chosen.end(), 0);
+    for (int index = samples; index < population; ++index) {
+        const uint32_t slot = generator.randint(static_cast<uint32_t>(index + 1));
+        if (slot < static_cast<uint32_t>(samples)) {
+            chosen[slot] = index;
+        }
+    }
+    return chosen;
 }
 
 int compute_test_size(int n_samples, double test_size, double train_size) {
@@ -189,20 +229,13 @@ ParameterSampler::ParameterSampler(const std::map<std::string, std::vector<std::
     if (n_iter <= 0) {
         throw std::invalid_argument("n_iter must be positive");
     }
-
-    std::mt19937 rng(random_state >= 0 ? random_state : std::random_device{}());
-    samples_.reserve(n_iter);
-
-    for (int i = 0; i < n_iter; ++i) {
-        Params params;
-        for (const auto& [key, values] : param_distributions) {
-            if (values.empty()) {
-                throw std::invalid_argument("param_distributions values cannot be empty");
-            }
-            std::uniform_int_distribution<> dist(0, static_cast<int>(values.size()) - 1);
-            params[key] = values[dist(rng)];
-        }
-        samples_.push_back(params);
+    ParameterGrid grid(param_distributions);
+    const int grid_size = static_cast<int>(grid.size());
+    const int draws = std::min(n_iter, grid_size);
+    const std::vector<int> indices = sample_without_replacement(grid_size, draws, random_state);
+    samples_.reserve(indices.size());
+    for (int index : indices) {
+        samples_.push_back(grid.grid()[static_cast<size_t>(index)]);
     }
 }
 
@@ -1327,12 +1360,124 @@ ValidationCurveResult validation_curve(Estimator& estimator, const MatrixXd& X, 
     return result;
 }
 
+namespace {
+
+const Predictor& as_predictor(const Estimator& estimator, const char* method) {
+    const auto* predictor = dynamic_cast<const Predictor*>(&estimator);
+    if (predictor == nullptr) {
+        throw std::runtime_error(std::string("Estimator does not implement ") + method);
+    }
+    return *predictor;
+}
+
+const Classifier& as_classifier(const Estimator& estimator, const char* method) {
+    const auto* classifier = dynamic_cast<const Classifier*>(&estimator);
+    if (classifier == nullptr) {
+        throw std::runtime_error(std::string("Estimator does not implement ") + method);
+    }
+    return *classifier;
+}
+
+const Transformer& as_transformer(const Estimator& estimator, const char* method) {
+    const auto* transformer = dynamic_cast<const Transformer*>(&estimator);
+    if (transformer == nullptr) {
+        throw std::runtime_error(std::string("Estimator does not implement ") + method);
+    }
+    return *transformer;
+}
+
+VectorXd delegated_score_samples(const Estimator& estimator, const MatrixXd& X) {
+    if (const auto* density = dynamic_cast<const density::KernelDensity*>(&estimator)) {
+        return density->score_samples(X);
+    }
+    if (const auto* pipe = dynamic_cast<const pipeline::Pipeline*>(&estimator)) {
+        return pipe->score_samples(X);
+    }
+    throw std::runtime_error("Estimator does not implement score_samples");
+}
+
+double mean_ignoring_non_finite(const VectorXd& scores) {
+    double total = 0.0;
+    int counted = 0;
+    for (int index = 0; index < scores.size(); ++index) {
+        if (std::isfinite(scores(index))) {
+            total += scores(index);
+            ++counted;
+        }
+    }
+    if (counted == 0) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    return total / static_cast<double>(counted);
+}
+
+bool better_score(double candidate, double incumbent) {
+    if (!std::isfinite(candidate)) {
+        return false;
+    }
+    if (!std::isfinite(incumbent)) {
+        return true;
+    }
+    return candidate > incumbent;
+}
+
+} // namespace
+
+double GridSearchCV::evaluate_candidate(const Params& params, const MatrixXd& X, const VectorXd& y, int candidate) {
+    estimator_.set_params(params);
+    const auto splits = cv_.split(X, y);
+    for (int fold = 0; fold < static_cast<int>(splits.size()); ++fold) {
+        MatrixXd X_train;
+        VectorXd y_train;
+        MatrixXd X_test;
+        VectorXd y_test;
+        copy_rows(X, y, splits[static_cast<size_t>(fold)].first, X_train, y_train);
+        copy_rows(X, y, splits[static_cast<size_t>(fold)].second, X_test, y_test);
+        try {
+            estimator_.fit(X_train, y_train);
+            cv_results_.split_test_score(candidate, fold) =
+                metrics::score_predictions(scoring_, y_test, predict_rows(estimator_, X_test));
+            if (return_train_score_) {
+                cv_results_.split_train_score(candidate, fold) =
+                    metrics::score_predictions(scoring_, y_train, predict_rows(estimator_, X_train));
+            }
+        } catch (const std::exception&) {
+            if (raise_on_error_) {
+                throw;
+            }
+            cv_results_.split_test_score(candidate, fold) = error_score_;
+            if (return_train_score_) {
+                cv_results_.split_train_score(candidate, fold) = error_score_;
+            }
+        }
+    }
+    const double mean = mean_ignoring_non_finite(cv_results_.split_test_score.row(candidate));
+    cv_results_.mean_test_score(candidate) = mean;
+    if (return_train_score_) {
+        cv_results_.mean_train_score(candidate) = mean_ignoring_non_finite(cv_results_.split_train_score.row(candidate));
+    }
+    (void)verbose_;
+    (void)n_jobs_;
+    return mean;
+}
+
+void GridSearchCV::require_refit(const char* method) const {
+    if (!refit_) {
+        throw std::runtime_error(std::string(method) + " is available only when refit=true");
+    }
+    if (!searched_) {
+        throw std::runtime_error(std::string(method) + " is available only after fit");
+    }
+}
+
 // GridSearchCV implementation
 GridSearchCV::GridSearchCV(Estimator& estimator, const std::vector<Params>& param_grid,
                           const BaseCrossValidator& cv, const std::string& scoring,
-                          int n_jobs, bool verbose)
+                          int n_jobs, bool verbose, bool refit, double error_score,
+                          bool return_train_score, bool raise_on_error)
     : estimator_(estimator), param_grid_(param_grid), cv_(cv), scoring_(scoring),
-      n_jobs_(n_jobs), verbose_(verbose) {
+      n_jobs_(n_jobs), verbose_(verbose), refit_(refit), error_score_(error_score),
+      return_train_score_(return_train_score), raise_on_error_(raise_on_error) {
     if (param_grid.empty()) {
         throw std::invalid_argument("param_grid cannot be empty");
     }
@@ -1342,48 +1487,143 @@ GridSearchCV::GridSearchCV(Estimator& estimator, const std::vector<Params>& para
 }
 
 Estimator& GridSearchCV::fit(const MatrixXd& X, const VectorXd& y) {
-    double best_score = -std::numeric_limits<double>::infinity();
-    Params best_params;
-    
-    for (const auto& params : param_grid_) {
-        estimator_.set_params(params);
-        VectorXd scores = cross_val_score(estimator_, X, y, cv_, scoring_);
-        double mean_score = scores.mean();
-        
-        if (mean_score > best_score) {
-            best_score = mean_score;
-            best_params = params;
+    validation::check_X_y(X, y);
+    const auto splits = cv_.split(X, y);
+    const int n_candidates = static_cast<int>(param_grid_.size());
+    const int n_splits = static_cast<int>(splits.size());
+    cv_results_.params = param_grid_;
+    cv_results_.split_test_score = MatrixXd::Constant(n_candidates, n_splits, error_score_);
+    cv_results_.mean_test_score = VectorXd::Constant(n_candidates, error_score_);
+    if (return_train_score_) {
+        cv_results_.split_train_score = MatrixXd::Constant(n_candidates, n_splits, error_score_);
+        cv_results_.mean_train_score = VectorXd::Constant(n_candidates, error_score_);
+    }
+    best_score_ = -std::numeric_limits<double>::infinity();
+    best_params_.clear();
+    for (int candidate = 0; candidate < n_candidates; ++candidate) {
+        const double mean = evaluate_candidate(param_grid_[static_cast<size_t>(candidate)], X, y, candidate);
+        if (best_params_.empty() || better_score(mean, best_score_)) {
+            best_score_ = mean;
+            best_params_ = param_grid_[static_cast<size_t>(candidate)];
         }
     }
-    
-    estimator_.set_params(best_params);
-    estimator_.fit(X, y);
-    
+    searched_ = true;
+    estimator_.set_params(best_params_);
+    if (refit_) {
+        estimator_.fit(X, y);
+    }
     return estimator_;
 }
 
 VectorXd GridSearchCV::predict(const MatrixXd& X) const {
-    if (auto* predictor = dynamic_cast<const Predictor*>(&estimator_)) {
-        return predictor->predict(X);
-    } else {
-        throw std::runtime_error("Estimator must be a Predictor to make predictions");
+    require_refit("predict");
+    return as_predictor(estimator_, "predict").predict(X);
+}
+
+VectorXd GridSearchCV::decision_function(const MatrixXd& X) const {
+    require_refit("decision_function");
+    return as_classifier(estimator_, "decision_function").decision_function(X);
+}
+
+MatrixXd GridSearchCV::predict_proba(const MatrixXd& X) const {
+    require_refit("predict_proba");
+    return as_classifier(estimator_, "predict_proba").predict_proba(X);
+}
+
+MatrixXd GridSearchCV::predict_log_proba(const MatrixXd& X) const {
+    MatrixXd probabilities = predict_proba(X);
+    for (int row = 0; row < probabilities.rows(); ++row) {
+        for (int column = 0; column < probabilities.cols(); ++column) {
+            probabilities(row, column) = std::log(std::max(probabilities(row, column), 1e-300));
+        }
     }
+    return probabilities;
+}
+
+MatrixXd GridSearchCV::transform(const MatrixXd& X) const {
+    require_refit("transform");
+    return as_transformer(estimator_, "transform").transform(X);
+}
+
+MatrixXd GridSearchCV::inverse_transform(const MatrixXd& X) const {
+    require_refit("inverse_transform");
+    return as_transformer(estimator_, "inverse_transform").inverse_transform(X);
+}
+
+VectorXd GridSearchCV::score_samples(const MatrixXd& X) const {
+    require_refit("score_samples");
+    return delegated_score_samples(estimator_, X);
 }
 
 Params GridSearchCV::best_params() const {
-    return estimator_.get_params();
+    if (!searched_) {
+        throw std::runtime_error("best_params is available only after fit");
+    }
+    return best_params_;
 }
 
 double GridSearchCV::best_score() const {
-    return 0.0;  // Would need to store this during fit
+    if (!searched_) {
+        throw std::runtime_error("best_score is available only after fit");
+    }
+    return best_score_;
+}
+
+std::vector<Params> RandomizedSearchCV::draw_candidates() const {
+    std::vector<Params> pool = param_distributions_;
+    if (lists_mode_) {
+        pool = ParameterGrid(distribution_lists_).grid();
+    }
+    if (pool.empty()) {
+        throw std::invalid_argument("param_distributions cannot be empty");
+    }
+    const int draws = std::min(n_iter_, static_cast<int>(pool.size()));
+    const std::vector<int> indices = sample_without_replacement(static_cast<int>(pool.size()), draws, random_state_);
+    std::vector<Params> chosen;
+    chosen.reserve(indices.size());
+    for (int index : indices) {
+        chosen.push_back(pool[static_cast<size_t>(index)]);
+    }
+    return chosen;
+}
+
+void RandomizedSearchCV::require_refit(const char* method) const {
+    if (!refit_) {
+        throw std::runtime_error(std::string(method) + " is available only when refit=true");
+    }
+    if (!searched_) {
+        throw std::runtime_error(std::string(method) + " is available only after fit");
+    }
 }
 
 // RandomizedSearchCV implementation
 RandomizedSearchCV::RandomizedSearchCV(Estimator& estimator, const std::vector<Params>& param_distributions,
                                      const BaseCrossValidator& cv, const std::string& scoring,
-                                     int n_iter, int n_jobs, bool verbose)
-    : estimator_(estimator), param_distributions_(param_distributions), cv_(cv), scoring_(scoring),
-      n_iter_(n_iter), n_jobs_(n_jobs), verbose_(verbose) {
+                                     int n_iter, int n_jobs, bool verbose, int random_state, bool refit,
+                                     double error_score, bool return_train_score, bool raise_on_error)
+    : estimator_(estimator), param_distributions_(param_distributions), lists_mode_(false), cv_(cv),
+      scoring_(scoring), n_iter_(n_iter), n_jobs_(n_jobs), verbose_(verbose), random_state_(random_state),
+      refit_(refit), error_score_(error_score), return_train_score_(return_train_score),
+      raise_on_error_(raise_on_error) {
+    if (param_distributions.empty()) {
+        throw std::invalid_argument("param_distributions cannot be empty");
+    }
+    if (n_iter <= 0) {
+        throw std::invalid_argument("n_iter must be positive");
+    }
+    if (n_jobs < 1) {
+        throw std::invalid_argument("n_jobs must be at least 1");
+    }
+}
+
+RandomizedSearchCV::RandomizedSearchCV(Estimator& estimator,
+                                     const std::map<std::string, std::vector<std::string>>& param_distributions,
+                                     const BaseCrossValidator& cv, const std::string& scoring, int n_iter, int n_jobs,
+                                     bool verbose, int random_state, bool refit, double error_score,
+                                     bool return_train_score, bool raise_on_error)
+    : estimator_(estimator), distribution_lists_(param_distributions), lists_mode_(true), cv_(cv), scoring_(scoring),
+      n_iter_(n_iter), n_jobs_(n_jobs), verbose_(verbose), random_state_(random_state), refit_(refit),
+      error_score_(error_score), return_train_score_(return_train_score), raise_on_error_(raise_on_error) {
     if (param_distributions.empty()) {
         throw std::invalid_argument("param_distributions cannot be empty");
     }
@@ -1396,46 +1636,120 @@ RandomizedSearchCV::RandomizedSearchCV(Estimator& estimator, const std::vector<P
 }
 
 Estimator& RandomizedSearchCV::fit(const MatrixXd& X, const VectorXd& y) {
-    double best_score = -std::numeric_limits<double>::infinity();
-    Params best_params;
-    
-    std::mt19937 rng(std::random_device{}());
-    
-    for (int i = 0; i < n_iter_; ++i) {
-        // Randomly select parameter set
-        std::uniform_int_distribution<> dist(0, param_distributions_.size() - 1);
-        Params params = param_distributions_[dist(rng)];
-        
-        estimator_.set_params(params);
-        VectorXd scores = cross_val_score(estimator_, X, y, cv_, scoring_);
-        double mean_score = scores.mean();
-        
-        if (mean_score > best_score) {
-            best_score = mean_score;
-            best_params = params;
+    validation::check_X_y(X, y);
+    sampled_ = draw_candidates();
+    const auto splits = cv_.split(X, y);
+    const int n_candidates = static_cast<int>(sampled_.size());
+    const int n_splits = static_cast<int>(splits.size());
+    cv_results_.params = sampled_;
+    cv_results_.split_test_score = MatrixXd::Constant(n_candidates, n_splits, error_score_);
+    cv_results_.mean_test_score = VectorXd::Constant(n_candidates, error_score_);
+    if (return_train_score_) {
+        cv_results_.split_train_score = MatrixXd::Constant(n_candidates, n_splits, error_score_);
+        cv_results_.mean_train_score = VectorXd::Constant(n_candidates, error_score_);
+    }
+    best_score_ = -std::numeric_limits<double>::infinity();
+    best_params_.clear();
+    for (int candidate = 0; candidate < n_candidates; ++candidate) {
+        estimator_.set_params(sampled_[static_cast<size_t>(candidate)]);
+        for (int fold = 0; fold < n_splits; ++fold) {
+            MatrixXd X_train;
+            VectorXd y_train;
+            MatrixXd X_test;
+            VectorXd y_test;
+            copy_rows(X, y, splits[static_cast<size_t>(fold)].first, X_train, y_train);
+            copy_rows(X, y, splits[static_cast<size_t>(fold)].second, X_test, y_test);
+            try {
+                estimator_.fit(X_train, y_train);
+                cv_results_.split_test_score(candidate, fold) =
+                    metrics::score_predictions(scoring_, y_test, predict_rows(estimator_, X_test));
+                if (return_train_score_) {
+                    cv_results_.split_train_score(candidate, fold) =
+                        metrics::score_predictions(scoring_, y_train, predict_rows(estimator_, X_train));
+                }
+            } catch (const std::exception&) {
+                if (raise_on_error_) {
+                    throw;
+                }
+                cv_results_.split_test_score(candidate, fold) = error_score_;
+                if (return_train_score_) {
+                    cv_results_.split_train_score(candidate, fold) = error_score_;
+                }
+            }
+        }
+        const double mean = mean_ignoring_non_finite(cv_results_.split_test_score.row(candidate));
+        cv_results_.mean_test_score(candidate) = mean;
+        if (return_train_score_) {
+            cv_results_.mean_train_score(candidate) =
+                mean_ignoring_non_finite(cv_results_.split_train_score.row(candidate));
+        }
+        if (best_params_.empty() || better_score(mean, best_score_)) {
+            best_score_ = mean;
+            best_params_ = sampled_[static_cast<size_t>(candidate)];
         }
     }
-    
-    estimator_.set_params(best_params);
-    estimator_.fit(X, y);
-    
+    searched_ = true;
+    estimator_.set_params(best_params_);
+    if (refit_) {
+        estimator_.fit(X, y);
+    }
+    (void)verbose_;
+    (void)n_jobs_;
     return estimator_;
 }
 
 VectorXd RandomizedSearchCV::predict(const MatrixXd& X) const {
-    if (auto* predictor = dynamic_cast<const Predictor*>(&estimator_)) {
-        return predictor->predict(X);
-    } else {
-        throw std::runtime_error("Estimator must be a Predictor to make predictions");
+    require_refit("predict");
+    return as_predictor(estimator_, "predict").predict(X);
+}
+
+VectorXd RandomizedSearchCV::decision_function(const MatrixXd& X) const {
+    require_refit("decision_function");
+    return as_classifier(estimator_, "decision_function").decision_function(X);
+}
+
+MatrixXd RandomizedSearchCV::predict_proba(const MatrixXd& X) const {
+    require_refit("predict_proba");
+    return as_classifier(estimator_, "predict_proba").predict_proba(X);
+}
+
+MatrixXd RandomizedSearchCV::predict_log_proba(const MatrixXd& X) const {
+    MatrixXd probabilities = predict_proba(X);
+    for (int row = 0; row < probabilities.rows(); ++row) {
+        for (int column = 0; column < probabilities.cols(); ++column) {
+            probabilities(row, column) = std::log(std::max(probabilities(row, column), 1e-300));
+        }
     }
+    return probabilities;
+}
+
+MatrixXd RandomizedSearchCV::transform(const MatrixXd& X) const {
+    require_refit("transform");
+    return as_transformer(estimator_, "transform").transform(X);
+}
+
+MatrixXd RandomizedSearchCV::inverse_transform(const MatrixXd& X) const {
+    require_refit("inverse_transform");
+    return as_transformer(estimator_, "inverse_transform").inverse_transform(X);
+}
+
+VectorXd RandomizedSearchCV::score_samples(const MatrixXd& X) const {
+    require_refit("score_samples");
+    return delegated_score_samples(estimator_, X);
 }
 
 Params RandomizedSearchCV::best_params() const {
-    return estimator_.get_params();
+    if (!searched_) {
+        throw std::runtime_error("best_params is available only after fit");
+    }
+    return best_params_;
 }
 
 double RandomizedSearchCV::best_score() const {
-    return 0.0;  // Would need to store this during fit
+    if (!searched_) {
+        throw std::runtime_error("best_score is available only after fit");
+    }
+    return best_score_;
 }
 
 // Parameter management implementations for KFold
@@ -1609,7 +1923,10 @@ void LeavePOut::set_params(const Params& params) {
 Params GridSearchCV::get_params() const {
     return {{"scoring", scoring_},
             {"n_jobs", std::to_string(n_jobs_)},
-            {"verbose", verbose_ ? "1" : "0"}};
+            {"verbose", verbose_ ? "1" : "0"},
+            {"refit", refit_ ? "true" : "false"},
+            {"error_score", std::to_string(error_score_)},
+            {"return_train_score", return_train_score_ ? "true" : "false"}};
 }
 
 void GridSearchCV::set_params(const Params& params) {
@@ -1620,7 +1937,21 @@ void GridSearchCV::set_params(const Params& params) {
         n_jobs_ = std::stoi(params.at("n_jobs"));
     }
     if (params.find("verbose") != params.end()) {
-        verbose_ = (params.at("verbose") == "1");
+        verbose_ = (params.at("verbose") == "1" || params.at("verbose") == "true");
+    }
+    if (params.find("refit") != params.end()) {
+        refit_ = params.at("refit") == "1" || params.at("refit") == "true";
+    }
+    if (params.find("error_score") != params.end()) {
+        if (params.at("error_score") == "raise") {
+            raise_on_error_ = true;
+        } else {
+            raise_on_error_ = false;
+            error_score_ = std::stod(params.at("error_score"));
+        }
+    }
+    if (params.find("return_train_score") != params.end()) {
+        return_train_score_ = params.at("return_train_score") == "1" || params.at("return_train_score") == "true";
     }
 }
 
@@ -1633,7 +1964,10 @@ Params RandomizedSearchCV::get_params() const {
     return {{"scoring", scoring_},
             {"n_iter", std::to_string(n_iter_)},
             {"n_jobs", std::to_string(n_jobs_)},
-            {"verbose", verbose_ ? "1" : "0"}};
+            {"verbose", verbose_ ? "1" : "0"},
+            {"random_state", std::to_string(random_state_)},
+            {"refit", refit_ ? "true" : "false"},
+            {"return_train_score", return_train_score_ ? "true" : "false"}};
 }
 
 void RandomizedSearchCV::set_params(const Params& params) {
@@ -1647,7 +1981,24 @@ void RandomizedSearchCV::set_params(const Params& params) {
         n_jobs_ = std::stoi(params.at("n_jobs"));
     }
     if (params.find("verbose") != params.end()) {
-        verbose_ = (params.at("verbose") == "1");
+        verbose_ = (params.at("verbose") == "1" || params.at("verbose") == "true");
+    }
+    if (params.find("random_state") != params.end()) {
+        random_state_ = std::stoi(params.at("random_state"));
+    }
+    if (params.find("refit") != params.end()) {
+        refit_ = params.at("refit") == "1" || params.at("refit") == "true";
+    }
+    if (params.find("error_score") != params.end()) {
+        if (params.at("error_score") == "raise") {
+            raise_on_error_ = true;
+        } else {
+            raise_on_error_ = false;
+            error_score_ = std::stod(params.at("error_score"));
+        }
+    }
+    if (params.find("return_train_score") != params.end()) {
+        return_train_score_ = params.at("return_train_score") == "1" || params.at("return_train_score") == "true";
     }
 }
 

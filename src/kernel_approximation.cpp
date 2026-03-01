@@ -502,9 +502,9 @@ Estimator& PolynomialCountSketch::set_params(const Params& params) {
 }
 
 Nystroem::Nystroem(const std::string& kernel, double gamma, double coef0, double degree, int n_components,
-                   int random_state)
+                   int random_state, const std::map<std::string, double>& kernel_params)
     : kernel_(kernel), gamma_(gamma), coef0_(coef0), degree_(degree), n_components_(n_components),
-      random_state_(random_state) {
+      random_state_(random_state), kernel_params_(kernel_params) {
     if (n_components_ < 1) {
         throw std::invalid_argument("n_components must be at least 1");
     }
@@ -514,7 +514,14 @@ Nystroem::Nystroem(const std::string& kernel, double gamma, double coef0, double
 }
 
 double Nystroem::gamma_for(int n_features) const {
-    return gamma_ < 0.0 ? 1.0 / static_cast<double>(n_features) : gamma_;
+    if (gamma_ >= 0.0) {
+        return gamma_;
+    }
+    auto supplied = kernel_params_.find("gamma");
+    if (supplied != kernel_params_.end()) {
+        return supplied->second;
+    }
+    return 1.0 / static_cast<double>(n_features);
 }
 
 MatrixXd Nystroem::kernel_matrix(const MatrixXd& left, const MatrixXd& right) const {

@@ -5,6 +5,7 @@
 #include <string>
 #include <functional>
 #include <algorithm>
+#include <limits>
 
 namespace ingenuityml {
 namespace model_selection {
@@ -241,10 +242,13 @@ private:
     int max_features_;
     std::vector<int> selected_features_;
     std::vector<double> importances_;
+    bool prefit_;
+    int norm_order_;
     bool fitted_;
 
 public:
-    SelectFromModel(Estimator& estimator, double threshold = 0.0, int max_features = -1);
+    SelectFromModel(Estimator& estimator, double threshold = 0.0, int max_features = -1, bool prefit = false,
+                    int norm_order = 1);
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     MatrixXd transform(const MatrixXd& X) const override;
@@ -281,6 +285,8 @@ public:
     bool is_fitted() const override { return fitted_; }
 
     std::vector<int> get_support() const;
+    VectorXd predict(const MatrixXd& X) const;
+    VectorXi predict_classes(const MatrixXd& X) const;
 };
 
 /**
@@ -309,6 +315,7 @@ public:
     bool is_fitted() const override { return fitted_; }
 
     std::vector<int> get_support() const;
+    VectorXd predict(const MatrixXd& X) const;
 };
 
 /**
@@ -322,12 +329,14 @@ private:
     int n_features_to_select_;
     std::string direction_;
     std::vector<int> selected_features_;
+    double tol_;
     bool fitted_;
 
 public:
     SequentialFeatureSelector(Estimator& estimator, model_selection::BaseCrossValidator& cv,
                               int n_features_to_select = -1, const std::string& direction = "forward",
-                              const std::string& scoring = "accuracy");
+                              const std::string& scoring = "accuracy",
+                              double tol = std::numeric_limits<double>::quiet_NaN());
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     MatrixXd transform(const MatrixXd& X) const override;

@@ -2,6 +2,8 @@
 
 #include "base.hpp"
 #include <Eigen/Dense>
+#include <string>
+#include <vector>
 
 namespace ingenuityml {
 namespace linear_model {
@@ -17,11 +19,15 @@ private:
     bool fit_intercept_;
     bool copy_X_;
     int n_jobs_;
+    double tol_;
+    bool positive_;
 
 public:
-    LinearRegression(bool fit_intercept = true, bool copy_X = true, int n_jobs = 1);
+    LinearRegression(bool fit_intercept = true, bool copy_X = true, int n_jobs = 1,
+                     double tol = 1e-6, bool positive = false);
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight);
     VectorXd predict(const MatrixXd& X) const override;
     Params get_params() const override;
     Estimator& set_params(const Params& params) override;
@@ -47,11 +53,19 @@ private:
     bool fit_intercept_;
     bool copy_X_;
     int n_jobs_;
+    std::string solver_;
+    int max_iter_;
+    double tol_;
+    bool positive_;
+    int random_state_;
 
 public:
-    Ridge(double alpha = 1.0, bool fit_intercept = true, bool copy_X = true, int n_jobs = 1);
+    Ridge(double alpha = 1.0, bool fit_intercept = true, bool copy_X = true, int n_jobs = 1,
+          const std::string& solver = "auto", int max_iter = -1, double tol = 1e-4,
+          bool positive = false, int random_state = -1);
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight);
     VectorXd predict(const MatrixXd& X) const override;
     Params get_params() const override;
     Estimator& set_params(const Params& params) override;
@@ -79,12 +93,18 @@ private:
     int n_jobs_;
     int max_iter_;
     double tol_;
+    bool positive_;
+    bool warm_start_;
+    std::string selection_;
+    int random_state_;
 
 public:
     Lasso(double alpha = 1.0, bool fit_intercept = true, bool copy_X = true, int n_jobs = 1,
-          int max_iter = 1000, double tol = 1e-4);
+          int max_iter = 1000, double tol = 1e-4, bool positive = false, bool warm_start = false,
+          const std::string& selection = "cyclic", int random_state = -1);
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight);
     VectorXd predict(const MatrixXd& X) const override;
     Params get_params() const override;
     Estimator& set_params(const Params& params) override;
@@ -109,12 +129,19 @@ private:
     int n_jobs_;
     int max_iter_;
     double tol_;
+    bool positive_;
+    bool warm_start_;
+    std::string selection_;
+    int random_state_;
 
 public:
     ElasticNet(double alpha = 1.0, double l1_ratio = 0.5, bool fit_intercept = true, 
-               bool copy_X = true, int n_jobs = 1, int max_iter = 1000, double tol = 1e-4);
+               bool copy_X = true, int n_jobs = 1, int max_iter = 1000, double tol = 1e-4,
+               bool positive = false, bool warm_start = false, const std::string& selection = "cyclic",
+               int random_state = -1);
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight);
     VectorXd predict(const MatrixXd& X) const override;
     Params get_params() const override;
     Estimator& set_params(const Params& params) override;
@@ -141,12 +168,17 @@ private:
     int n_classes_;
     MatrixXd coef_multi_;
     VectorXd intercept_multi_;
+    std::string penalty_;
+    std::string class_weight_;
 
 public:
     LogisticRegression(double C = 1.0, bool fit_intercept = true, int max_iter = 100, 
-                      double tol = 1e-4, int random_state = -1);
+                      double tol = 1e-4, int random_state = -1,
+                      const std::string& penalty = "l2", const std::string& class_weight = "");
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight);
+    MatrixXd predict_log_proba(const MatrixXd& X) const;
     VectorXi predict_classes(const MatrixXd& X) const override;
     MatrixXd predict_proba(const MatrixXd& X) const override;
     VectorXd decision_function(const MatrixXd& X) const override;
@@ -269,11 +301,18 @@ private:
     bool fit_intercept_;
     int max_iter_;
     double tol_;
+    bool compute_score_;
+    double threshold_lambda_;
+    std::vector<double> scores_;
+    VectorXd lambda_;
+    double alpha_ = 1.0;
+    int n_iter_ = 0;
 
 public:
     ARDRegression(double alpha_1 = 1e-6, double alpha_2 = 1e-6,
                   double lambda_1 = 1e-6, double lambda_2 = 1e-6,
-                  bool fit_intercept = true, int max_iter = 300, double tol = 1e-3);
+                  bool fit_intercept = true, int max_iter = 300, double tol = 1e-3,
+                  bool compute_score = false, double threshold_lambda = 1.0e4);
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     VectorXd predict(const MatrixXd& X) const override;
@@ -283,6 +322,9 @@ public:
     
     VectorXd coef() const { return coef_; }
     double intercept() const { return intercept_; }
+    std::vector<double> scores() const { return scores_; }
+    VectorXd lambda_precision() const { return lambda_; }
+    int n_iter() const { return n_iter_; }
 };
 
 /**
@@ -300,13 +342,23 @@ private:
     bool fit_intercept_;
     int max_iter_;
     double tol_;
+    bool has_alpha_init_;
+    double alpha_init_;
+    bool has_lambda_init_;
+    double lambda_init_;
+    bool compute_score_;
+    std::vector<double> scores_;
 
 public:
     BayesianRidge(double alpha_1 = 1e-6, double alpha_2 = 1e-6,
                   double lambda_1 = 1e-6, double lambda_2 = 1e-6,
-                  bool fit_intercept = true, int max_iter = 300, double tol = 1e-3);
+                  bool fit_intercept = true, int max_iter = 300, double tol = 1e-3,
+                  bool has_alpha_init = false, double alpha_init = 1.0,
+                  bool has_lambda_init = false, double lambda_init = 1.0,
+                  bool compute_score = false);
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight);
     VectorXd predict(const MatrixXd& X) const override;
     Params get_params() const override;
     Estimator& set_params(const Params& params) override;
@@ -314,6 +366,7 @@ public:
     
     VectorXd coef() const { return coef_; }
     double intercept() const { return intercept_; }
+    std::vector<double> scores() const { return scores_; }
 };
 
 /**
@@ -496,10 +549,12 @@ private:
     bool fit_intercept_;
     int max_iter_;
     double tol_;
+    std::string precompute_;
 
 public:
     OrthogonalMatchingPursuit(int n_nonzero_coefs = 0, bool fit_intercept = true,
-                              int max_iter = 1000, double tol = 1e-4);
+                              int max_iter = 1000, double tol = 1e-4,
+                              const std::string& precompute = "auto");
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     VectorXd predict(const MatrixXd& X) const override;
@@ -580,10 +635,13 @@ private:
     int n_subsamples_;
     int random_state_;
     bool fit_intercept_;
+    double max_subpopulation_;
+    int max_iter_;
+    double tol_;
 
 public:
-    TheilSenRegressor(int n_subsamples = 100, int random_state = -1,
-                      bool fit_intercept = true);
+    TheilSenRegressor(int n_subsamples = 100, int random_state = -1, bool fit_intercept = true,
+                      double max_subpopulation = 1.0e4, int max_iter = 300, double tol = 1.0e-3);
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     VectorXd predict(const MatrixXd& X) const override;

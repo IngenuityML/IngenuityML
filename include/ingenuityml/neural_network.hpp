@@ -5,6 +5,7 @@
 #include <random>
 #include <memory>
 #include <functional>
+#include <limits>
 #include "base.hpp"
 
 namespace ingenuityml {
@@ -90,6 +91,13 @@ protected:
     double beta_2_;  // Adam parameter
     double epsilon_;  // Adam parameter
     int n_iter_no_change_;
+    double learning_rate_init_;
+    double power_t_;
+    bool shuffle_;
+    std::string learning_rate_schedule_;
+    VectorXd sample_weight_;
+    double current_learning_rate_;
+    int iteration_count_;
     
     // Internal state
     std::vector<MatrixXd> weights_;
@@ -124,7 +132,11 @@ public:
            double beta_1 = 0.9,
            double beta_2 = 0.999,
            double epsilon = 1e-8,
-           int n_iter_no_change = 10);
+           int n_iter_no_change = 10,
+           double learning_rate_init = std::numeric_limits<double>::quiet_NaN(),
+           double power_t = 0.5,
+           bool shuffle = true,
+           const std::string& learning_rate_schedule = "constant");
            
     virtual ~MLPBase() = default;
 
@@ -135,6 +147,9 @@ protected:
                       const std::vector<MatrixXd>& activations,
                       std::vector<MatrixXd>& weight_gradients,
                       std::vector<VectorXd>& bias_gradients);
+    double scheduled_learning_rate(int iteration) const;
+    void update_weights(const std::vector<MatrixXd>& weight_gradients, const std::vector<VectorXd>& bias_gradients,
+                        int iteration);
     double compute_loss(const MatrixXd& X, const VectorXd& y) const;
     virtual double compute_output_loss(const VectorXd& y_true, const VectorXd& y_pred) const = 0;
     virtual VectorXd compute_output_gradient(const VectorXd& y_true, const VectorXd& y_pred) const = 0;
@@ -214,11 +229,18 @@ public:
                  double beta_1 = 0.9,
                  double beta_2 = 0.999,
                  double epsilon = 1e-8,
-                 int n_iter_no_change = 10);
+                 int n_iter_no_change = 10,
+                 double learning_rate_init = std::numeric_limits<double>::quiet_NaN(),
+                 double power_t = 0.5,
+                 bool shuffle = true,
+                 const std::string& learning_rate_schedule = "constant");
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight);
+    Estimator& partial_fit(const MatrixXd& X, const VectorXd& y, const std::vector<int>& classes = {});
     VectorXi predict_classes(const MatrixXd& X) const override;
     MatrixXd predict_proba(const MatrixXd& X) const override;
+    MatrixXd predict_log_proba(const MatrixXd& X) const;
     VectorXd decision_function(const MatrixXd& X) const override;
     
     const std::vector<int>& classes() const { return classes_; }
@@ -257,9 +279,15 @@ public:
                 double beta_1 = 0.9,
                 double beta_2 = 0.999,
                 double epsilon = 1e-8,
-                int n_iter_no_change = 10);
+                int n_iter_no_change = 10,
+                double learning_rate_init = std::numeric_limits<double>::quiet_NaN(),
+                double power_t = 0.5,
+                bool shuffle = true,
+                const std::string& learning_rate_schedule = "constant");
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight);
+    Estimator& partial_fit(const MatrixXd& X, const VectorXd& y);
     VectorXd predict(const MatrixXd& X) const override;
     
 protected:
@@ -284,7 +312,7 @@ private:
     MatrixXd components_;
     VectorXd intercept_visible_;
     VectorXd intercept_hidden_;
-    std::mt19937 rng_;
+    mutable std::mt19937 rng_;
 
     MatrixXd sigmoid(const MatrixXd& X) const;
 
@@ -294,6 +322,8 @@ public:
                  int random_state = -1, bool verbose = false);
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& partial_fit(const MatrixXd& X, const VectorXd& y);
+    VectorXd score_samples(const MatrixXd& X) const;
     MatrixXd transform(const MatrixXd& X) const override;
     MatrixXd inverse_transform(const MatrixXd& X) const override;
     MatrixXd fit_transform(const MatrixXd& X, const VectorXd& y) override;

@@ -19,6 +19,7 @@ private:
     int max_iter_;
     double tol_;
     std::string kernel_;
+    int n_neighbors_;
     bool fitted_;
     MatrixXd X_fitted_;
     VectorXi y_fitted_;
@@ -30,7 +31,8 @@ public:
         double gamma = 20.0,
         int max_iter = 30,
         double tol = 1e-3,
-        const std::string& kernel = "rbf"
+        const std::string& kernel = "rbf",
+        int n_neighbors = 7
     );
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
@@ -59,6 +61,7 @@ private:
     int max_iter_;
     double tol_;
     std::string kernel_;
+    int n_neighbors_;
     bool fitted_;
     MatrixXd X_fitted_;
     VectorXi y_fitted_;
@@ -71,7 +74,8 @@ public:
         double gamma = 20.0,
         int max_iter = 30,
         double tol = 1e-3,
-        const std::string& kernel = "rbf"
+        const std::string& kernel = "rbf",
+        int n_neighbors = 7
     );
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;

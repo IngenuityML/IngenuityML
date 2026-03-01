@@ -557,12 +557,15 @@ VectorXd solve_l2r_l2_svc_primal(const MatrixXd& X, const std::vector<signed cha
 }
 
 VectorXd solve_l2r_l2_svr_primal(const MatrixXd& X, const VectorXd& y, double penalty, double epsilon, double tol,
-                                 int max_iter) {
+                                 int max_iter, const std::vector<double>& sample_weight) {
     SquaredEpsilonObjective objective;
     objective.design = &X;
     objective.target = &y;
     objective.epsilon = epsilon;
-    objective.penalty.assign(static_cast<size_t>(X.rows()), penalty);
+    objective.penalty.resize(static_cast<size_t>(X.rows()));
+    for (int row = 0; row < X.rows(); ++row) {
+        objective.penalty[static_cast<size_t>(row)] = sample_weight[static_cast<size_t>(row)] * penalty;
+    }
     objective.active.resize(static_cast<size_t>(X.rows()));
     return solve_tron(objective, static_cast<int>(X.cols()), tol, max_iter);
 }
@@ -995,7 +998,8 @@ struct SmoModel {
 SmoModel solve_c_svc(const MatrixXd& samples, const std::vector<signed char>& labels, double penalty,
                      double tol, int max_iter, const std::function<double(const VectorXd&, const VectorXd&)>& kernel,
                      const std::vector<double>& linear, const std::vector<double>& initial_alpha = {},
-                     bool nu_mode = false);
+                     bool nu_mode = false, bool shrinking = true, double cache_size_mb = 200.0,
+                     const std::vector<double>& per_sample_upper = {});
 
 Estimator& LinearSVC::fit(const MatrixXd& X, const VectorXd& y_in) {
     return fit(X, y_in, VectorXd());
@@ -1422,17 +1426,140 @@ void LinearSVC::load(const std::string& filepath) {
     ifs.close();
 }
 
+namespace {
+
+std::vector<double> positive_sample_weight(const VectorXd& sample_weight, int n_samples) {
+    std::vector<double> weight(static_cast<size_t>(n_samples), 1.0);
+    if (sample_weight.size() == 0) {
+        return weight;
+    }
+    if (sample_weight.size() != n_samples) {
+        throw std::invalid_argument("sample_weight and X have incompatible shapes");
+    }
+    for (int row = 0; row < n_samples; ++row) {
+        if (!(sample_weight(row) >= 0.0)) {
+            throw std::invalid_argument("sample_weight must be non-negative");
+        }
+        weight[static_cast<size_t>(row)] = sample_weight(row);
+    }
+    return weight;
+}
+
+std::vector<double> class_multipliers(const VectorXi& classes, const VectorXd& y,
+                                     const std::vector<double>& sample_weight, const std::string& mode,
+                                     const std::vector<int>& labels, const std::vector<double>& values) {
+    const int n_classes = static_cast<int>(classes.size());
+    std::vector<double> multiplier(static_cast<size_t>(n_classes), 1.0);
+    if (mode == "none" || mode.empty()) {
+        return multiplier;
+    }
+    if (mode == "balanced") {
+        std::vector<double> counts(static_cast<size_t>(n_classes), 0.0);
+        double total = 0.0;
+        for (int row = 0; row < y.size(); ++row) {
+            const double weight = sample_weight[static_cast<size_t>(row)];
+            if (!(weight > 0.0)) {
+                continue;
+            }
+            const int label = static_cast<int>(std::lround(y(row)));
+            for (int cls = 0; cls < n_classes; ++cls) {
+                if (classes(cls) == label) {
+                    counts[static_cast<size_t>(cls)] += weight;
+                    total += weight;
+                    break;
+                }
+            }
+        }
+        for (int cls = 0; cls < n_classes; ++cls) {
+            if (!(counts[static_cast<size_t>(cls)] > 0.0)) {
+                throw std::invalid_argument("class_weight balanced requires every class to have positive weight");
+            }
+            multiplier[static_cast<size_t>(cls)] =
+                total / (static_cast<double>(n_classes) * counts[static_cast<size_t>(cls)]);
+        }
+        return multiplier;
+    }
+    if (mode != "dict") {
+        throw std::invalid_argument("class_weight must be None, 'balanced', or a dict");
+    }
+    int matched = 0;
+    std::vector<char> seen(labels.size(), 0);
+    for (int cls = 0; cls < n_classes; ++cls) {
+        const auto found = std::find(labels.begin(), labels.end(), classes(cls));
+        if (found == labels.end()) {
+            continue;
+        }
+        const size_t offset = static_cast<size_t>(std::distance(labels.begin(), found));
+        multiplier[static_cast<size_t>(cls)] = values[offset];
+        seen[offset] = 1;
+        ++matched;
+    }
+    if ((n_classes - matched) > 0 && matched != static_cast<int>(labels.size())) {
+        throw std::invalid_argument("class_weight is missing a class label that is present in y");
+    }
+    return multiplier;
+}
+
+MatrixXd ovr_from_ovo(const MatrixXd& ovo, int n_classes) {
+    const int n_samples = static_cast<int>(ovo.rows());
+    MatrixXd votes = MatrixXd::Zero(n_samples, n_classes);
+    MatrixXd confidence = MatrixXd::Zero(n_samples, n_classes);
+    int pair = 0;
+    for (int first = 0; first < n_classes; ++first) {
+        for (int second = first + 1; second < n_classes; ++second) {
+            for (int row = 0; row < n_samples; ++row) {
+                const double decision = ovo(row, pair);
+                const double signed_confidence = -decision;
+                confidence(row, first) -= signed_confidence;
+                confidence(row, second) += signed_confidence;
+                if (decision < 0.0) {
+                    votes(row, second) += 1.0;
+                } else {
+                    votes(row, first) += 1.0;
+                }
+            }
+            ++pair;
+        }
+    }
+    MatrixXd transformed(n_samples, n_classes);
+    for (int row = 0; row < n_samples; ++row) {
+        for (int cls = 0; cls < n_classes; ++cls) {
+            const double value = confidence(row, cls);
+            transformed(row, cls) = votes(row, cls) + value / (3.0 * (std::abs(value) + 1.0));
+        }
+    }
+    return transformed;
+}
+
+VectorXd flatten_matrix(const MatrixXd& matrix) {
+    VectorXd flat(matrix.rows() * matrix.cols());
+    for (int row = 0; row < matrix.rows(); ++row) {
+        for (int col = 0; col < matrix.cols(); ++col) {
+            flat(row * static_cast<int>(matrix.cols()) + col) = matrix(row, col);
+        }
+    }
+    return flat;
+}
+
+}  // namespace
+
 // SVR implementation
 SVR::SVR(double C, double epsilon, int max_iter, double lr, int random_state,
-         const std::string& kernel, double gamma, double degree, double coef0, double tol)
+         const std::string& kernel, double gamma, double degree, double coef0, double tol,
+         bool shrinking, double cache_size)
     : C_(C), epsilon_(epsilon), kernel_(kernel), gamma_(gamma), degree_(degree), coef0_(coef0),
-      max_iter_(max_iter), lr_(lr), random_state_(random_state), tol_(tol) {}
+      max_iter_(max_iter), lr_(lr), random_state_(random_state), tol_(tol), shrinking_(shrinking),
+      cache_size_(cache_size) {}
 
 double SVR::kernel_between(const VectorXd& left, const VectorXd& right) const {
     return kernel_value(left, right, kernel_, gamma_, degree_, coef0_);
 }
 
 Estimator& SVR::fit(const MatrixXd& X, const VectorXd& y) {
+    return fit(X, y, VectorXd());
+}
+
+Estimator& SVR::fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight) {
     validation::check_X_y(X, y);
     if (C_ <= 0.0) {
         throw std::invalid_argument("C must be positive");
@@ -1449,34 +1576,58 @@ Estimator& SVR::fit(const MatrixXd& X, const VectorXd& y) {
     if (tol_ <= 0.0) {
         throw std::invalid_argument("tol must be positive");
     }
+    if (!(cache_size_ > 0.0)) {
+        throw std::invalid_argument("cache_size must be positive");
+    }
     gamma_ = scaled_gamma(gamma_, X);
 
-    const int n_samples = static_cast<int>(X.rows());
+    const std::vector<double> row_weight = positive_sample_weight(sample_weight, static_cast<int>(X.rows()));
+    std::vector<int> keep;
+    keep.reserve(row_weight.size());
+    for (int row = 0; row < static_cast<int>(row_weight.size()); ++row) {
+        if (row_weight[static_cast<size_t>(row)] > 0.0) {
+            keep.push_back(row);
+        }
+    }
+    if (keep.empty()) {
+        throw std::invalid_argument("sample_weight must contain a positive value");
+    }
+    const int n_samples = static_cast<int>(keep.size());
+    MatrixXd kept(n_samples, X.cols());
+    VectorXd kept_y(n_samples);
+    for (int row = 0; row < n_samples; ++row) {
+        kept.row(row) = X.row(keep[static_cast<size_t>(row)]);
+        kept_y(row) = y(keep[static_cast<size_t>(row)]);
+    }
     MatrixXd doubled(2 * n_samples, X.cols());
-    doubled.topRows(n_samples) = X;
-    doubled.bottomRows(n_samples) = X;
+    doubled.topRows(n_samples) = kept;
+    doubled.bottomRows(n_samples) = kept;
     std::vector<signed char> signs(static_cast<size_t>(2 * n_samples));
     std::vector<double> linear(static_cast<size_t>(2 * n_samples));
+    std::vector<double> upper(static_cast<size_t>(2 * n_samples));
     for (int i = 0; i < n_samples; ++i) {
+        const double penalty = row_weight[static_cast<size_t>(keep[static_cast<size_t>(i)])] * C_;
         signs[static_cast<size_t>(i)] = 1;
         signs[static_cast<size_t>(i + n_samples)] = -1;
-        linear[static_cast<size_t>(i)] = epsilon_ - y(i);
-        linear[static_cast<size_t>(i + n_samples)] = epsilon_ + y(i);
+        linear[static_cast<size_t>(i)] = epsilon_ - kept_y(i);
+        linear[static_cast<size_t>(i + n_samples)] = epsilon_ + kept_y(i);
+        upper[static_cast<size_t>(i)] = penalty;
+        upper[static_cast<size_t>(i + n_samples)] = penalty;
     }
     SmoModel solved = solve_c_svc(doubled, signs, C_, tol_, max_iter_,
                                   [this](const VectorXd& left, const VectorXd& right) {
                                       return kernel_between(left, right);
-                                  }, linear);
+                                  }, linear, {}, false, shrinking_, cache_size_, upper);
     alpha_.resize(n_samples);
     for (int i = 0; i < n_samples; ++i) {
-        const double upper = solved.dual(i);
+        const double upper_coef = solved.dual(i);
         const double lower = -solved.dual(i + n_samples);
-        alpha_(i) = upper - lower;
+        alpha_(i) = upper_coef - lower;
     }
     b_ = -solved.rho;
-    X_train_ = X;
+    X_train_ = kept;
     if (kernel_ == "linear") {
-        w_ = X.transpose() * alpha_;
+        w_ = kept.transpose() * alpha_;
     } else {
         w_.resize(0);
     }
@@ -1518,7 +1669,10 @@ Params SVR::get_params() const {
         {"coef0", std::to_string(coef0_)},
         {"max_iter", std::to_string(max_iter_)},
         {"lr", std::to_string(lr_)},
-        {"random_state", std::to_string(random_state_)}
+        {"random_state", std::to_string(random_state_)},
+        {"tol", std::to_string(tol_)},
+        {"shrinking", shrinking_ ? "true" : "false"},
+        {"cache_size", std::to_string(cache_size_)}
     };
 }
 
@@ -1532,18 +1686,30 @@ Estimator& SVR::set_params(const Params& params) {
     max_iter_ = utils::get_param_int(params, "max_iter", max_iter_);
     lr_ = utils::get_param_double(params, "lr", lr_);
     random_state_ = utils::get_param_int(params, "random_state", random_state_);
+    tol_ = utils::get_param_double(params, "tol", tol_);
+    shrinking_ = utils::get_param_bool(params, "shrinking", shrinking_);
+    cache_size_ = utils::get_param_double(params, "cache_size", cache_size_);
     return *this;
 }
 
 VectorXd solve_l2r_svr_dual(const MatrixXd& X, const VectorXd& y, double C, double epsilon,
-                            bool squared_loss, double tol, int max_iter, LiblinearRng& rng) {
+                            bool squared_loss, double tol, int max_iter, LiblinearRng& rng,
+                            const std::vector<double>& sample_weight) {
     const int n_samples = static_cast<int>(X.rows());
     const int n_features = static_cast<int>(X.cols());
     const double infinity = std::numeric_limits<double>::infinity();
     std::vector<double> beta(n_samples, 0.0);
     std::vector<double> qd(n_samples, 0.0);
-    std::vector<double> lambda(n_samples, squared_loss ? 0.5 / C : 0.0);
-    std::vector<double> upper(n_samples, squared_loss ? infinity : C);
+    std::vector<double> lambda(n_samples, 0.0);
+    std::vector<double> upper(n_samples, infinity);
+    for (int row = 0; row < n_samples; ++row) {
+        const double weighted = sample_weight[static_cast<size_t>(row)] * C;
+        if (squared_loss) {
+            lambda[static_cast<size_t>(row)] = 0.5 / weighted;
+        } else {
+            upper[static_cast<size_t>(row)] = weighted;
+        }
+    }
     std::vector<int> index(n_samples);
     VectorXd weights = VectorXd::Zero(n_features);
     for (int i = 0; i < n_samples; ++i) {
@@ -1657,6 +1823,10 @@ LinearSVR::LinearSVR(double C, double epsilon, int max_iter, double lr, int rand
       tol_(tol), fit_intercept_(fit_intercept), intercept_scaling_(intercept_scaling), loss_(loss), dual_(dual) {}
 
 Estimator& LinearSVR::fit(const MatrixXd& X, const VectorXd& y) {
+    return fit(X, y, VectorXd());
+}
+
+Estimator& LinearSVR::fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight) {
     validation::check_X_y(X, y);
     if (C_ <= 0.0) {
         throw std::invalid_argument("C must be positive");
@@ -1678,16 +1848,42 @@ Estimator& LinearSVR::fit(const MatrixXd& X, const VectorXd& y) {
         throw std::invalid_argument("intercept_scaling must be greater than 0 when fit_intercept is true");
     }
 
+    VectorXd row_weight = sample_weight.size() == 0 ? VectorXd::Ones(y.size()) : sample_weight;
+    if (row_weight.size() != y.size()) {
+        throw std::invalid_argument("sample_weight must have one value per sample");
+    }
+    std::vector<int> keep;
+    keep.reserve(static_cast<size_t>(y.size()));
+    for (int row = 0; row < row_weight.size(); ++row) {
+        if (!(row_weight(row) >= 0.0)) {
+            throw std::invalid_argument("sample_weight must be non-negative");
+        }
+        if (row_weight(row) > 0.0) {
+            keep.push_back(row);
+        }
+    }
+    if (keep.empty()) {
+        throw std::invalid_argument("sample_weight must contain a positive value");
+    }
+
     const int n_features = static_cast<int>(X.cols());
-    MatrixXd design = X;
-    if (fit_intercept_) {
-        design.conservativeResize(X.rows(), n_features + 1);
-        design.col(n_features).setConstant(intercept_scaling_);
+    const int n_kept = static_cast<int>(keep.size());
+    MatrixXd design(n_kept, fit_intercept_ ? n_features + 1 : n_features);
+    VectorXd target(n_kept);
+    std::vector<double> kept_weight(static_cast<size_t>(n_kept));
+    for (int row = 0; row < n_kept; ++row) {
+        const int source = keep[static_cast<size_t>(row)];
+        design.row(row).head(n_features) = X.row(source);
+        if (fit_intercept_) {
+            design(row, n_features) = intercept_scaling_;
+        }
+        target(row) = y(source);
+        kept_weight[static_cast<size_t>(row)] = row_weight(source);
     }
     LiblinearRng rng(liblinear_seed(random_state_));
     const bool primal = use_primal_solver(dual_, static_cast<int>(X.rows()), n_features, squared, loss_);
-    VectorXd weights = primal ? solve_l2r_l2_svr_primal(design, y, C_, epsilon_, tol_, max_iter_)
-                              : solve_l2r_svr_dual(design, y, C_, epsilon_, squared, tol_, max_iter_, rng);
+    VectorXd weights = primal ? solve_l2r_l2_svr_primal(design, target, C_, epsilon_, tol_, max_iter_, kept_weight)
+                              : solve_l2r_svr_dual(design, target, C_, epsilon_, squared, tol_, max_iter_, rng, kept_weight);
     w_ = weights.head(n_features);
     b_ = fit_intercept_ ? intercept_scaling_ * weights(n_features) : 0.0;
     fitted_ = true;
@@ -1748,15 +1944,25 @@ Estimator& LinearSVR::set_params(const Params& params) {
 
 // NuSVC implementation
 NuSVC::NuSVC(double nu, int max_iter, double lr, int random_state, const std::string& kernel,
-             double gamma, double degree, double coef0, double tol, bool probability)
+             double gamma, double degree, double coef0, double tol, bool probability, bool shrinking,
+             double cache_size, const std::string& class_weight, const std::vector<int>& class_weight_labels,
+             const std::vector<double>& class_weight_values, const std::string& decision_function_shape,
+             bool break_ties)
     : nu_(nu), max_iter_(max_iter), lr_(lr), random_state_(random_state), kernel_(kernel),
-      gamma_(gamma), degree_(degree), coef0_(coef0), tol_(tol), probability_(probability) {}
+      gamma_(gamma), degree_(degree), coef0_(coef0), tol_(tol), probability_(probability),
+      shrinking_(shrinking), cache_size_(cache_size), class_weight_(class_weight),
+      class_weight_labels_(class_weight_labels), class_weight_values_(class_weight_values),
+      decision_function_shape_(decision_function_shape), break_ties_(break_ties) {}
 
 double NuSVC::kernel_between(const VectorXd& left, const VectorXd& right) const {
     return kernel_value(left, right, kernel_, gamma_, degree_, coef0_);
 }
 
 Estimator& NuSVC::fit(const MatrixXd& X, const VectorXd& y) {
+    return fit(X, y, VectorXd());
+}
+
+Estimator& NuSVC::fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight) {
     validation::check_X_y(X, y);
     if (nu_ <= 0.0 || nu_ > 1.0) {
         throw std::invalid_argument("nu must be in (0, 1]");
@@ -1766,6 +1972,12 @@ Estimator& NuSVC::fit(const MatrixXd& X, const VectorXd& y) {
     }
     if (tol_ <= 0.0) {
         throw std::invalid_argument("tol must be positive");
+    }
+    if (!(cache_size_ > 0.0)) {
+        throw std::invalid_argument("cache_size must be positive");
+    }
+    if (decision_function_shape_ != "ovr" && decision_function_shape_ != "ovo") {
+        throw std::invalid_argument("decision_function_shape must be 'ovr' or 'ovo'");
     }
     X_train_ = X;
     classes_ = unique_classes_from_y(y);
@@ -1779,8 +1991,18 @@ Estimator& NuSVC::fit(const MatrixXd& X, const VectorXd& y) {
     const int n_pairs = n_classes * (n_classes - 1) / 2;
     pair_coef_ = MatrixXd::Zero(n_pairs, n_samples);
     pair_rho_ = VectorXd::Zero(n_pairs);
+    const std::vector<double> row_weight = positive_sample_weight(sample_weight, n_samples);
+    const std::vector<double> multipliers =
+        class_multipliers(classes_, y, row_weight, class_weight_, class_weight_labels_, class_weight_values_);
+    class_weight_fitted_ = VectorXd::Ones(n_classes);
+    for (int cls = 0; cls < n_classes; ++cls) {
+        class_weight_fitted_(cls) = multipliers[static_cast<size_t>(cls)];
+    }
     std::vector<std::vector<int>> members(static_cast<size_t>(n_classes));
     for (int i = 0; i < n_samples; ++i) {
+        if (!(row_weight[static_cast<size_t>(i)] > 0.0)) {
+            continue;
+        }
         const int label = static_cast<int>(std::lround(y(i)));
         for (int cls = 0; cls < n_classes; ++cls) {
             if (classes_(cls) == label) {
@@ -1805,26 +2027,33 @@ Estimator& NuSVC::fit(const MatrixXd& X, const VectorXd& y) {
             std::vector<int> origin(static_cast<size_t>(pair_rows));
             std::vector<double> linear(static_cast<size_t>(pair_rows), 0.0);
             std::vector<double> initial(static_cast<size_t>(pair_rows), 0.0);
-            double positive_mass = nu_ * static_cast<double>(pair_rows) / 2.0;
-            double negative_mass = positive_mass;
+            std::vector<double> box(static_cast<size_t>(pair_rows), 1.0);
             int row = 0;
             for (int index : positive) {
                 subset.row(row) = X.row(index);
                 signed_y[static_cast<size_t>(row)] = 1;
                 origin[static_cast<size_t>(row)] = index;
-                const double taken = std::min(1.0, positive_mass);
-                initial[static_cast<size_t>(row)] = taken;
-                positive_mass -= taken;
+                box[static_cast<size_t>(row)] = row_weight[static_cast<size_t>(index)] * multipliers[static_cast<size_t>(first)];
                 ++row;
             }
             for (int index : negative) {
                 subset.row(row) = X.row(index);
                 signed_y[static_cast<size_t>(row)] = -1;
                 origin[static_cast<size_t>(row)] = index;
-                const double taken = std::min(1.0, negative_mass);
-                initial[static_cast<size_t>(row)] = taken;
-                negative_mass -= taken;
+                box[static_cast<size_t>(row)] = row_weight[static_cast<size_t>(index)] * multipliers[static_cast<size_t>(second)];
                 ++row;
+            }
+            double nu_mass = 0.0;
+            for (double bound : box) {
+                nu_mass += nu_ * bound;
+            }
+            double positive_mass = nu_mass / 2.0;
+            double negative_mass = positive_mass;
+            for (int sample = 0; sample < pair_rows; ++sample) {
+                double& remaining = signed_y[static_cast<size_t>(sample)] > 0 ? positive_mass : negative_mass;
+                const double taken = std::min(box[static_cast<size_t>(sample)], remaining);
+                initial[static_cast<size_t>(sample)] = taken;
+                remaining -= taken;
             }
             if (probability_) {
                 fold_rng.seed(platt_seed);
@@ -1909,7 +2138,7 @@ Estimator& NuSVC::fit(const MatrixXd& X, const VectorXd& y) {
                         const SmoModel fold_model = solve_c_svc(
                             ordered, ordered_labels, 1.0, tol_, max_iter_,
                             [this](const VectorXd& left, const VectorXd& right) { return kernel_between(left, right); },
-                            fold_linear, fold_initial, true);
+                            fold_linear, fold_initial, true, shrinking_, cache_size_);
                         const double scale = fold_model.nu_sum;
                         for (int index = begin; index < end; ++index) {
                             const VectorXd query = subset.row(permutation[static_cast<size_t>(index)]);
@@ -1931,7 +2160,7 @@ Estimator& NuSVC::fit(const MatrixXd& X, const VectorXd& y) {
             SmoModel solved = solve_c_svc(subset, signed_y, 1.0, tol_, max_iter_,
                                           [this](const VectorXd& left, const VectorXd& right) {
                                               return kernel_between(left, right);
-                                          }, linear, initial, true);
+                                          }, linear, initial, true, shrinking_, cache_size_, box);
             if (!(solved.nu_sum > 0.0)) {
                 throw std::invalid_argument("nu is infeasible for this class pair");
             }
@@ -2018,8 +2247,48 @@ MatrixXd NuSVC::predict_proba(const MatrixXd& X) const {
     return votes;
 }
 
-VectorXi NuSVC::predict_classes(const MatrixXd& X) const {
+MatrixXd NuSVC::ovo_scores(const MatrixXd& X) const {
     const int n_classes = static_cast<int>(classes_.size());
+    const int n_pairs = n_classes * (n_classes - 1) / 2;
+    MatrixXd scores(X.rows(), std::max(n_pairs, 1));
+    for (int pair = 0; pair < n_pairs; ++pair) {
+        scores.col(pair) = pair_scores(X, pair);
+    }
+    return scores;
+}
+
+MatrixXd NuSVC::decision_matrix(const MatrixXd& X) const {
+    MatrixXd ovo = ovo_scores(X);
+    if (classes_.size() <= 2) {
+        MatrixXd binary(X.rows(), 1);
+        binary.col(0) = -ovo.col(0);
+        return binary;
+    }
+    if (decision_function_shape_ == "ovo") {
+        return ovo;
+    }
+    return ovr_from_ovo(ovo, static_cast<int>(classes_.size()));
+}
+
+MatrixXd NuSVC::predict_log_proba(const MatrixXd& X) const {
+    return predict_proba(X).array().log().matrix();
+}
+
+VectorXi NuSVC::predict_classes(const MatrixXd& X) const {
+    if (break_ties_ && decision_function_shape_ == "ovo") {
+        throw std::invalid_argument("break_ties must be False when decision_function_shape is 'ovo'");
+    }
+    const int n_classes = static_cast<int>(classes_.size());
+    if (break_ties_ && decision_function_shape_ == "ovr" && n_classes > 2) {
+        const MatrixXd decisions = decision_matrix(X);
+        VectorXi predicted(decisions.rows());
+        for (int row = 0; row < decisions.rows(); ++row) {
+            Eigen::Index best = 0;
+            decisions.row(row).maxCoeff(&best);
+            predicted(row) = classes_(static_cast<int>(best));
+        }
+        return predicted;
+    }
     MatrixXd votes = MatrixXd::Zero(X.rows(), n_classes);
     int pair = 0;
     for (int first = 0; first < n_classes; ++first) {
@@ -2045,11 +2314,12 @@ VectorXi NuSVC::predict_classes(const MatrixXd& X) const {
 }
 
 VectorXd NuSVC::decision_function(const MatrixXd& X) const {
-    VectorXd scores = pair_scores(X, 0);
-    if (classes_.size() == 2) {
+    if (classes_.size() <= 2) {
+        VectorXd scores = pair_scores(X, 0);
         scores *= -1.0;
+        return scores;
     }
-    return scores;
+    return flatten_matrix(decision_matrix(X));
 }
 
 Params NuSVC::get_params() const {
@@ -2063,7 +2333,12 @@ Params NuSVC::get_params() const {
         {"tol", std::to_string(tol_)},
         {"lr", std::to_string(lr_)},
         {"random_state", std::to_string(random_state_)},
-        {"probability", probability_ ? "true" : "false"}
+        {"probability", probability_ ? "true" : "false"},
+        {"shrinking", shrinking_ ? "true" : "false"},
+        {"cache_size", std::to_string(cache_size_)},
+        {"class_weight", class_weight_},
+        {"decision_function_shape", decision_function_shape_},
+        {"break_ties", break_ties_ ? "true" : "false"}
     };
 }
 
@@ -2083,20 +2358,30 @@ Estimator& NuSVC::set_params(const Params& params) {
     } else if (probability == "false") {
         probability_ = false;
     }
+    shrinking_ = utils::get_param_bool(params, "shrinking", shrinking_);
+    cache_size_ = utils::get_param_double(params, "cache_size", cache_size_);
+    class_weight_ = utils::get_param_string(params, "class_weight", class_weight_);
+    decision_function_shape_ = utils::get_param_string(params, "decision_function_shape", decision_function_shape_);
+    break_ties_ = utils::get_param_bool(params, "break_ties", break_ties_);
     return *this;
 }
 
 // NuSVR implementation
 NuSVR::NuSVR(double nu, double C, int max_iter, double lr, int random_state, const std::string& kernel,
-             double gamma, double degree, double coef0, double tol)
+             double gamma, double degree, double coef0, double tol, bool shrinking, double cache_size)
     : nu_(nu), C_(C), max_iter_(max_iter), lr_(lr), random_state_(random_state), kernel_(kernel),
-      gamma_(gamma), degree_(degree), coef0_(coef0), tol_(tol) {}
+      gamma_(gamma), degree_(degree), coef0_(coef0), tol_(tol), shrinking_(shrinking),
+      cache_size_(cache_size) {}
 
 double NuSVR::kernel_between(const VectorXd& left, const VectorXd& right) const {
     return kernel_value(left, right, kernel_, gamma_, degree_, coef0_);
 }
 
 Estimator& NuSVR::fit(const MatrixXd& X, const VectorXd& y) {
+    return fit(X, y, VectorXd());
+}
+
+Estimator& NuSVR::fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight) {
     validation::check_X_y(X, y);
     if (nu_ <= 0.0 || nu_ > 1.0) {
         throw std::invalid_argument("nu must be in (0, 1]");
@@ -2110,40 +2395,65 @@ Estimator& NuSVR::fit(const MatrixXd& X, const VectorXd& y) {
     if (tol_ <= 0.0) {
         throw std::invalid_argument("tol must be positive");
     }
+    if (!(cache_size_ > 0.0)) {
+        throw std::invalid_argument("cache_size must be positive");
+    }
     gamma_ = scaled_gamma(gamma_, X);
 
-    const int n_samples = static_cast<int>(X.rows());
+    const std::vector<double> row_weight = positive_sample_weight(sample_weight, static_cast<int>(X.rows()));
+    std::vector<int> keep;
+    for (int row = 0; row < static_cast<int>(row_weight.size()); ++row) {
+        if (row_weight[static_cast<size_t>(row)] > 0.0) {
+            keep.push_back(row);
+        }
+    }
+    if (keep.empty()) {
+        throw std::invalid_argument("sample_weight must contain a positive value");
+    }
+    const int n_samples = static_cast<int>(keep.size());
+    MatrixXd kept(n_samples, X.cols());
+    VectorXd kept_y(n_samples);
+    std::vector<double> box(static_cast<size_t>(2 * n_samples));
+    double sum = 0.0;
+    for (int i = 0; i < n_samples; ++i) {
+        kept.row(i) = X.row(keep[static_cast<size_t>(i)]);
+        kept_y(i) = y(keep[static_cast<size_t>(i)]);
+        const double penalty = row_weight[static_cast<size_t>(keep[static_cast<size_t>(i)])] * C_;
+        box[static_cast<size_t>(i)] = penalty;
+        box[static_cast<size_t>(i + n_samples)] = penalty;
+        sum += penalty * nu_;
+    }
+    sum /= 2.0;
     MatrixXd doubled(2 * n_samples, X.cols());
-    doubled.topRows(n_samples) = X;
-    doubled.bottomRows(n_samples) = X;
+    doubled.topRows(n_samples) = kept;
+    doubled.bottomRows(n_samples) = kept;
     std::vector<signed char> signs(static_cast<size_t>(2 * n_samples));
     std::vector<double> linear(static_cast<size_t>(2 * n_samples));
     std::vector<double> initial(static_cast<size_t>(2 * n_samples), 0.0);
-    double mass = nu_ * C_ * static_cast<double>(n_samples) / 2.0;
     for (int i = 0; i < n_samples; ++i) {
-        const double taken = std::min(mass, C_);
+        const double taken = std::min(sum, box[static_cast<size_t>(i)]);
         initial[static_cast<size_t>(i)] = taken;
         initial[static_cast<size_t>(i + n_samples)] = taken;
-        mass -= taken;
+        sum -= taken;
         signs[static_cast<size_t>(i)] = 1;
         signs[static_cast<size_t>(i + n_samples)] = -1;
-        linear[static_cast<size_t>(i)] = -y(i);
-        linear[static_cast<size_t>(i + n_samples)] = y(i);
+        linear[static_cast<size_t>(i)] = -kept_y(i);
+        linear[static_cast<size_t>(i + n_samples)] = kept_y(i);
     }
     SmoModel solved = solve_c_svc(doubled, signs, C_, tol_, max_iter_,
                                   [this](const VectorXd& left, const VectorXd& right) {
                                       return kernel_between(left, right);
-                                  }, linear, initial, true);
+                                  }, linear, initial, true, shrinking_, cache_size_, box);
     alpha_.resize(n_samples);
     for (int i = 0; i < n_samples; ++i) {
-        const double upper = solved.dual(i);
+        const double upper_coef = solved.dual(i);
         const double lower = -solved.dual(i + n_samples);
-        alpha_(i) = upper - lower;
+        alpha_(i) = upper_coef - lower;
     }
     b_ = -solved.rho;
-    X_train_ = X;
+    X_train_ = kept;
     if (kernel_ == "linear") {
-        w_ = X.transpose() * alpha_;
+        w_ = kept.transpose() * alpha_;
     } else {
         w_.resize(0);
     }
@@ -2184,7 +2494,9 @@ Params NuSVR::get_params() const {
         {"max_iter", std::to_string(max_iter_)},
         {"tol", std::to_string(tol_)},
         {"lr", std::to_string(lr_)},
-        {"random_state", std::to_string(random_state_)}
+        {"random_state", std::to_string(random_state_)},
+        {"shrinking", shrinking_ ? "true" : "false"},
+        {"cache_size", std::to_string(cache_size_)}
     };
 }
 
@@ -2197,19 +2509,27 @@ Estimator& NuSVR::set_params(const Params& params) {
     tol_ = utils::get_param_double(params, "tol", tol_);
     lr_ = utils::get_param_double(params, "lr", lr_);
     random_state_ = utils::get_param_int(params, "random_state", random_state_);
+    shrinking_ = utils::get_param_bool(params, "shrinking", shrinking_);
+    cache_size_ = utils::get_param_double(params, "cache_size", cache_size_);
     return *this;
 }
 
 // OneClassSVM implementation
 OneClassSVM::OneClassSVM(double nu, double gamma, const std::string& kernel,
-                         int max_iter, double lr, int random_state, double tol)
-    : nu_(nu), gamma_(gamma), max_iter_(max_iter), lr_(lr), random_state_(random_state), tol_(tol) {
+                         int max_iter, double lr, int random_state, double tol,
+                         double degree, double coef0, bool shrinking, double cache_size)
+    : nu_(nu), gamma_(gamma), max_iter_(max_iter), lr_(lr), random_state_(random_state), tol_(tol),
+      degree_(degree), coef0_(coef0), shrinking_(shrinking), cache_size_(cache_size) {
     if (kernel == "linear") {
         kernel_ = Kernel::LINEAR;
     } else if (kernel == "rbf") {
         kernel_ = Kernel::RBF;
+    } else if (kernel == "poly") {
+        kernel_ = Kernel::POLY;
+    } else if (kernel == "sigmoid") {
+        kernel_ = Kernel::SIGMOID;
     } else {
-        kernel_ = Kernel::RBF;  // default to RBF
+        throw std::invalid_argument("kernel must be linear, poly, rbf, or sigmoid");
     }
 }
 
@@ -2226,14 +2546,21 @@ double OneClassSVM::kernel_function(const VectorXd& x1, const VectorXd& x2) cons
     switch (kernel_) {
         case Kernel::LINEAR:
             return linear_kernel(x1, x2);
+        case Kernel::POLY:
+            return std::pow(gamma_ * x1.dot(x2) + coef0_, degree_);
+        case Kernel::SIGMOID:
+            return std::tanh(gamma_ * x1.dot(x2) + coef0_);
         case Kernel::RBF:
             return rbf_kernel(x1, x2);
-        default:
-            return rbf_kernel(x1, x2);
     }
+    return rbf_kernel(x1, x2);
 }
 
 Estimator& OneClassSVM::fit(const MatrixXd& X, const VectorXd& y) {
+    return fit(X, y, VectorXd());
+}
+
+Estimator& OneClassSVM::fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight) {
     (void)y;
     validation::check_X(X);
     if (nu_ <= 0.0 || nu_ > 1.0) {
@@ -2242,22 +2569,45 @@ Estimator& OneClassSVM::fit(const MatrixXd& X, const VectorXd& y) {
     if (tol_ <= 0.0) {
         throw std::invalid_argument("tol must be positive");
     }
+    if (!(cache_size_ > 0.0)) {
+        throw std::invalid_argument("cache_size must be positive");
+    }
+    if (degree_ < 0.0) {
+        throw std::invalid_argument("degree must be non-negative");
+    }
     gamma_ = scaled_gamma(gamma_, X);
-    const int n_samples = static_cast<int>(X.rows());
+    const std::vector<double> row_weight = positive_sample_weight(sample_weight, static_cast<int>(X.rows()));
+    std::vector<int> keep;
+    for (int row = 0; row < static_cast<int>(row_weight.size()); ++row) {
+        if (row_weight[static_cast<size_t>(row)] > 0.0) {
+            keep.push_back(row);
+        }
+    }
+    if (keep.empty()) {
+        throw std::invalid_argument("sample_weight must contain a positive value");
+    }
+    const int n_samples = static_cast<int>(keep.size());
+    MatrixXd kept(n_samples, X.cols());
+    std::vector<double> box(static_cast<size_t>(n_samples));
+    double remaining = 0.0;
+    for (int i = 0; i < n_samples; ++i) {
+        kept.row(i) = X.row(keep[static_cast<size_t>(i)]);
+        box[static_cast<size_t>(i)] = row_weight[static_cast<size_t>(keep[static_cast<size_t>(i)])];
+        remaining += box[static_cast<size_t>(i)] * nu_;
+    }
     std::vector<signed char> labels(static_cast<size_t>(n_samples), 1);
     std::vector<double> linear(static_cast<size_t>(n_samples), 0.0);
     std::vector<double> initial(static_cast<size_t>(n_samples), 0.0);
-    double remaining = nu_ * static_cast<double>(n_samples);
     for (int i = 0; i < n_samples && remaining > 0.0; ++i) {
-        const double taken = std::min(1.0, remaining);
+        const double taken = std::min(box[static_cast<size_t>(i)], remaining);
         initial[static_cast<size_t>(i)] = taken;
         remaining -= taken;
     }
-    SmoModel solved = solve_c_svc(X, labels, 1.0, tol_, max_iter_,
+    SmoModel solved = solve_c_svc(kept, labels, 1.0, tol_, max_iter_,
                                   [this](const VectorXd& left, const VectorXd& right) {
                                       return kernel_function(left, right);
-                                  }, linear, initial);
-    support_vectors_ = X;
+                                  }, linear, initial, false, shrinking_, cache_size_, box);
+    support_vectors_ = kept;
     coefficients_ = solved.dual;
     rho_ = solved.rho;
     fitted_ = true;
@@ -2305,14 +2655,25 @@ VectorXd OneClassSVM::score_samples(const MatrixXd& X) const {
 }
 
 Params OneClassSVM::get_params() const {
-    std::string kernel_str = (kernel_ == Kernel::LINEAR) ? "linear" : "rbf";
+    std::string kernel_str = "rbf";
+    if (kernel_ == Kernel::LINEAR) {
+        kernel_str = "linear";
+    } else if (kernel_ == Kernel::POLY) {
+        kernel_str = "poly";
+    } else if (kernel_ == Kernel::SIGMOID) {
+        kernel_str = "sigmoid";
+    }
     return {
         {"nu", std::to_string(nu_)},
         {"gamma", std::to_string(gamma_)},
         {"kernel", kernel_str},
+        {"degree", std::to_string(degree_)},
+        {"coef0", std::to_string(coef0_)},
         {"max_iter", std::to_string(max_iter_)},
         {"lr", std::to_string(lr_)},
-        {"random_state", std::to_string(random_state_)}
+        {"random_state", std::to_string(random_state_)},
+        {"shrinking", shrinking_ ? "true" : "false"},
+        {"cache_size", std::to_string(cache_size_)}
     };
 }
 
@@ -2322,14 +2683,23 @@ Estimator& OneClassSVM::set_params(const Params& params) {
     max_iter_ = utils::get_param_int(params, "max_iter", max_iter_);
     lr_ = utils::get_param_double(params, "lr", lr_);
     random_state_ = utils::get_param_int(params, "random_state", random_state_);
+    degree_ = utils::get_param_double(params, "degree", degree_);
+    coef0_ = utils::get_param_double(params, "coef0", coef0_);
+    shrinking_ = utils::get_param_bool(params, "shrinking", shrinking_);
+    cache_size_ = utils::get_param_double(params, "cache_size", cache_size_);
     
-    // Handle kernel parameter
     auto it = params.find("kernel");
     if (it != params.end()) {
         if (it->second == "linear") {
             kernel_ = Kernel::LINEAR;
         } else if (it->second == "rbf") {
             kernel_ = Kernel::RBF;
+        } else if (it->second == "poly") {
+            kernel_ = Kernel::POLY;
+        } else if (it->second == "sigmoid") {
+            kernel_ = Kernel::SIGMOID;
+        } else {
+            throw std::invalid_argument("kernel must be linear, poly, rbf, or sigmoid");
         }
     }
     
@@ -2338,18 +2708,65 @@ Estimator& OneClassSVM::set_params(const Params& params) {
 
 SmoModel solve_c_svc(const MatrixXd& samples, const std::vector<signed char>& labels, double penalty,
                      double tol, int max_iter, const std::function<double(const VectorXd&, const VectorXd&)>& kernel,
-                     const std::vector<double>& linear, const std::vector<double>& initial_alpha, bool nu_mode) {
+                     const std::vector<double>& linear, const std::vector<double>& initial_alpha, bool nu_mode,
+                     bool shrinking, double cache_size_mb, const std::vector<double>& per_sample_upper) {
     const int n = static_cast<int>(samples.rows());
     constexpr double tau = 1e-12;
     const double infinity = std::numeric_limits<double>::infinity();
-    MatrixXd gram(n, n);
-    for (int i = 0; i < n; ++i) {
-        for (int j = i; j < n; ++j) {
-            const double value = kernel(samples.row(i), samples.row(j));
-            gram(i, j) = value;
-            gram(j, i) = value;
+    if (!(cache_size_mb > 0.0)) {
+        throw std::invalid_argument("cache_size must be positive");
+    }
+    const double cache_bytes = cache_size_mb * 1024.0 * 1024.0;
+    const double full_bytes = static_cast<double>(n) * static_cast<double>(std::max(n, 1)) * static_cast<double>(sizeof(double));
+    const bool materialize = cache_bytes >= full_bytes;
+    MatrixXd gram;
+    std::vector<int> row_index(static_cast<size_t>(n));
+    std::iota(row_index.begin(), row_index.end(), 0);
+    std::vector<std::vector<float>> cache_rows(static_cast<size_t>(n));
+    std::vector<int> cache_order;
+    const int cache_capacity = std::max(
+        1, static_cast<int>(cache_bytes / (static_cast<double>(std::max(n, 1)) * static_cast<double>(sizeof(float)))));
+    if (materialize) {
+        gram = MatrixXd(n, n);
+        for (int i = 0; i < n; ++i) {
+            for (int j = i; j < n; ++j) {
+                const double value = kernel(samples.row(i), samples.row(j));
+                gram(i, j) = value;
+                gram(j, i) = value;
+            }
         }
     }
+    auto invalidate_cache = [&]() {
+        for (auto& row : cache_rows) {
+            row.clear();
+        }
+        cache_order.clear();
+    };
+    auto ensure_cached_row = [&](int index) {
+        if (!cache_rows[static_cast<size_t>(index)].empty()) {
+            return;
+        }
+        if (static_cast<int>(cache_order.size()) >= cache_capacity) {
+            const int victim = cache_order.front();
+            cache_order.erase(cache_order.begin());
+            cache_rows[static_cast<size_t>(victim)].clear();
+        }
+        std::vector<float> row(static_cast<size_t>(n));
+        const int left = row_index[static_cast<size_t>(index)];
+        for (int column = 0; column < n; ++column) {
+            const int right = row_index[static_cast<size_t>(column)];
+            row[static_cast<size_t>(column)] = static_cast<float>(kernel(samples.row(left), samples.row(right)));
+        }
+        cache_rows[static_cast<size_t>(index)] = std::move(row);
+        cache_order.push_back(index);
+    };
+    auto kernel_at = [&](int left, int right) {
+        if (materialize) {
+            return gram(left, right);
+        }
+        ensure_cached_row(left);
+        return static_cast<double>(cache_rows[static_cast<size_t>(left)][static_cast<size_t>(right)]);
+    };
 
     std::vector<signed char> y = labels;
     std::vector<double> alpha = initial_alpha.empty() ? std::vector<double>(n, 0.0) : initial_alpha;
@@ -2361,9 +2778,12 @@ SmoModel solve_c_svc(const MatrixXd& samples, const std::vector<signed char>& la
     std::vector<char> status(n, 0);
     std::vector<int> active(n);
     for (int i = 0; i < n; ++i) {
-        diagonal[static_cast<size_t>(i)] = gram(i, i);
+        diagonal[static_cast<size_t>(i)] = kernel_at(i, i);
         active[static_cast<size_t>(i)] = i;
         status[static_cast<size_t>(i)] = 0;
+        if (per_sample_upper.size() == static_cast<size_t>(n)) {
+            upper[static_cast<size_t>(i)] = per_sample_upper[static_cast<size_t>(i)];
+        }
     }
 
     auto column = [&](int index, int length, std::vector<double>& out) {
@@ -2371,7 +2791,7 @@ SmoModel solve_c_svc(const MatrixXd& samples, const std::vector<signed char>& la
         const double sign_i = static_cast<double>(y[static_cast<size_t>(index)]);
         for (int j = 0; j < length; ++j) {
             out[static_cast<size_t>(j)] = static_cast<double>(static_cast<float>(
-                sign_i * static_cast<double>(y[static_cast<size_t>(j)]) * gram(index, j)));
+                sign_i * static_cast<double>(y[static_cast<size_t>(j)]) * kernel_at(index, j)));
         }
     };
 
@@ -2379,8 +2799,13 @@ SmoModel solve_c_svc(const MatrixXd& samples, const std::vector<signed char>& la
         if (left == right) {
             return;
         }
-        gram.row(left).swap(gram.row(right));
-        gram.col(left).swap(gram.col(right));
+        if (materialize) {
+            gram.row(left).swap(gram.row(right));
+            gram.col(left).swap(gram.col(right));
+        } else {
+            std::swap(row_index[static_cast<size_t>(left)], row_index[static_cast<size_t>(right)]);
+            invalidate_cache();
+        }
         std::swap(y[static_cast<size_t>(left)], y[static_cast<size_t>(right)]);
         std::swap(gradient[static_cast<size_t>(left)], gradient[static_cast<size_t>(right)]);
         std::swap(status[static_cast<size_t>(left)], status[static_cast<size_t>(right)]);
@@ -2710,10 +3135,12 @@ SmoModel solve_c_svc(const MatrixXd& samples, const std::vector<signed char>& la
     for (int iter = 0; max_iter < 0 || iter < max_iter; ++iter) {
         if (--counter == 0) {
             counter = std::min(n, 1000);
-            if (nu_mode) {
-                shrink_nu();
-            } else {
-                shrink();
+            if (shrinking) {
+                if (nu_mode) {
+                    shrink_nu();
+                } else {
+                    shrink();
+                }
             }
         }
         int first = 0;
@@ -3143,7 +3570,10 @@ void multiclass_probability(const std::vector<std::vector<double>>& pairwise, st
 }  // namespace
 
 SVC::SVC(const std::string& kernel, double C, int max_iter, double lr, int random_state,
-         double gamma, double degree, double coef0, double tol, bool probability)
+         double gamma, double degree, double coef0, double tol, bool probability,
+         bool shrinking, double cache_size, const std::string& class_weight,
+         const std::vector<int>& class_weight_labels, const std::vector<double>& class_weight_values,
+         const std::string& decision_function_shape, bool break_ties)
     : kernel_(kernel),
       C_(C),
       gamma_(gamma),
@@ -3153,13 +3583,24 @@ SVC::SVC(const std::string& kernel, double C, int max_iter, double lr, int rando
       lr_(lr),
       random_state_(random_state),
       tol_(tol),
-      probability_(probability) {}
+      probability_(probability),
+      shrinking_(shrinking),
+      cache_size_(cache_size),
+      class_weight_(class_weight),
+      class_weight_labels_(class_weight_labels),
+      class_weight_values_(class_weight_values),
+      decision_function_shape_(decision_function_shape),
+      break_ties_(break_ties) {}
 
 double SVC::kernel_between(const VectorXd& left, const VectorXd& right) const {
     return kernel_value(left, right, kernel_, gamma_, degree_, coef0_);
 }
 
 Estimator& SVC::fit(const MatrixXd& X, const VectorXd& y) {
+    return fit(X, y, VectorXd());
+}
+
+Estimator& SVC::fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight) {
     validation::check_X_y(X, y);
     if (C_ <= 0.0) {
         throw std::invalid_argument("C must be positive");
@@ -3169,6 +3610,12 @@ Estimator& SVC::fit(const MatrixXd& X, const VectorXd& y) {
     }
     if (tol_ <= 0.0) {
         throw std::invalid_argument("tol must be positive");
+    }
+    if (!(cache_size_ > 0.0)) {
+        throw std::invalid_argument("cache_size must be positive");
+    }
+    if (decision_function_shape_ != "ovr" && decision_function_shape_ != "ovo") {
+        throw std::invalid_argument("decision_function_shape must be 'ovr' or 'ovo'");
     }
     X_train_ = X;
     classes_ = unique_classes_from_y(y);
@@ -3182,8 +3629,18 @@ Estimator& SVC::fit(const MatrixXd& X, const VectorXd& y) {
     const int n_pairs = n_classes * (n_classes - 1) / 2;
     pair_coef_ = MatrixXd::Zero(n_pairs, n_samples);
     pair_rho_ = VectorXd::Zero(n_pairs);
+    const std::vector<double> row_weight = positive_sample_weight(sample_weight, n_samples);
+    const std::vector<double> multipliers =
+        class_multipliers(classes_, y, row_weight, class_weight_, class_weight_labels_, class_weight_values_);
+    class_weight_fitted_ = VectorXd::Ones(n_classes);
+    for (int cls = 0; cls < n_classes; ++cls) {
+        class_weight_fitted_(cls) = multipliers[static_cast<size_t>(cls)];
+    }
     std::vector<std::vector<int>> members(static_cast<size_t>(n_classes));
     for (int i = 0; i < n_samples; ++i) {
+        if (!(row_weight[static_cast<size_t>(i)] > 0.0)) {
+            continue;
+        }
         const int label = static_cast<int>(std::lround(y(i)));
         for (int cls = 0; cls < n_classes; ++cls) {
             if (classes_(cls) == label) {
@@ -3205,17 +3662,20 @@ Estimator& SVC::fit(const MatrixXd& X, const VectorXd& y) {
             MatrixXd subset(static_cast<int>(positive.size() + negative.size()), X.cols());
             std::vector<signed char> signed_y(positive.size() + negative.size());
             std::vector<int> origin(signed_y.size());
+            std::vector<double> box(signed_y.size(), C_);
             int row = 0;
             for (int index : positive) {
                 subset.row(row) = X.row(index);
                 signed_y[static_cast<size_t>(row)] = 1;
                 origin[static_cast<size_t>(row)] = index;
+                box[static_cast<size_t>(row)] = row_weight[static_cast<size_t>(index)] * multipliers[static_cast<size_t>(first)] * C_;
                 ++row;
             }
             for (int index : negative) {
                 subset.row(row) = X.row(index);
                 signed_y[static_cast<size_t>(row)] = -1;
                 origin[static_cast<size_t>(row)] = index;
+                box[static_cast<size_t>(row)] = row_weight[static_cast<size_t>(index)] * multipliers[static_cast<size_t>(second)] * C_;
                 ++row;
             }
             if (probability_) {
@@ -3283,18 +3743,33 @@ Estimator& SVC::fit(const MatrixXd& X, const VectorXd& y) {
                                 grouped.push_back(sample);
                             }
                         }
+                        std::vector<double> train_box(static_cast<size_t>(train_count));
+                        int box_cursor = 0;
+                        auto take_box = [&](int index) {
+                            train_box[static_cast<size_t>(box_cursor)] =
+                                box[static_cast<size_t>(permutation[static_cast<size_t>(index)])];
+                            ++box_cursor;
+                        };
+                        for (int index = 0; index < begin; ++index) {
+                            take_box(index);
+                        }
+                        for (int index = end; index < subset_count; ++index) {
+                            take_box(index);
+                        }
                         MatrixXd ordered(train_count, subset.cols());
                         std::vector<signed char> ordered_labels(static_cast<size_t>(train_count));
+                        std::vector<double> ordered_box(static_cast<size_t>(train_count));
                         for (int sample = 0; sample < train_count; ++sample) {
                             ordered.row(sample) = train.row(grouped[static_cast<size_t>(sample)]);
                             ordered_labels[static_cast<size_t>(sample)] =
                                 train_labels[static_cast<size_t>(grouped[static_cast<size_t>(sample)])] < 0 ? 1 : -1;
+                            ordered_box[static_cast<size_t>(sample)] = train_box[static_cast<size_t>(grouped[static_cast<size_t>(sample)])];
                         }
                         std::vector<double> fold_linear(static_cast<size_t>(train_count), -1.0);
                         const SmoModel fold_model = solve_c_svc(
                             ordered, ordered_labels, C_, tol_, max_iter_,
                             [this](const VectorXd& left, const VectorXd& right) { return kernel_between(left, right); },
-                            fold_linear);
+                            fold_linear, {}, false, shrinking_, cache_size_, ordered_box);
                         for (int index = begin; index < end; ++index) {
                             const VectorXd query = subset.row(permutation[static_cast<size_t>(index)]);
                             double value = 0.0;
@@ -3316,7 +3791,7 @@ Estimator& SVC::fit(const MatrixXd& X, const VectorXd& y) {
             SmoModel solved = solve_c_svc(subset, signed_y, C_, tol_, max_iter_,
                                           [this](const VectorXd& left, const VectorXd& right) {
                                               return kernel_between(left, right);
-                                          }, linear);
+                                          }, linear, {}, false, shrinking_, cache_size_, box);
             for (int i = 0; i < solved.dual.size(); ++i) {
                 pair_coef_(pair, origin[static_cast<size_t>(i)]) = solved.dual(i);
             }
@@ -3400,8 +3875,48 @@ MatrixXd SVC::predict_proba(const MatrixXd& X) const {
     return votes;
 }
 
-VectorXi SVC::predict_classes(const MatrixXd& X) const {
+MatrixXd SVC::ovo_scores(const MatrixXd& X) const {
     const int n_classes = static_cast<int>(classes_.size());
+    const int n_pairs = n_classes * (n_classes - 1) / 2;
+    MatrixXd scores(X.rows(), std::max(n_pairs, 1));
+    for (int pair = 0; pair < n_pairs; ++pair) {
+        scores.col(pair) = pair_scores(X, pair);
+    }
+    return scores;
+}
+
+MatrixXd SVC::decision_matrix(const MatrixXd& X) const {
+    MatrixXd ovo = ovo_scores(X);
+    if (classes_.size() <= 2) {
+        MatrixXd binary(X.rows(), 1);
+        binary.col(0) = -ovo.col(0);
+        return binary;
+    }
+    if (decision_function_shape_ == "ovo") {
+        return ovo;
+    }
+    return ovr_from_ovo(ovo, static_cast<int>(classes_.size()));
+}
+
+MatrixXd SVC::predict_log_proba(const MatrixXd& X) const {
+    return predict_proba(X).array().log().matrix();
+}
+
+VectorXi SVC::predict_classes(const MatrixXd& X) const {
+    if (break_ties_ && decision_function_shape_ == "ovo") {
+        throw std::invalid_argument("break_ties must be False when decision_function_shape is 'ovo'");
+    }
+    const int n_classes = static_cast<int>(classes_.size());
+    if (break_ties_ && decision_function_shape_ == "ovr" && n_classes > 2) {
+        const MatrixXd decisions = decision_matrix(X);
+        VectorXi predicted(decisions.rows());
+        for (int row = 0; row < decisions.rows(); ++row) {
+            Eigen::Index best = 0;
+            decisions.row(row).maxCoeff(&best);
+            predicted(row) = classes_(static_cast<int>(best));
+        }
+        return predicted;
+    }
     MatrixXd votes = MatrixXd::Zero(X.rows(), n_classes);
     int pair = 0;
     for (int first = 0; first < n_classes; ++first) {
@@ -3427,11 +3942,12 @@ VectorXi SVC::predict_classes(const MatrixXd& X) const {
 }
 
 VectorXd SVC::decision_function(const MatrixXd& X) const {
-    VectorXd scores = pair_scores(X, 0);
-    if (classes_.size() == 2) {
+    if (classes_.size() <= 2) {
+        VectorXd scores = pair_scores(X, 0);
         scores *= -1.0;
+        return scores;
     }
-    return scores;
+    return flatten_matrix(decision_matrix(X));
 }
 
 Params SVC::get_params() const {
@@ -3445,6 +3961,12 @@ Params SVC::get_params() const {
     params["lr"] = std::to_string(lr_);
     params["random_state"] = std::to_string(random_state_);
     params["probability"] = probability_ ? "true" : "false";
+    params["tol"] = std::to_string(tol_);
+    params["shrinking"] = shrinking_ ? "true" : "false";
+    params["cache_size"] = std::to_string(cache_size_);
+    params["class_weight"] = class_weight_;
+    params["decision_function_shape"] = decision_function_shape_;
+    params["break_ties"] = break_ties_ ? "true" : "false";
     return params;
 }
 
@@ -3463,6 +3985,12 @@ Estimator& SVC::set_params(const Params& params) {
     } else if (probability == "false") {
         probability_ = false;
     }
+    tol_ = utils::get_param_double(params, "tol", tol_);
+    shrinking_ = utils::get_param_bool(params, "shrinking", shrinking_);
+    cache_size_ = utils::get_param_double(params, "cache_size", cache_size_);
+    class_weight_ = utils::get_param_string(params, "class_weight", class_weight_);
+    decision_function_shape_ = utils::get_param_string(params, "decision_function_shape", decision_function_shape_);
+    break_ties_ = utils::get_param_bool(params, "break_ties", break_ties_);
     return *this;
 }
 

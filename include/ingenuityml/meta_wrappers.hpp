@@ -17,17 +17,22 @@ private:
     std::shared_ptr<Estimator> estimator_;
     double threshold_;
     int pos_label_;
+    std::string response_method_;
     bool fitted_ = false;
     std::vector<int> classes_;
 
     int positive_index() const;
+    std::string resolved_response() const;
+    VectorXd positive_scores(const MatrixXd& X) const;
 
 public:
-    FixedThresholdClassifier(std::shared_ptr<Estimator> estimator, double threshold = 0.5, int pos_label = -1);
+    FixedThresholdClassifier(std::shared_ptr<Estimator> estimator, double threshold = 0.5, int pos_label = -1,
+                             const std::string& response_method = "auto");
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     VectorXi predict_classes(const MatrixXd& X) const override;
     MatrixXd predict_proba(const MatrixXd& X) const override;
+    MatrixXd predict_log_proba(const MatrixXd& X) const;
     VectorXd decision_function(const MatrixXd& X) const override;
     Params get_params() const override;
     Estimator& set_params(const Params& params) override;
@@ -43,6 +48,7 @@ class TunedThresholdClassifierCV : public Estimator, public Classifier {
 private:
     std::shared_ptr<Estimator> estimator_;
     std::string scoring_;
+    std::string response_method_;
     int thresholds_;
     int cv_;
     bool fitted_ = false;
@@ -52,11 +58,12 @@ private:
 
 public:
     TunedThresholdClassifierCV(std::shared_ptr<Estimator> estimator, const std::string& scoring = "balanced_accuracy",
-                               int thresholds = 100, int cv = 5);
+                               int thresholds = 100, int cv = 5, const std::string& response_method = "auto");
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     VectorXi predict_classes(const MatrixXd& X) const override;
     MatrixXd predict_proba(const MatrixXd& X) const override;
+    MatrixXd predict_log_proba(const MatrixXd& X) const;
     VectorXd decision_function(const MatrixXd& X) const override;
     Params get_params() const override;
     Estimator& set_params(const Params& params) override;
@@ -76,6 +83,7 @@ public:
     explicit FrozenEstimator(std::shared_ptr<Estimator> estimator);
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const Params& fit_params);
     VectorXd predict(const MatrixXd& X) const override;
     MatrixXd transform(const MatrixXd& X) const;
     Params get_params() const override;

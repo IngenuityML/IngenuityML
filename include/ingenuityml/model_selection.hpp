@@ -8,6 +8,8 @@
 #include <random>
 #include <map>
 #include <memory>
+#include <cmath>
+#include <limits>
 
 namespace ingenuityml {
 namespace model_selection {
@@ -355,8 +357,20 @@ ValidationCurveResult validation_curve(Estimator& estimator, const MatrixXd& X, 
                                        const std::string& param_name, const VectorXd& param_range,
                                        const BaseCrossValidator& cv, const std::string& scoring = "r2");
 
+struct SearchCvResults {
+    std::vector<Params> params;
+    MatrixXd split_test_score;
+    VectorXd mean_test_score;
+    MatrixXd split_train_score;
+    VectorXd mean_train_score;
+};
+
 /**
- * Grid search cross-validation
+ * Grid search cross-validation.
+ * refit selects whether the best parameters are fit on the full data.
+ * error_score replaces a failed fold unless raise_on_error is set.
+ * return_train_score records training-fold scores in cv_results.
+ * Prediction helpers delegate to the refitted estimator.
  */
 class GridSearchCV {
 private:
@@ -366,16 +380,37 @@ private:
     std::string scoring_;
     int n_jobs_;
     bool verbose_;
+    bool refit_;
+    double error_score_;
+    bool return_train_score_;
+    bool raise_on_error_;
+    bool searched_ = false;
+    Params best_params_;
+    double best_score_ = -std::numeric_limits<double>::infinity();
+    SearchCvResults cv_results_;
+
+    void require_refit(const char* method) const;
+    double evaluate_candidate(const Params& params, const MatrixXd& X, const VectorXd& y, int candidate);
 
 public:
     GridSearchCV(Estimator& estimator, const std::vector<Params>& param_grid,
                 const BaseCrossValidator& cv, const std::string& scoring = "accuracy",
-                int n_jobs = 1, bool verbose = false);
+                int n_jobs = 1, bool verbose = false, bool refit = true,
+                double error_score = std::numeric_limits<double>::quiet_NaN(),
+                bool return_train_score = false, bool raise_on_error = false);
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y);
     VectorXd predict(const MatrixXd& X) const;
+    VectorXd decision_function(const MatrixXd& X) const;
+    MatrixXd predict_proba(const MatrixXd& X) const;
+    MatrixXd predict_log_proba(const MatrixXd& X) const;
+    MatrixXd transform(const MatrixXd& X) const;
+    MatrixXd inverse_transform(const MatrixXd& X) const;
+    VectorXd score_samples(const MatrixXd& X) const;
     Params best_params() const;
     double best_score() const;
+    const SearchCvResults& cv_results() const { return cv_results_; }
+    bool refit() const { return refit_; }
     
     // Parameter management
     Params get_params() const;
@@ -384,27 +419,59 @@ public:
 };
 
 /**
- * Random search cross-validation
+ * Random search cross-validation.
+ * A map of parameter lists is expanded like sklearn ParameterGrid and then
+ * sampled with NumPy RandomState via sklearn's sample_without_replacement.
  */
 class RandomizedSearchCV {
 private:
     Estimator& estimator_;
     std::vector<Params> param_distributions_;
+    std::map<std::string, std::vector<std::string>> distribution_lists_;
+    bool lists_mode_ = false;
     const BaseCrossValidator& cv_;
     std::string scoring_;
     int n_iter_;
     int n_jobs_;
     bool verbose_;
+    int random_state_;
+    bool refit_;
+    double error_score_;
+    bool return_train_score_;
+    bool raise_on_error_;
+    bool searched_ = false;
+    Params best_params_;
+    double best_score_ = -std::numeric_limits<double>::infinity();
+    SearchCvResults cv_results_;
+    std::vector<Params> sampled_;
+
+    void require_refit(const char* method) const;
+    std::vector<Params> draw_candidates() const;
 
 public:
     RandomizedSearchCV(Estimator& estimator, const std::vector<Params>& param_distributions,
                       const BaseCrossValidator& cv, const std::string& scoring = "accuracy",
-                      int n_iter = 10, int n_jobs = 1, bool verbose = false);
+                      int n_iter = 10, int n_jobs = 1, bool verbose = false, int random_state = -1,
+                      bool refit = true, double error_score = std::numeric_limits<double>::quiet_NaN(),
+                      bool return_train_score = false, bool raise_on_error = false);
+    RandomizedSearchCV(Estimator& estimator, const std::map<std::string, std::vector<std::string>>& param_distributions,
+                      const BaseCrossValidator& cv, const std::string& scoring = "accuracy",
+                      int n_iter = 10, int n_jobs = 1, bool verbose = false, int random_state = -1,
+                      bool refit = true, double error_score = std::numeric_limits<double>::quiet_NaN(),
+                      bool return_train_score = false, bool raise_on_error = false);
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y);
     VectorXd predict(const MatrixXd& X) const;
+    VectorXd decision_function(const MatrixXd& X) const;
+    MatrixXd predict_proba(const MatrixXd& X) const;
+    MatrixXd predict_log_proba(const MatrixXd& X) const;
+    MatrixXd transform(const MatrixXd& X) const;
+    MatrixXd inverse_transform(const MatrixXd& X) const;
+    VectorXd score_samples(const MatrixXd& X) const;
     Params best_params() const;
     double best_score() const;
+    const std::vector<Params>& sampled_params() const { return sampled_; }
+    const SearchCvResults& cv_results() const { return cv_results_; }
     
     // Parameter management
     Params get_params() const;

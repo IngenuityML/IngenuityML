@@ -16,6 +16,72 @@
 namespace ingenuityml {
 namespace neighbors {
 
+double neighbor_distance(const MatrixXd& left, Eigen::Index left_row, const MatrixXd& right, Eigen::Index right_row,
+                         const std::string& metric, double p, const VectorXd& weights) {
+    const Eigen::Index features = left.cols();
+    const bool weighted = weights.size() != 0;
+    if (weighted && weights.size() != features) {
+        throw std::invalid_argument("metric_params w must have one weight per feature");
+    }
+    std::string effective = metric;
+    if (metric == "minkowski" && !weighted) {
+        if (p == 1.0) {
+            effective = "manhattan";
+        } else if (p == 2.0) {
+            effective = "euclidean";
+        } else if (std::isinf(p)) {
+            effective = "chebyshev";
+        }
+    }
+    if (effective == "euclidean" && !weighted) {
+        return (left.row(left_row) - right.row(right_row)).norm();
+    }
+    if (effective == "manhattan" && !weighted) {
+        return (left.row(left_row) - right.row(right_row)).cwiseAbs().sum();
+    }
+    if (effective == "chebyshev" && !weighted) {
+        return (left.row(left_row) - right.row(right_row)).cwiseAbs().maxCoeff();
+    }
+    if (metric != "minkowski" && metric != "euclidean" && metric != "manhattan" && metric != "chebyshev") {
+        throw std::invalid_argument("Unsupported metric: " + metric);
+    }
+    if (std::isinf(p)) {
+        double distance = 0.0;
+        for (Eigen::Index feature = 0; feature < features; ++feature) {
+            double term = std::abs(left(left_row, feature) - right(right_row, feature));
+            if (weighted) {
+                term *= weights(feature);
+            }
+            distance = std::max(distance, term);
+        }
+        return distance;
+    }
+    double distance = 0.0;
+    for (Eigen::Index feature = 0; feature < features; ++feature) {
+        double term = std::pow(std::abs(left(left_row, feature) - right(right_row, feature)), p);
+        if (weighted) {
+            term *= weights(feature);
+        }
+        distance += term;
+    }
+    return std::pow(distance, 1.0 / p);
+}
+
+void check_neighbor_algorithm(const std::string& algorithm) {
+    if (algorithm != "auto" && algorithm != "brute" && algorithm != "kd_tree" && algorithm != "ball_tree") {
+        throw std::invalid_argument("algorithm must be 'auto', 'brute', 'kd_tree', or 'ball_tree'");
+    }
+}
+
+void check_neighbor_search(int leaf_size, const VectorXd& feature_weights, Eigen::Index n_features) {
+    if (leaf_size < 1) {
+        throw std::invalid_argument("leaf_size must be positive");
+    }
+    if (feature_weights.size() != 0 && feature_weights.size() != n_features) {
+        throw std::invalid_argument("metric_params w must have one weight per feature");
+    }
+}
+
 // KNeighborsClassifier implementation
 KNeighborsClassifier::KNeighborsClassifier(int n_neighbors, const std::string& weights,
                                          const std::string& algorithm, const std::string& metric,
@@ -27,8 +93,16 @@ KNeighborsClassifier::KNeighborsClassifier(int n_neighbors, const std::string& w
     }
 }
 
+void KNeighborsClassifier::configure_search(int leaf_size, bool metric_p_set, double metric_p, const VectorXd& feature_weights) {
+    leaf_size_ = leaf_size;
+    metric_p_set_ = metric_p_set;
+    metric_p_ = metric_p;
+    feature_weights_ = feature_weights;
+}
+
 Estimator& KNeighborsClassifier::fit(const MatrixXd& X, const VectorXd& y) {
     validation::check_X_y(X, y);
+    check_neighbor_search(leaf_size_, feature_weights_, X.cols());
     
     X_train_ = X;
     y_train_ = y;
@@ -108,39 +182,13 @@ bool KNeighborsClassifier::is_fitted() const {
 }
 
 MatrixXd KNeighborsClassifier::compute_distances(const MatrixXd& X) const {
-    int n_test = X.rows();
-    int n_train = X_train_.rows();
-    
-    MatrixXd distances(n_test, n_train);
-    
-    #pragma omp parallel for if(n_test > 32)
-    for (int i = 0; i < n_test; ++i) {
-        for (int j = 0; j < n_train; ++j) {
-            if (metric_ == "minkowski") {
-                double dist = 0.0;
-                for (int k = 0; k < X.cols(); ++k) {
-                    dist += std::pow(std::abs(X(i, k) - X_train_(j, k)), p_);
-                }
-                distances(i, j) = std::pow(dist, 1.0 / p_);
-            } else if (metric_ == "euclidean") {
-                double dist = 0.0;
-                for (int k = 0; k < X.cols(); ++k) {
-                    double diff = X(i, k) - X_train_(j, k);
-                    dist += diff * diff;
-                }
-                distances(i, j) = std::sqrt(dist);
-            } else if (metric_ == "manhattan") {
-                double dist = 0.0;
-                for (int k = 0; k < X.cols(); ++k) {
-                    dist += std::abs(X(i, k) - X_train_(j, k));
-                }
-                distances(i, j) = dist;
-            } else {
-                throw std::invalid_argument("Unsupported metric: " + metric_);
-            }
+    const double p = metric_p_set_ ? metric_p_ : p_;
+    MatrixXd distances(X.rows(), X_train_.rows());
+    for (Eigen::Index row = 0; row < X.rows(); ++row) {
+        for (Eigen::Index train = 0; train < X_train_.rows(); ++train) {
+            distances(row, train) = neighbor_distance(X, row, X_train_, train, metric_, p, feature_weights_);
         }
     }
-    
     return distances;
 }
 
@@ -335,11 +383,19 @@ KNeighborsRegressor::KNeighborsRegressor(int n_neighbors, const std::string& wei
     : X_train_(), y_train_(), fitted_(false), n_neighbors_(n_neighbors), 
       weights_(weights), algorithm_(algorithm), metric_(metric), p_(p), n_jobs_(n_jobs) {}
 
+void KNeighborsRegressor::configure_search(int leaf_size, bool metric_p_set, double metric_p, const VectorXd& feature_weights) {
+    leaf_size_ = leaf_size;
+    metric_p_set_ = metric_p_set;
+    metric_p_ = metric_p;
+    feature_weights_ = feature_weights;
+}
+
 Estimator& KNeighborsRegressor::fit(const MatrixXd& X, const VectorXd& y) {
     if (n_neighbors_ <= 0) {
         throw std::invalid_argument("n_neighbors must be positive");
     }
     validation::check_X_y(X, y);
+    check_neighbor_search(leaf_size_, feature_weights_, X.cols());
     if (n_neighbors_ > X.rows()) {
         throw std::invalid_argument("n_neighbors cannot be greater than number of samples");
     }
@@ -391,39 +447,13 @@ bool KNeighborsRegressor::is_fitted() const {
 }
 
 MatrixXd KNeighborsRegressor::compute_distances(const MatrixXd& X) const {
-    int n_test = X.rows();
-    int n_train = X_train_.rows();
-    
-    MatrixXd distances(n_test, n_train);
-    
-    #pragma omp parallel for if(n_test > 32)
-    for (int i = 0; i < n_test; ++i) {
-        for (int j = 0; j < n_train; ++j) {
-            if (metric_ == "minkowski") {
-                double dist = 0.0;
-                for (int k = 0; k < X.cols(); ++k) {
-                    dist += std::pow(std::abs(X(i, k) - X_train_(j, k)), p_);
-                }
-                distances(i, j) = std::pow(dist, 1.0 / p_);
-            } else if (metric_ == "euclidean") {
-                double dist = 0.0;
-                for (int k = 0; k < X.cols(); ++k) {
-                    double diff = X(i, k) - X_train_(j, k);
-                    dist += diff * diff;
-                }
-                distances(i, j) = std::sqrt(dist);
-            } else if (metric_ == "manhattan") {
-                double dist = 0.0;
-                for (int k = 0; k < X.cols(); ++k) {
-                    dist += std::abs(X(i, k) - X_train_(j, k));
-                }
-                distances(i, j) = dist;
-            } else {
-                throw std::invalid_argument("Unsupported metric: " + metric_);
-            }
+    const double p = metric_p_set_ ? metric_p_ : p_;
+    MatrixXd distances(X.rows(), X_train_.rows());
+    for (Eigen::Index row = 0; row < X.rows(); ++row) {
+        for (Eigen::Index train = 0; train < X_train_.rows(); ++train) {
+            distances(row, train) = neighbor_distance(X, row, X_train_, train, metric_, p, feature_weights_);
         }
     }
-    
     return distances;
 }
 
@@ -566,8 +596,21 @@ RadiusNeighborsClassifier::RadiusNeighborsClassifier(double radius, const std::s
     }
 }
 
+void RadiusNeighborsClassifier::configure_search(int leaf_size, bool metric_p_set, double metric_p, const VectorXd& feature_weights) {
+    leaf_size_ = leaf_size;
+    metric_p_set_ = metric_p_set;
+    metric_p_ = metric_p;
+    feature_weights_ = feature_weights;
+}
+
+void RadiusNeighborsClassifier::configure_outlier(int mode, double value) {
+    outlier_mode_ = mode;
+    outlier_value_ = value;
+}
+
 Estimator& RadiusNeighborsClassifier::fit(const MatrixXd& X, const VectorXd& y) {
     validation::check_X_y(X, y);
+    check_neighbor_search(leaf_size_, feature_weights_, X.cols());
     if (radius_ <= 0.0) {
         throw std::invalid_argument("radius must be positive");
     }
@@ -639,38 +682,13 @@ bool RadiusNeighborsClassifier::is_fitted() const {
 }
 
 MatrixXd RadiusNeighborsClassifier::compute_distances(const MatrixXd& X) const {
-    int n_test = X.rows();
-    int n_train = X_train_.rows();
-    MatrixXd distances(n_test, n_train);
-
-    #pragma omp parallel for if(n_test > 32)
-    for (int i = 0; i < n_test; ++i) {
-        for (int j = 0; j < n_train; ++j) {
-            if (metric_ == "minkowski") {
-                double dist = 0.0;
-                for (int k = 0; k < X.cols(); ++k) {
-                    dist += std::pow(std::abs(X(i, k) - X_train_(j, k)), p_);
-                }
-                distances(i, j) = std::pow(dist, 1.0 / p_);
-            } else if (metric_ == "euclidean") {
-                double dist = 0.0;
-                for (int k = 0; k < X.cols(); ++k) {
-                    double diff = X(i, k) - X_train_(j, k);
-                    dist += diff * diff;
-                }
-                distances(i, j) = std::sqrt(dist);
-            } else if (metric_ == "manhattan") {
-                double dist = 0.0;
-                for (int k = 0; k < X.cols(); ++k) {
-                    dist += std::abs(X(i, k) - X_train_(j, k));
-                }
-                distances(i, j) = dist;
-            } else {
-                throw std::invalid_argument("Unsupported metric: " + metric_);
-            }
+    const double p = metric_p_set_ ? metric_p_ : p_;
+    MatrixXd distances(X.rows(), X_train_.rows());
+    for (Eigen::Index row = 0; row < X.rows(); ++row) {
+        for (Eigen::Index train = 0; train < X_train_.rows(); ++train) {
+            distances(row, train) = neighbor_distance(X, row, X_train_, train, metric_, p, feature_weights_);
         }
     }
-
     return distances;
 }
 
@@ -692,9 +710,7 @@ std::vector<std::vector<int>> RadiusNeighborsClassifier::find_radius_neighbors(c
                 best_idx = j;
             }
         }
-        if (neighbor_indices[i].empty() && best_idx >= 0) {
-            neighbor_indices[i].push_back(best_idx);
-        }
+        (void)best_idx;
     }
 
     return neighbor_indices;
@@ -704,8 +720,30 @@ VectorXi RadiusNeighborsClassifier::predict_from_neighbors(const std::vector<std
     int n_test = neighbor_indices.size();
     VectorXi predictions(n_test);
 
-    #pragma omp parallel for if(n_test > 16)
     for (int i = 0; i < n_test; ++i) {
+        if (neighbor_indices[i].empty()) {
+            if (outlier_mode_ == 0) {
+                throw std::invalid_argument("No neighbors found for test samples");
+            }
+            if (outlier_mode_ == 1) {
+                std::map<int, int> training_counts;
+                for (int row = 0; row < y_train_.size(); ++row) {
+                    training_counts[static_cast<int>(y_train_(row))]++;
+                }
+                int frequent = training_counts.begin()->first;
+                int frequent_count = -1;
+                for (const auto& pair : training_counts) {
+                    if (pair.second > frequent_count) {
+                        frequent_count = pair.second;
+                        frequent = pair.first;
+                    }
+                }
+                predictions(i) = frequent;
+            } else {
+                predictions(i) = static_cast<int>(outlier_value_);
+            }
+            continue;
+        }
         std::map<int, int> class_counts;
         for (int neighbor_idx : neighbor_indices[i]) {
             int class_label = static_cast<int>(y_train_(neighbor_idx));
@@ -737,7 +775,6 @@ MatrixXd RadiusNeighborsClassifier::predict_proba_from_neighbors(const std::vect
 
     MatrixXd probabilities = MatrixXd::Zero(n_test, n_classes);
 
-    #pragma omp parallel for if(n_test > 16)
     for (int i = 0; i < n_test; ++i) {
         std::map<int, int> class_counts;
         for (int cls : class_labels) {
@@ -748,11 +785,35 @@ MatrixXd RadiusNeighborsClassifier::predict_proba_from_neighbors(const std::vect
             class_counts[class_label]++;
         }
         int total_neighbors = neighbor_indices[i].size();
-        if (total_neighbors > 0) {
-            for (int j = 0; j < n_classes; ++j) {
-                int class_label = class_labels[j];
-                probabilities(i, j) = static_cast<double>(class_counts[class_label]) / total_neighbors;
+        if (total_neighbors == 0) {
+            if (outlier_mode_ == 0) {
+                throw std::invalid_argument("No neighbors found for test samples");
             }
+            int outlier_label = static_cast<int>(outlier_value_);
+            if (outlier_mode_ == 1) {
+                std::map<int, int> training_counts;
+                for (int row = 0; row < y_train_.size(); ++row) {
+                    training_counts[static_cast<int>(y_train_(row))]++;
+                }
+                outlier_label = training_counts.begin()->first;
+                int frequent_count = -1;
+                for (const auto& pair : training_counts) {
+                    if (pair.second > frequent_count) {
+                        frequent_count = pair.second;
+                        outlier_label = pair.first;
+                    }
+                }
+            }
+            for (int j = 0; j < n_classes; ++j) {
+                if (class_labels[j] == outlier_label) {
+                    probabilities(i, j) = 1.0;
+                }
+            }
+            continue;
+        }
+        for (int j = 0; j < n_classes; ++j) {
+            int class_label = class_labels[j];
+            probabilities(i, j) = static_cast<double>(class_counts[class_label]) / total_neighbors;
         }
     }
 
@@ -770,8 +831,16 @@ RadiusNeighborsRegressor::RadiusNeighborsRegressor(double radius, const std::str
     }
 }
 
+void RadiusNeighborsRegressor::configure_search(int leaf_size, bool metric_p_set, double metric_p, const VectorXd& feature_weights) {
+    leaf_size_ = leaf_size;
+    metric_p_set_ = metric_p_set;
+    metric_p_ = metric_p;
+    feature_weights_ = feature_weights;
+}
+
 Estimator& RadiusNeighborsRegressor::fit(const MatrixXd& X, const VectorXd& y) {
     validation::check_X_y(X, y);
+    check_neighbor_search(leaf_size_, feature_weights_, X.cols());
     if (radius_ <= 0.0) {
         throw std::invalid_argument("radius must be positive");
     }
@@ -819,38 +888,13 @@ bool RadiusNeighborsRegressor::is_fitted() const {
 }
 
 MatrixXd RadiusNeighborsRegressor::compute_distances(const MatrixXd& X) const {
-    int n_test = X.rows();
-    int n_train = X_train_.rows();
-    MatrixXd distances(n_test, n_train);
-
-    #pragma omp parallel for if(n_test > 32)
-    for (int i = 0; i < n_test; ++i) {
-        for (int j = 0; j < n_train; ++j) {
-            if (metric_ == "minkowski") {
-                double dist = 0.0;
-                for (int k = 0; k < X.cols(); ++k) {
-                    dist += std::pow(std::abs(X(i, k) - X_train_(j, k)), p_);
-                }
-                distances(i, j) = std::pow(dist, 1.0 / p_);
-            } else if (metric_ == "euclidean") {
-                double dist = 0.0;
-                for (int k = 0; k < X.cols(); ++k) {
-                    double diff = X(i, k) - X_train_(j, k);
-                    dist += diff * diff;
-                }
-                distances(i, j) = std::sqrt(dist);
-            } else if (metric_ == "manhattan") {
-                double dist = 0.0;
-                for (int k = 0; k < X.cols(); ++k) {
-                    dist += std::abs(X(i, k) - X_train_(j, k));
-                }
-                distances(i, j) = dist;
-            } else {
-                throw std::invalid_argument("Unsupported metric: " + metric_);
-            }
+    const double p = metric_p_set_ ? metric_p_ : p_;
+    MatrixXd distances(X.rows(), X_train_.rows());
+    for (Eigen::Index row = 0; row < X.rows(); ++row) {
+        for (Eigen::Index train = 0; train < X_train_.rows(); ++train) {
+            distances(row, train) = neighbor_distance(X, row, X_train_, train, metric_, p, feature_weights_);
         }
     }
-
     return distances;
 }
 
@@ -901,8 +945,17 @@ VectorXd RadiusNeighborsRegressor::predict_from_neighbors(const std::vector<std:
 }
 
 // NearestCentroid implementation
-NearestCentroid::NearestCentroid(const std::string& metric, double p)
-    : centroids_(), classes_(), fitted_(false), metric_(metric), p_(p) {}
+NearestCentroid::NearestCentroid(const std::string& metric, double p, bool has_shrink, double shrink_threshold,
+                                 const std::string& priors, const VectorXd& supplied_priors)
+    : centroids_(), classes_(), fitted_(false), metric_(metric), p_(p), has_shrink_(has_shrink),
+      shrink_threshold_(shrink_threshold), priors_mode_(priors), supplied_priors_(supplied_priors) {
+    if (has_shrink_ && shrink_threshold_ <= 0.0) {
+        throw std::invalid_argument("shrink_threshold must be positive");
+    }
+    if (priors_mode_ != "uniform" && priors_mode_ != "empirical" && priors_mode_ != "array") {
+        throw std::invalid_argument("priors must be 'uniform', 'empirical', or an array of class priors");
+    }
+}
 
 Estimator& NearestCentroid::fit(const MatrixXd& X, const VectorXd& y) {
     validation::check_X_y(X, y);
@@ -912,26 +965,170 @@ Estimator& NearestCentroid::fit(const MatrixXd& X, const VectorXd& y) {
         unique_classes.insert(static_cast<int>(y(i)));
     }
     classes_ = std::vector<int>(unique_classes.begin(), unique_classes.end());
-    int n_classes = classes_.size();
-    centroids_ = MatrixXd::Zero(n_classes, X.cols());
+    const int n_classes = static_cast<int>(classes_.size());
+    const int n_samples = static_cast<int>(X.rows());
+    const int n_features = static_cast<int>(X.cols());
+    if (n_classes < 2) {
+        throw std::invalid_argument("The number of classes has to be greater than one");
+    }
+    if (n_samples <= n_classes) {
+        throw std::invalid_argument("NearestCentroid requires more samples than classes");
+    }
 
-    for (int c = 0; c < n_classes; ++c) {
-        int class_label = classes_[c];
-        int count = 0;
-        VectorXd sum = VectorXd::Zero(X.cols());
-        for (int i = 0; i < X.rows(); ++i) {
-            if (static_cast<int>(y(i)) == class_label) {
-                sum += X.row(i).transpose();
-                count++;
+    class_prior_ = VectorXd::Zero(n_classes);
+    if (priors_mode_ == "empirical") {
+        for (int row = 0; row < n_samples; ++row) {
+            const int label = static_cast<int>(y(row));
+            const int index = static_cast<int>(std::find(classes_.begin(), classes_.end(), label) - classes_.begin());
+            class_prior_(index) += 1.0;
+        }
+        class_prior_ /= static_cast<double>(n_samples);
+    } else if (priors_mode_ == "array") {
+        if (supplied_priors_.size() != n_classes) {
+            throw std::invalid_argument("priors must contain one value per class");
+        }
+        if ((supplied_priors_.array() < 0.0).any()) {
+            throw std::invalid_argument("priors must be non-negative");
+        }
+        const double total = supplied_priors_.sum();
+        if (total <= 0.0) {
+            throw std::invalid_argument("priors must be non-negative");
+        }
+        class_prior_ = supplied_priors_ / total;
+    } else {
+        class_prior_.setConstant(1.0 / static_cast<double>(n_classes));
+    }
+
+    centroids_ = MatrixXd::Zero(n_classes, n_features);
+    VectorXd counts = VectorXd::Zero(n_classes);
+    for (int cls = 0; cls < n_classes; ++cls) {
+        std::vector<int> members;
+        for (int row = 0; row < n_samples; ++row) {
+            if (static_cast<int>(y(row)) == classes_[static_cast<size_t>(cls)]) {
+                members.push_back(row);
             }
         }
-        if (count > 0) {
-            centroids_.row(c) = (sum / static_cast<double>(count)).transpose();
+        counts(cls) = static_cast<double>(members.size());
+        if (members.empty()) {
+            continue;
+        }
+        if (metric_ == "manhattan") {
+            for (int feature = 0; feature < n_features; ++feature) {
+                std::vector<double> column;
+                column.reserve(members.size());
+                for (int row : members) {
+                    column.push_back(X(row, feature));
+                }
+                std::sort(column.begin(), column.end());
+                const size_t mid = column.size() / 2;
+                centroids_(cls, feature) = column.size() % 2 == 0 ? (column[mid - 1] + column[mid]) / 2.0 : column[mid];
+            }
+        } else {
+            VectorXd sum = VectorXd::Zero(n_features);
+            for (int row : members) {
+                sum += X.row(row).transpose();
+            }
+            centroids_.row(cls) = (sum / static_cast<double>(members.size())).transpose();
+        }
+    }
+
+    VectorXd squared = VectorXd::Zero(n_features);
+    for (int row = 0; row < n_samples; ++row) {
+        const int label = static_cast<int>(y(row));
+        const int index = static_cast<int>(std::find(classes_.begin(), classes_.end(), label) - classes_.begin());
+        squared += (X.row(row).transpose() - centroids_.row(index).transpose()).array().square().matrix();
+    }
+    within_class_std_dev_ = (squared / static_cast<double>(n_samples - n_classes)).cwiseSqrt();
+
+    bool zero_range = true;
+    for (int feature = 0; feature < n_features; ++feature) {
+        const double low = X.col(feature).minCoeff();
+        const double high = X.col(feature).maxCoeff();
+        if (high - low != 0.0) {
+            zero_range = false;
+            break;
+        }
+    }
+    if (zero_range) {
+        throw std::invalid_argument("All features have zero variance. Division by zero.");
+    }
+
+    VectorXd dataset_centroid(n_features);
+    for (int feature = 0; feature < n_features; ++feature) {
+        dataset_centroid(feature) = X.col(feature).mean();
+    }
+    std::vector<double> std_values(static_cast<size_t>(n_features));
+    for (int feature = 0; feature < n_features; ++feature) {
+        std_values[static_cast<size_t>(feature)] = within_class_std_dev_(feature);
+    }
+    std::sort(std_values.begin(), std_values.end());
+    const size_t mid = std_values.size() / 2;
+    const double std_median = std_values.size() % 2 == 0 ? (std_values[mid - 1] + std_values[mid]) / 2.0 : std_values[mid];
+    VectorXd scale = within_class_std_dev_.array() + std_median;
+
+    if (has_shrink_) {
+        for (int cls = 0; cls < n_classes; ++cls) {
+            const double class_scale = std::sqrt(1.0 / counts(cls) - 1.0 / static_cast<double>(n_samples));
+            for (int feature = 0; feature < n_features; ++feature) {
+                const double denominator = class_scale * scale(feature);
+                double deviation = denominator == 0.0 ? 0.0 : (centroids_(cls, feature) - dataset_centroid(feature)) / denominator;
+                const double sign = deviation > 0.0 ? 1.0 : (deviation < 0.0 ? -1.0 : 0.0);
+                deviation = std::max(0.0, std::abs(deviation) - shrink_threshold_) * sign;
+                centroids_(cls, feature) = dataset_centroid(feature) + denominator * deviation;
+            }
         }
     }
 
     fitted_ = true;
     return *this;
+}
+
+bool NearestCentroid::uniform_priors() const {
+    if (class_prior_.size() == 0) {
+        return true;
+    }
+    const double expected = 1.0 / static_cast<double>(class_prior_.size());
+    for (int cls = 0; cls < class_prior_.size(); ++cls) {
+        if (std::abs(class_prior_(cls) - expected) > 1e-8) {
+            return false;
+        }
+    }
+    return true;
+}
+
+MatrixXd NearestCentroid::discriminant_scores(const MatrixXd& X) const {
+    MatrixXd scaled_X = X;
+    MatrixXd scaled_centroids = centroids_;
+    for (int feature = 0; feature < X.cols(); ++feature) {
+        if (within_class_std_dev_(feature) != 0.0) {
+            scaled_X.col(feature) /= within_class_std_dev_(feature);
+            scaled_centroids.col(feature) /= within_class_std_dev_(feature);
+        }
+    }
+    MatrixXd scores(X.rows(), static_cast<int>(classes_.size()));
+    for (int row = 0; row < X.rows(); ++row) {
+        for (int cls = 0; cls < static_cast<int>(classes_.size()); ++cls) {
+            double distance = 0.0;
+            if (metric_ == "manhattan") {
+                for (int feature = 0; feature < X.cols(); ++feature) {
+                    distance += std::abs(scaled_X(row, feature) - scaled_centroids(cls, feature));
+                }
+            } else if (metric_ == "minkowski") {
+                for (int feature = 0; feature < X.cols(); ++feature) {
+                    distance += std::pow(std::abs(scaled_X(row, feature) - scaled_centroids(cls, feature)), p_);
+                }
+                distance = std::pow(distance, 1.0 / p_);
+            } else {
+                for (int feature = 0; feature < X.cols(); ++feature) {
+                    const double delta = scaled_X(row, feature) - scaled_centroids(cls, feature);
+                    distance += delta * delta;
+                }
+                distance = std::sqrt(distance);
+            }
+            scores(row, cls) = -(distance * distance) + 2.0 * std::log(class_prior_(cls));
+        }
+    }
+    return scores;
 }
 
 VectorXi NearestCentroid::predict_classes(const MatrixXd& X) const {
@@ -942,44 +1139,66 @@ VectorXi NearestCentroid::predict_classes(const MatrixXd& X) const {
         throw std::invalid_argument("X must have the same number of features as training data");
     }
 
-    MatrixXd distances = compute_distances(X);
     VectorXi predictions(X.rows());
+    if (uniform_priors()) {
+        MatrixXd distances = compute_distances(X);
+        for (int i = 0; i < X.rows(); ++i) {
+            int best_idx = 0;
+            double best_dist = distances(i, 0);
+            for (int j = 1; j < distances.cols(); ++j) {
+                if (distances(i, j) < best_dist) {
+                    best_dist = distances(i, j);
+                    best_idx = j;
+                }
+            }
+            predictions(i) = classes_[static_cast<size_t>(best_idx)];
+        }
+        return predictions;
+    }
+    MatrixXd scores = discriminant_scores(X);
     for (int i = 0; i < X.rows(); ++i) {
         int best_idx = 0;
-        double best_dist = distances(i, 0);
-        for (int j = 1; j < distances.cols(); ++j) {
-            if (distances(i, j) < best_dist) {
-                best_dist = distances(i, j);
+        double best_score = scores(i, 0);
+        for (int j = 1; j < scores.cols(); ++j) {
+            if (scores(i, j) > best_score) {
+                best_score = scores(i, j);
                 best_idx = j;
             }
         }
-        predictions(i) = classes_[best_idx];
+        predictions(i) = classes_[static_cast<size_t>(best_idx)];
     }
     return predictions;
 }
 
-MatrixXd NearestCentroid::predict_proba(const MatrixXd& X) const {
+MatrixXd NearestCentroid::predict_log_proba(const MatrixXd& X) const {
     if (!fitted_) {
         throw std::runtime_error("NearestCentroid not fitted");
+    }
+    if (metric_ != "euclidean") {
+        throw std::invalid_argument("predict_log_proba is available only for the euclidean metric");
     }
     if (X.cols() != centroids_.cols()) {
         throw std::invalid_argument("X must have the same number of features as training data");
     }
-
-    MatrixXd distances = compute_distances(X);
-    MatrixXd probabilities = MatrixXd::Zero(X.rows(), centroids_.rows());
-    for (int i = 0; i < distances.rows(); ++i) {
-        double weight_sum = 0.0;
-        for (int j = 0; j < distances.cols(); ++j) {
-            double weight = 1.0 / (distances(i, j) + 1e-12);
-            probabilities(i, j) = weight;
-            weight_sum += weight;
+    MatrixXd scores = discriminant_scores(X);
+    MatrixXd log_proba(scores.rows(), scores.cols());
+    for (int row = 0; row < scores.rows(); ++row) {
+        const double maximum = scores.row(row).maxCoeff();
+        double normalizer = 0.0;
+        for (int cls = 0; cls < scores.cols(); ++cls) {
+            log_proba(row, cls) = scores(row, cls) - maximum;
+            normalizer += std::exp(log_proba(row, cls));
         }
-        if (weight_sum > 0.0) {
-            probabilities.row(i) /= weight_sum;
+        const double log_normalizer = std::log(normalizer);
+        for (int cls = 0; cls < scores.cols(); ++cls) {
+            log_proba(row, cls) -= log_normalizer;
         }
     }
-    return probabilities;
+    return log_proba;
+}
+
+MatrixXd NearestCentroid::predict_proba(const MatrixXd& X) const {
+    return predict_log_proba(X).array().exp().matrix();
 }
 
 VectorXd NearestCentroid::decision_function(const MatrixXd& X) const {
@@ -1001,7 +1220,9 @@ VectorXd NearestCentroid::decision_function(const MatrixXd& X) const {
 Params NearestCentroid::get_params() const {
     return {
         {"metric", metric_},
-        {"p", std::to_string(p_)}
+        {"p", std::to_string(p_)},
+        {"shrink_threshold", has_shrink_ ? std::to_string(shrink_threshold_) : "None"},
+        {"priors", priors_mode_}
     };
 }
 
@@ -1058,8 +1279,17 @@ NearestNeighbors::NearestNeighbors(int n_neighbors, double radius,
     }
 }
 
+void NearestNeighbors::configure_search(int leaf_size, bool metric_p_set, double metric_p, const VectorXd& feature_weights) {
+    leaf_size_ = leaf_size;
+    metric_p_set_ = metric_p_set;
+    metric_p_ = metric_p;
+    feature_weights_ = feature_weights;
+}
+
 Estimator& NearestNeighbors::fit(const MatrixXd& X, const VectorXd& y) {
     validation::check_X(X);
+    check_neighbor_algorithm(algorithm_);
+    check_neighbor_search(leaf_size_, feature_weights_, X.cols());
     if (n_neighbors_ <= 0) {
         throw std::invalid_argument("n_neighbors must be positive");
     }
@@ -1146,6 +1376,25 @@ std::pair<std::vector<std::vector<double>>, std::vector<std::vector<int>>> Neare
     return {out_dist, out_idx};
 }
 
+MatrixXd NearestNeighbors::radius_neighbors_graph(const MatrixXd& X, double radius, const std::string& mode, bool exclude_self) const {
+    if (mode != "connectivity" && mode != "distance") {
+        throw std::invalid_argument("mode must be 'connectivity' or 'distance'");
+    }
+    auto neighbors = radius_neighbors(X, radius);
+    MatrixXd graph = MatrixXd::Zero(X.rows(), X_train_.rows());
+    for (Eigen::Index row = 0; row < X.rows(); ++row) {
+        const auto& indices = neighbors.second[static_cast<size_t>(row)];
+        const auto& distances = neighbors.first[static_cast<size_t>(row)];
+        for (size_t slot = 0; slot < indices.size(); ++slot) {
+            if (exclude_self && indices[slot] == row) {
+                continue;
+            }
+            graph(row, indices[slot]) = mode == "connectivity" ? 1.0 : distances[slot];
+        }
+    }
+    return graph;
+}
+
 Params NearestNeighbors::get_params() const {
     return {
         {"n_neighbors", std::to_string(n_neighbors_)},
@@ -1172,36 +1421,13 @@ bool NearestNeighbors::is_fitted() const {
 }
 
 MatrixXd NearestNeighbors::compute_distances(const MatrixXd& X) const {
-    int n_test = X.rows();
-    int n_train = X_train_.rows();
-    MatrixXd distances(n_test, n_train);
-
-    #pragma omp parallel for if(n_test > 32)
-    for (int i = 0; i < n_test; ++i) {
-        for (int j = 0; j < n_train; ++j) {
-            if (metric_ == "minkowski") {
-                double dist = 0.0;
-                for (int k = 0; k < X.cols(); ++k) {
-                    dist += std::pow(std::abs(X(i, k) - X_train_(j, k)), p_);
-                }
-                distances(i, j) = std::pow(dist, 1.0 / p_);
-            } else if (metric_ == "manhattan") {
-                double dist = 0.0;
-                for (int k = 0; k < X.cols(); ++k) {
-                    dist += std::abs(X(i, k) - X_train_(j, k));
-                }
-                distances(i, j) = dist;
-            } else {
-                double dist = 0.0;
-                for (int k = 0; k < X.cols(); ++k) {
-                    double diff = X(i, k) - X_train_(j, k);
-                    dist += diff * diff;
-                }
-                distances(i, j) = std::sqrt(dist);
-            }
+    const double p = metric_p_set_ ? metric_p_ : p_;
+    MatrixXd distances(X.rows(), X_train_.rows());
+    for (Eigen::Index row = 0; row < X.rows(); ++row) {
+        for (Eigen::Index train = 0; train < X_train_.rows(); ++train) {
+            distances(row, train) = neighbor_distance(X, row, X_train_, train, metric_, p, feature_weights_);
         }
     }
-
     return distances;
 }
 
@@ -1218,8 +1444,21 @@ KNeighborsTransformer::KNeighborsTransformer(int n_neighbors, const std::string&
     }
 }
 
+void KNeighborsTransformer::configure_search(int leaf_size, bool metric_p_set, double metric_p, const VectorXd& feature_weights) {
+    leaf_size_ = leaf_size;
+    metric_p_set_ = metric_p_set;
+    metric_p_ = metric_p;
+    feature_weights_ = feature_weights;
+}
+
+void KNeighborsTransformer::set_algorithm(const std::string& algorithm) {
+    algorithm_ = algorithm;
+}
+
 Estimator& KNeighborsTransformer::fit(const MatrixXd& X, const VectorXd& y) {
     validation::check_X(X);
+    check_neighbor_algorithm(algorithm_);
+    check_neighbor_search(leaf_size_, feature_weights_, X.cols());
     if (n_neighbors_ <= 0) {
         throw std::invalid_argument("n_neighbors must be positive");
     }
@@ -1248,6 +1487,9 @@ MatrixXd KNeighborsTransformer::transform(const MatrixXd& X) const {
         throw std::invalid_argument("n_neighbors cannot be greater than number of samples");
     }
 
+    const int neighbor_count = std::min(
+        static_cast<int>(X_train_.rows()),
+        n_neighbors_ + (mode_ == "distance" ? 1 : 0));
     MatrixXd distances = compute_distances(X);
     MatrixXd graph = MatrixXd::Zero(X.rows(), X_train_.rows());
 
@@ -1258,9 +1500,9 @@ MatrixXd KNeighborsTransformer::transform(const MatrixXd& X) const {
         for (int j = 0; j < X_train_.rows(); ++j) {
             dist_idx.emplace_back(distances(i, j), j);
         }
-        std::partial_sort(dist_idx.begin(), dist_idx.begin() + n_neighbors_, dist_idx.end(),
+        std::partial_sort(dist_idx.begin(), dist_idx.begin() + neighbor_count, dist_idx.end(),
                           [](const auto& a, const auto& b) { return a.first < b.first; });
-        for (int j = 0; j < n_neighbors_; ++j) {
+        for (int j = 0; j < neighbor_count; ++j) {
             int idx = dist_idx[j].second;
             graph(i, idx) = (mode_ == "connectivity") ? 1.0 : dist_idx[j].first;
         }
@@ -1302,36 +1544,13 @@ bool KNeighborsTransformer::is_fitted() const {
 }
 
 MatrixXd KNeighborsTransformer::compute_distances(const MatrixXd& X) const {
-    int n_test = X.rows();
-    int n_train = X_train_.rows();
-    MatrixXd distances(n_test, n_train);
-
-    #pragma omp parallel for if(n_test > 32)
-    for (int i = 0; i < n_test; ++i) {
-        for (int j = 0; j < n_train; ++j) {
-            if (metric_ == "minkowski") {
-                double dist = 0.0;
-                for (int k = 0; k < X.cols(); ++k) {
-                    dist += std::pow(std::abs(X(i, k) - X_train_(j, k)), p_);
-                }
-                distances(i, j) = std::pow(dist, 1.0 / p_);
-            } else if (metric_ == "manhattan") {
-                double dist = 0.0;
-                for (int k = 0; k < X.cols(); ++k) {
-                    dist += std::abs(X(i, k) - X_train_(j, k));
-                }
-                distances(i, j) = dist;
-            } else {
-                double dist = 0.0;
-                for (int k = 0; k < X.cols(); ++k) {
-                    double diff = X(i, k) - X_train_(j, k);
-                    dist += diff * diff;
-                }
-                distances(i, j) = std::sqrt(dist);
-            }
+    const double p = metric_p_set_ ? metric_p_ : p_;
+    MatrixXd distances(X.rows(), X_train_.rows());
+    for (Eigen::Index row = 0; row < X.rows(); ++row) {
+        for (Eigen::Index train = 0; train < X_train_.rows(); ++train) {
+            distances(row, train) = neighbor_distance(X, row, X_train_, train, metric_, p, feature_weights_);
         }
     }
-
     return distances;
 }
 
@@ -1348,8 +1567,21 @@ RadiusNeighborsTransformer::RadiusNeighborsTransformer(double radius, const std:
     }
 }
 
+void RadiusNeighborsTransformer::configure_search(int leaf_size, bool metric_p_set, double metric_p, const VectorXd& feature_weights) {
+    leaf_size_ = leaf_size;
+    metric_p_set_ = metric_p_set;
+    metric_p_ = metric_p;
+    feature_weights_ = feature_weights;
+}
+
+void RadiusNeighborsTransformer::set_algorithm(const std::string& algorithm) {
+    algorithm_ = algorithm;
+}
+
 Estimator& RadiusNeighborsTransformer::fit(const MatrixXd& X, const VectorXd& y) {
     validation::check_X(X);
+    check_neighbor_algorithm(algorithm_);
+    check_neighbor_search(leaf_size_, feature_weights_, X.cols());
     if (radius_ <= 0.0) {
         throw std::invalid_argument("radius must be positive");
     }
@@ -1421,36 +1653,13 @@ bool RadiusNeighborsTransformer::is_fitted() const {
 }
 
 MatrixXd RadiusNeighborsTransformer::compute_distances(const MatrixXd& X) const {
-    int n_test = X.rows();
-    int n_train = X_train_.rows();
-    MatrixXd distances(n_test, n_train);
-
-    #pragma omp parallel for if(n_test > 32)
-    for (int i = 0; i < n_test; ++i) {
-        for (int j = 0; j < n_train; ++j) {
-            if (metric_ == "minkowski") {
-                double dist = 0.0;
-                for (int k = 0; k < X.cols(); ++k) {
-                    dist += std::pow(std::abs(X(i, k) - X_train_(j, k)), p_);
-                }
-                distances(i, j) = std::pow(dist, 1.0 / p_);
-            } else if (metric_ == "manhattan") {
-                double dist = 0.0;
-                for (int k = 0; k < X.cols(); ++k) {
-                    dist += std::abs(X(i, k) - X_train_(j, k));
-                }
-                distances(i, j) = dist;
-            } else {
-                double dist = 0.0;
-                for (int k = 0; k < X.cols(); ++k) {
-                    double diff = X(i, k) - X_train_(j, k);
-                    dist += diff * diff;
-                }
-                distances(i, j) = std::sqrt(dist);
-            }
+    const double p = metric_p_set_ ? metric_p_ : p_;
+    MatrixXd distances(X.rows(), X_train_.rows());
+    for (Eigen::Index row = 0; row < X.rows(); ++row) {
+        for (Eigen::Index train = 0; train < X_train_.rows(); ++train) {
+            distances(row, train) = neighbor_distance(X, row, X_train_, train, metric_, p, feature_weights_);
         }
     }
-
     return distances;
 }
 

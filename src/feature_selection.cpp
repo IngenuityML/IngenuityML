@@ -598,13 +598,24 @@ std::vector<int> GenericUnivariateSelect::get_support() const {
 
 // SelectFromModel implementation
 
-SelectFromModel::SelectFromModel(Estimator& estimator, double threshold, int max_features)
-    : estimator_(estimator), threshold_(threshold), max_features_(max_features), fitted_(false) {
+SelectFromModel::SelectFromModel(Estimator& estimator, double threshold, int max_features, bool prefit, int norm_order)
+    : estimator_(estimator), threshold_(threshold), max_features_(max_features), prefit_(prefit), norm_order_(norm_order),
+      fitted_(false) {
+    if (norm_order_ < 1) {
+        throw std::invalid_argument("norm_order must be at least 1");
+    }
 }
 
 Estimator& SelectFromModel::fit(const MatrixXd& X, const VectorXd& y) {
-    estimator_.fit(X, y);
+    if (!prefit_) {
+        estimator_.fit(X, y);
+    }
     importances_ = estimator_importances(estimator_);
+    if (norm_order_ != 1) {
+        for (double& importance : importances_) {
+            importance = std::pow(std::abs(importance), static_cast<double>(norm_order_));
+        }
+    }
 
     if (static_cast<int>(importances_.size()) != X.cols()) {
         throw std::runtime_error("Estimator importances size does not match number of features");
@@ -728,8 +739,31 @@ Estimator& RFE::fit(const MatrixXd& X, const VectorXd& y) {
     }
 
     selected_features_ = features;
+    estimator_.fit(select_columns(X, selected_features_), y);
     fitted_ = true;
     return *this;
+}
+
+VectorXd RFE::predict(const MatrixXd& X) const {
+    if (!fitted_) {
+        throw std::runtime_error("RFE must be fitted before predict");
+    }
+    const auto* predictor = dynamic_cast<const Predictor*>(&estimator_);
+    if (predictor == nullptr) {
+        throw std::runtime_error("RFE estimator does not implement predict");
+    }
+    return predictor->predict(transform(X));
+}
+
+VectorXi RFE::predict_classes(const MatrixXd& X) const {
+    if (!fitted_) {
+        throw std::runtime_error("RFE must be fitted before predict_classes");
+    }
+    const auto* classifier = dynamic_cast<const Classifier*>(&estimator_);
+    if (classifier == nullptr) {
+        throw std::runtime_error("RFE estimator does not implement predict_classes");
+    }
+    return classifier->predict_classes(transform(X));
 }
 
 MatrixXd RFE::transform(const MatrixXd& X) const {
@@ -828,8 +862,20 @@ Estimator& RFECV::fit(const MatrixXd& X, const VectorXd& y) {
     }
 
     selected_features_ = best_features;
+    estimator_.fit(select_columns(X, selected_features_), y);
     fitted_ = true;
     return *this;
+}
+
+VectorXd RFECV::predict(const MatrixXd& X) const {
+    if (!fitted_) {
+        throw std::runtime_error("RFECV must be fitted before predict");
+    }
+    const auto* predictor = dynamic_cast<const Predictor*>(&estimator_);
+    if (predictor == nullptr) {
+        throw std::runtime_error("RFECV estimator does not implement predict");
+    }
+    return predictor->predict(transform(X));
 }
 
 MatrixXd RFECV::transform(const MatrixXd& X) const {
@@ -877,16 +923,28 @@ std::vector<int> RFECV::get_support() const {
 
 SequentialFeatureSelector::SequentialFeatureSelector(Estimator& estimator, model_selection::BaseCrossValidator& cv,
                                                      int n_features_to_select, const std::string& direction,
-                                                     const std::string& scoring)
+                                                     const std::string& scoring, double tol)
     : estimator_(estimator), cv_(cv), scoring_(scoring), n_features_to_select_(n_features_to_select),
-      direction_(direction), fitted_(false) {
+      direction_(direction), tol_(tol), fitted_(false) {
 }
 
 Estimator& SequentialFeatureSelector::fit(const MatrixXd& X, const VectorXd& y) {
     int n_features = X.cols();
-    int target = n_features_to_select_ > 0 ? n_features_to_select_ : std::max(1, n_features / 2);
-    if (target > n_features) {
-        throw std::invalid_argument("n_features_to_select cannot be greater than number of features");
+    const bool auto_select = n_features_to_select_ <= 0;
+    const bool use_tol = auto_select && std::isfinite(tol_);
+    if (use_tol && tol_ < 0.0 && direction_ == "forward") {
+        throw std::invalid_argument("tol must be strictly positive when doing forward selection");
+    }
+    int target = 0;
+    if (!auto_select) {
+        target = n_features_to_select_;
+    } else if (use_tol) {
+        target = std::max(n_features - 1, 0);
+    } else {
+        target = std::max(1, n_features / 2);
+    }
+    if (!auto_select && target >= n_features) {
+        throw std::invalid_argument("n_features_to_select must be < n_features");
     }
 
     std::vector<int> selected;
@@ -894,6 +952,7 @@ Estimator& SequentialFeatureSelector::fit(const MatrixXd& X, const VectorXd& y) 
     std::iota(remaining.begin(), remaining.end(), 0);
 
     if (direction_ == "forward") {
+        double previous_score = -std::numeric_limits<double>::infinity();
         while (static_cast<int>(selected.size()) < target) {
             double best_score = -std::numeric_limits<double>::infinity();
             int best_feature = -1;
@@ -911,12 +970,18 @@ Estimator& SequentialFeatureSelector::fit(const MatrixXd& X, const VectorXd& y) 
             if (best_feature < 0) {
                 break;
             }
+            if (use_tol && std::isfinite(previous_score) && best_score < previous_score + tol_) {
+                break;
+            }
+            previous_score = best_score;
             selected.push_back(best_feature);
             remaining.erase(std::remove(remaining.begin(), remaining.end(), best_feature), remaining.end());
         }
     } else if (direction_ == "backward") {
         selected = remaining;
-        while (static_cast<int>(selected.size()) > target) {
+        double previous_score = -std::numeric_limits<double>::infinity();
+        const int keep = use_tol ? 1 : target;
+        while (static_cast<int>(selected.size()) > keep) {
             double best_score = -std::numeric_limits<double>::infinity();
             int worst_feature = -1;
             for (int feature : selected) {
@@ -933,6 +998,10 @@ Estimator& SequentialFeatureSelector::fit(const MatrixXd& X, const VectorXd& y) 
             if (worst_feature < 0) {
                 break;
             }
+            if (use_tol && std::isfinite(previous_score) && best_score < previous_score + tol_) {
+                break;
+            }
+            previous_score = best_score;
             selected.erase(std::remove(selected.begin(), selected.end(), worst_feature), selected.end());
         }
     } else {
@@ -966,6 +1035,7 @@ Params SequentialFeatureSelector::get_params() const {
     params["scoring"] = scoring_;
     params["n_features_to_select"] = std::to_string(n_features_to_select_);
     params["direction"] = direction_;
+    params["tol"] = std::to_string(tol_);
     return params;
 }
 
@@ -978,6 +1048,9 @@ Estimator& SequentialFeatureSelector::set_params(const Params& params) {
     }
     if (params.find("direction") != params.end()) {
         direction_ = params.at("direction");
+    }
+    if (params.find("tol") != params.end()) {
+        tol_ = std::stod(params.at("tol"));
     }
     return *this;
 }

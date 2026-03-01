@@ -13,8 +13,12 @@ LabelPropagation::LabelPropagation(
     double gamma,
     int max_iter,
     double tol,
-    const std::string& kernel
-) : gamma_(gamma), max_iter_(max_iter), tol_(tol), kernel_(kernel), fitted_(false) {
+    const std::string& kernel,
+    int n_neighbors
+) : gamma_(gamma), max_iter_(max_iter), tol_(tol), kernel_(kernel), n_neighbors_(n_neighbors), fitted_(false) {
+    if (n_neighbors_ < 1) {
+        throw std::invalid_argument("n_neighbors must be positive");
+    }
 }
 
 MatrixXd LabelPropagation::build_affinity_matrix(const MatrixXd& X) const {
@@ -33,9 +37,9 @@ MatrixXd LabelPropagation::build_affinity_matrix(const MatrixXd& X) const {
             }
         }
     } else if (kernel_ == "knn") {
-        // KNN-based affinity
-        int k = 7;
+        int others = std::max(0, n_neighbors_ - 1);
         for (int i = 0; i < n_samples; ++i) {
+            affinity(i, i) = 1.0;
             std::vector<std::pair<double, int>> distances;
             for (int j = 0; j < n_samples; ++j) {
                 if (i != j) {
@@ -45,7 +49,7 @@ MatrixXd LabelPropagation::build_affinity_matrix(const MatrixXd& X) const {
             }
             std::sort(distances.begin(), distances.end());
             
-            for (int ki = 0; ki < std::min(k, static_cast<int>(distances.size())); ++ki) {
+            for (int ki = 0; ki < std::min(others, static_cast<int>(distances.size())); ++ki) {
                 int j = distances[ki].second;
                 affinity(i, j) = 1.0;
             }
@@ -248,8 +252,13 @@ LabelSpreading::LabelSpreading(
     double gamma,
     int max_iter,
     double tol,
-    const std::string& kernel
-) : alpha_(alpha), gamma_(gamma), max_iter_(max_iter), tol_(tol), kernel_(kernel), fitted_(false) {
+    const std::string& kernel,
+    int n_neighbors
+) : alpha_(alpha), gamma_(gamma), max_iter_(max_iter), tol_(tol), kernel_(kernel), n_neighbors_(n_neighbors),
+    fitted_(false) {
+    if (n_neighbors_ < 1) {
+        throw std::invalid_argument("n_neighbors must be positive");
+    }
 }
 
 MatrixXd LabelSpreading::build_affinity_matrix(const MatrixXd& X) const {
@@ -265,6 +274,19 @@ MatrixXd LabelSpreading::build_affinity_matrix(const MatrixXd& X) const {
                     double dist_sq = (X.row(i) - X.row(j)).squaredNorm();
                     affinity(i, j) = std::exp(-gamma_ * dist_sq);
                 }
+            }
+        }
+    } else if (kernel_ == "knn") {
+        int others = std::max(0, n_neighbors_ - 1);
+        for (int i = 0; i < n_samples; ++i) {
+            affinity(i, i) = 1.0;
+            std::vector<std::pair<double, int>> distances;
+            for (int j = 0; j < n_samples; ++j) {
+                if (i != j) distances.push_back({(X.row(i) - X.row(j)).norm(), j});
+            }
+            std::sort(distances.begin(), distances.end());
+            for (int ki = 0; ki < std::min(others, static_cast<int>(distances.size())); ++ki) {
+                affinity(i, distances[ki].second) = 1.0;
             }
         }
     }

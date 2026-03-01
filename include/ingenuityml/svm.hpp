@@ -92,14 +92,18 @@ private:
     double tol_;
 
     double kernel_between(const VectorXd& left, const VectorXd& right) const;
+    bool shrinking_ = true;
+    double cache_size_ = 200.0;
 
 public:
     SVR(double C = 1.0, double epsilon = 0.1, int max_iter = 1000,
         double lr = 0.01, int random_state = -1,
         const std::string& kernel = "linear", double gamma = 0.0,
-        double degree = 3.0, double coef0 = 0.0, double tol = 1e-3);
+        double degree = 3.0, double coef0 = 0.0, double tol = 1e-3,
+        bool shrinking = true, double cache_size = 200.0);
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight);
     VectorXd predict(const MatrixXd& X) const override;
     
     Params get_params() const override;
@@ -134,20 +138,36 @@ private:
     bool probability_;
     std::vector<double> prob_a_;
     std::vector<double> prob_b_;
+    bool shrinking_ = true;
+    double cache_size_ = 200.0;
+    std::string class_weight_ = "none";
+    std::vector<int> class_weight_labels_;
+    std::vector<double> class_weight_values_;
+    std::string decision_function_shape_ = "ovr";
+    bool break_ties_ = false;
+    VectorXd class_weight_fitted_;
 
     double kernel_between(const VectorXd& left, const VectorXd& right) const;
     VectorXd pair_scores(const MatrixXd& X, int pair) const;
+    MatrixXd ovo_scores(const MatrixXd& X) const;
 
 public:
     SVC(const std::string& kernel = "rbf", double C = 1.0, int max_iter = 1000,
         double lr = 0.01, int random_state = -1,
         double gamma = 0.0, double degree = 3.0, double coef0 = 0.0, double tol = 1e-3,
-        bool probability = false);
+        bool probability = false, bool shrinking = true, double cache_size = 200.0,
+        const std::string& class_weight = "none",
+        const std::vector<int>& class_weight_labels = {},
+        const std::vector<double>& class_weight_values = {},
+        const std::string& decision_function_shape = "ovr", bool break_ties = false);
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight);
     VectorXi predict_classes(const MatrixXd& X) const override;
     MatrixXd predict_proba(const MatrixXd& X) const override;
+    MatrixXd predict_log_proba(const MatrixXd& X) const;
     VectorXd decision_function(const MatrixXd& X) const override;
+    MatrixXd decision_matrix(const MatrixXd& X) const;
     Params get_params() const override;
     Estimator& set_params(const Params& params) override;
     bool is_fitted() const override { return fitted_; }
@@ -183,6 +203,7 @@ public:
               const std::string& dual = "auto", double intercept_scaling = 1.0);
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight);
     VectorXd predict(const MatrixXd& X) const override;
     
     Params get_params() const override;
@@ -217,19 +238,36 @@ private:
     bool probability_ = false;
     std::vector<double> prob_a_;
     std::vector<double> prob_b_;
+    bool shrinking_ = true;
+    double cache_size_ = 200.0;
+    std::string class_weight_ = "none";
+    std::vector<int> class_weight_labels_;
+    std::vector<double> class_weight_values_;
+    std::string decision_function_shape_ = "ovr";
+    bool break_ties_ = false;
+    VectorXd class_weight_fitted_;
 
     double kernel_between(const VectorXd& left, const VectorXd& right) const;
     VectorXd pair_scores(const MatrixXd& X, int pair) const;
+    MatrixXd ovo_scores(const MatrixXd& X) const;
 
 public:
     NuSVC(double nu = 0.5, int max_iter = 1000, double lr = 0.01, int random_state = -1,
           const std::string& kernel = "rbf", double gamma = 0.0, double degree = 3.0,
-          double coef0 = 0.0, double tol = 1e-3, bool probability = false);
+          double coef0 = 0.0, double tol = 1e-3, bool probability = false,
+          bool shrinking = true, double cache_size = 200.0,
+          const std::string& class_weight = "none",
+          const std::vector<int>& class_weight_labels = {},
+          const std::vector<double>& class_weight_values = {},
+          const std::string& decision_function_shape = "ovr", bool break_ties = false);
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight);
     VectorXi predict_classes(const MatrixXd& X) const override;
     MatrixXd predict_proba(const MatrixXd& X) const override;
+    MatrixXd predict_log_proba(const MatrixXd& X) const;
     VectorXd decision_function(const MatrixXd& X) const override;
+    MatrixXd decision_matrix(const MatrixXd& X) const;
     Params get_params() const override;
     Estimator& set_params(const Params& params) override;
     bool is_fitted() const override { return fitted_; }
@@ -260,14 +298,17 @@ private:
     double tol_;
 
     double kernel_between(const VectorXd& left, const VectorXd& right) const;
+    bool shrinking_ = true;
+    double cache_size_ = 200.0;
 
 public:
     NuSVR(double nu = 0.5, double C = 1.0, int max_iter = 1000,
           double lr = 0.01, int random_state = -1,
           const std::string& kernel = "linear", double gamma = 0.0, double degree = 3.0,
-          double coef0 = 0.0, double tol = 1e-3);
+          double coef0 = 0.0, double tol = 1e-3, bool shrinking = true, double cache_size = 200.0);
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight);
     VectorXd predict(const MatrixXd& X) const override;
     Params get_params() const override;
     Estimator& set_params(const Params& params) override;
@@ -293,9 +334,13 @@ private:
     double lr_;
     int random_state_;
     double tol_;
+    double degree_ = 3.0;
+    double coef0_ = 0.0;
+    bool shrinking_ = true;
+    double cache_size_ = 200.0;
     
     // Support for different kernels
-    enum class Kernel { LINEAR, RBF };
+    enum class Kernel { LINEAR, RBF, POLY, SIGMOID };
     Kernel kernel_;
     
     // Kernel functions
@@ -305,9 +350,11 @@ private:
 
 public:
     OneClassSVM(double nu = 0.5, double gamma = 0.0, const std::string& kernel = "rbf",
-                int max_iter = 1000, double lr = 0.01, int random_state = -1, double tol = 1e-3);
+                int max_iter = 1000, double lr = 0.01, int random_state = -1, double tol = 1e-3,
+                double degree = 3.0, double coef0 = 0.0, bool shrinking = true, double cache_size = 200.0);
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y = VectorXd()) override;
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight);
     
     // Anomaly detection methods
     VectorXi predict(const MatrixXd& X) const;  // +1 for inliers, -1 for outliers

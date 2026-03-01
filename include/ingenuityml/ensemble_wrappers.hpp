@@ -93,19 +93,33 @@ class VotingClassifier : public Estimator, public Classifier {
 private:
     std::vector<std::pair<std::string, std::shared_ptr<Classifier>>> estimators_;
     std::string voting_;
+    VectorXd weights_;
+    bool flatten_transform_;
     bool fitted_;
     VectorXi classes_;
+
+    VectorXd estimator_weights() const;
+    std::vector<MatrixXd> collected_probabilities(const MatrixXd& X) const;
 
 public:
     VotingClassifier(
         const std::vector<std::pair<std::string, std::shared_ptr<Classifier>>>& estimators,
-        const std::string& voting = "hard"
+        const std::string& voting = "hard",
+        const VectorXd& weights = VectorXd(),
+        bool flatten_transform = true
     );
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight);
     VectorXi predict_classes(const MatrixXd& X) const override;
     MatrixXd predict_proba(const MatrixXd& X) const override;
     VectorXd decision_function(const MatrixXd& X) const override;
+    MatrixXd transform(const MatrixXd& X) const;
+    MatrixXd fit_transform(const MatrixXd& X, const VectorXd& y);
+    MatrixXd fit_transform(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight);
+    std::vector<MatrixXd> collected_probabilities_public(const MatrixXd& X) const { return collected_probabilities(X); }
+    const std::string& voting() const { return voting_; }
+    bool flatten_transform() const { return flatten_transform_; }
     Params get_params() const override;
     Estimator& set_params(const Params& params) override;
     bool is_fitted() const override { return fitted_; }
@@ -118,15 +132,21 @@ public:
 class VotingRegressor : public Estimator, public Regressor {
 private:
     std::vector<std::pair<std::string, std::shared_ptr<Regressor>>> estimators_;
+    VectorXd weights_;
     bool fitted_;
 
 public:
     VotingRegressor(
-        const std::vector<std::pair<std::string, std::shared_ptr<Regressor>>>& estimators
+        const std::vector<std::pair<std::string, std::shared_ptr<Regressor>>>& estimators,
+        const VectorXd& weights = VectorXd()
     );
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
+    Estimator& fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight);
     VectorXd predict(const MatrixXd& X) const override;
+    MatrixXd transform(const MatrixXd& X) const;
+    MatrixXd fit_transform(const MatrixXd& X, const VectorXd& y);
+    MatrixXd fit_transform(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight);
     Params get_params() const override;
     Estimator& set_params(const Params& params) override;
     bool is_fitted() const override { return fitted_; }

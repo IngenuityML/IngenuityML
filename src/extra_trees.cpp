@@ -81,10 +81,10 @@ NumpyStream forest_stream(int random_state) {
     return NumpyStream(std::random_device{}());
 }
 
-ingenuityml::VectorXd bootstrap_weights(int n_samples, int tree_seed) {
+ingenuityml::VectorXd bootstrap_weights(int n_samples, int tree_seed, int n_draw) {
     NumpyStream stream(static_cast<uint32_t>(tree_seed));
     ingenuityml::VectorXd weights = ingenuityml::VectorXd::Zero(n_samples);
-    for (int index = 0; index < n_samples; ++index) {
+    for (int index = 0; index < n_draw; ++index) {
         weights(static_cast<Eigen::Index>(stream.randint(static_cast<uint32_t>(n_samples)))) += 1.0;
     }
     return weights;
@@ -96,7 +96,21 @@ namespace ingenuityml {
 namespace ensemble {
 
 Estimator& ExtraTreesClassifier::fit(const MatrixXd& X, const VectorXd& y) {
+    return fit(X, y, VectorXd());
+}
+
+Estimator& ExtraTreesClassifier::fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight) {
     validation::check_X_y(X, y);
+    if (sample_weight.size() != 0 && sample_weight.size() != y.size()) {
+        throw std::invalid_argument("sample_weight must have one value per sample");
+    }
+    if (!bootstrap_ && max_samples_ >= 0.0) {
+        throw std::invalid_argument(
+            "`max_sample` cannot be set if `bootstrap=False`. Either switch to `bootstrap=True` or set `max_sample=None`.");
+    }
+    if (oob_score_ && !bootstrap_) {
+        throw std::invalid_argument("Out of bag estimation only available if bootstrap=True");
+    }
     n_features_ = X.cols();
 
     std::set<int> unique_classes;
@@ -109,16 +123,41 @@ Estimator& ExtraTreesClassifier::fit(const MatrixXd& X, const VectorXd& y) {
         classes_(class_idx++) = cls;
     }
 
-    trees_.clear();
+    int already = 0;
+    if (!warm_start_ || !fitted_) {
+        trees_.clear();
+    } else {
+        already = static_cast<int>(trees_.size());
+        if (n_estimators_ < already) {
+            throw std::invalid_argument("n_estimators must be larger or equal to the number of fitted trees when warm_start is true");
+        }
+    }
     trees_.reserve(n_estimators_);
     NumpyStream rng = forest_stream(random_state_);
     const int n_samples = static_cast<int>(X.rows());
+    int n_draw = n_samples;
+    if (bootstrap_ && max_samples_ >= 0.0) {
+        n_draw = max_samples_ <= 1.0 ? std::max(1, static_cast<int>(max_samples_ * static_cast<double>(n_samples)))
+                                    : static_cast<int>(max_samples_);
+    }
 
     for (int t = 0; t < n_estimators_; ++t) {
         const int tree_seed = static_cast<int>(rng.randint(kRandMax));
-        tree::ExtraTreeClassifier tree(max_depth_, min_samples_split_, min_samples_leaf_, max_features_, tree_seed);
+        if (t < already) {
+            continue;
+        }
+        tree::ExtraTreeClassifier tree(max_depth_, min_samples_split_, min_samples_leaf_, max_features_, tree_seed,
+                                       criterion_, "random", min_weight_fraction_leaf_, max_leaf_nodes_,
+                                       min_impurity_decrease_, class_weight_, class_weight_labels_,
+                                       class_weight_values_, ccp_alpha_, monotonic_cst_);
         if (bootstrap_) {
-            tree.fit(X, y, bootstrap_weights(n_samples, tree_seed));
+            VectorXd weights = bootstrap_weights(n_samples, tree_seed, n_draw);
+            if (sample_weight.size() != 0) {
+                weights.array() *= sample_weight.array();
+            }
+            tree.fit(X, y, weights);
+        } else if (sample_weight.size() != 0) {
+            tree.fit(X, y, sample_weight);
         } else {
             tree.fit(X, y);
         }
@@ -169,6 +208,10 @@ MatrixXd ExtraTreesClassifier::predict_proba(const MatrixXd& X) const {
     return proba;
 }
 
+MatrixXd ExtraTreesClassifier::predict_log_proba(const MatrixXd& X) const {
+    return predict_proba(X).array().log().matrix();
+}
+
 VectorXd ExtraTreesClassifier::decision_function(const MatrixXd& X) const {
     if (!fitted_) {
         throw std::runtime_error("ExtraTreesClassifier not fitted");
@@ -201,19 +244,57 @@ Estimator& ExtraTreesClassifier::set_params(const Params& params) {
 }
 
 Estimator& ExtraTreesRegressor::fit(const MatrixXd& X, const VectorXd& y) {
+    return fit(X, y, VectorXd());
+}
+
+Estimator& ExtraTreesRegressor::fit(const MatrixXd& X, const VectorXd& y, const VectorXd& sample_weight) {
     validation::check_X_y(X, y);
+    if (sample_weight.size() != 0 && sample_weight.size() != y.size()) {
+        throw std::invalid_argument("sample_weight must have one value per sample");
+    }
+    if (!bootstrap_ && max_samples_ >= 0.0) {
+        throw std::invalid_argument(
+            "`max_sample` cannot be set if `bootstrap=False`. Either switch to `bootstrap=True` or set `max_sample=None`.");
+    }
+    if (oob_score_ && !bootstrap_) {
+        throw std::invalid_argument("Out of bag estimation only available if bootstrap=True");
+    }
     n_features_ = X.cols();
 
-    trees_.clear();
+    int already = 0;
+    if (!warm_start_ || !fitted_) {
+        trees_.clear();
+    } else {
+        already = static_cast<int>(trees_.size());
+        if (n_estimators_ < already) {
+            throw std::invalid_argument("n_estimators must be larger or equal to the number of fitted trees when warm_start is true");
+        }
+    }
     trees_.reserve(n_estimators_);
     NumpyStream rng = forest_stream(random_state_);
     const int n_samples = static_cast<int>(X.rows());
+    int n_draw = n_samples;
+    if (bootstrap_ && max_samples_ >= 0.0) {
+        n_draw = max_samples_ <= 1.0 ? std::max(1, static_cast<int>(max_samples_ * static_cast<double>(n_samples)))
+                                    : static_cast<int>(max_samples_);
+    }
 
     for (int t = 0; t < n_estimators_; ++t) {
         const int tree_seed = static_cast<int>(rng.randint(kRandMax));
-        tree::ExtraTreeRegressor tree(max_depth_, min_samples_split_, min_samples_leaf_, max_features_, tree_seed);
+        if (t < already) {
+            continue;
+        }
+        tree::ExtraTreeRegressor tree(max_depth_, min_samples_split_, min_samples_leaf_, max_features_, tree_seed,
+                                      criterion_, "random", min_weight_fraction_leaf_, max_leaf_nodes_,
+                                      min_impurity_decrease_, ccp_alpha_, monotonic_cst_);
         if (bootstrap_) {
-            tree.fit(X, y, bootstrap_weights(n_samples, tree_seed));
+            VectorXd weights = bootstrap_weights(n_samples, tree_seed, n_draw);
+            if (sample_weight.size() != 0) {
+                weights.array() *= sample_weight.array();
+            }
+            tree.fit(X, y, weights);
+        } else if (sample_weight.size() != 0) {
+            tree.fit(X, y, sample_weight);
         } else {
             tree.fit(X, y);
         }

@@ -4,16 +4,58 @@
 #include <algorithm>
 #include <numeric>
 #include <cmath>
+#include <sstream>
 
 namespace ingenuityml {
 namespace impute {
 
 // KNNImputer implementation
 
-KNNImputer::KNNImputer(int n_neighbors, const std::string& metric)
-    : n_neighbors_(n_neighbors), metric_(metric), fitted_(false) {}
+KNNImputer::KNNImputer(int n_neighbors, const std::string& metric, double missing_values, const std::string& weights,
+                       bool add_indicator, bool keep_empty_features)
+    : n_neighbors_(n_neighbors), metric_(metric), missing_value_(missing_values), weights_(weights),
+      add_indicator_(add_indicator), keep_empty_features_(keep_empty_features), fitted_(false) {
+    if (weights_ != "uniform" && weights_ != "distance") {
+        throw std::invalid_argument("weights must be 'uniform' or 'distance'");
+    }
+}
+
+bool KNNImputer::is_missing(double value) const {
+    if (std::isnan(missing_value_)) {
+        return std::isnan(value);
+    }
+    return value == missing_value_;
+}
+
+double KNNImputer::paired_distance(const MatrixXd& left, int left_row, const MatrixXd& right, int right_row) const {
+    double sum = 0.0;
+    int present = 0;
+    const int n_features = static_cast<int>(left.cols());
+    for (int feature = 0; feature < n_features; ++feature) {
+        const double a = left(left_row, feature);
+        const double b = right(right_row, feature);
+        if (std::isnan(a) || std::isnan(b)) {
+            continue;
+        }
+        const double diff = a - b;
+        if (metric_ == "manhattan") {
+            sum += std::abs(diff);
+        } else {
+            sum += diff * diff;
+        }
+        ++present;
+    }
+    if (present == 0) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    if (metric_ == "manhattan") {
+        return sum * static_cast<double>(n_features) / static_cast<double>(present);
+    }
+    return std::sqrt(static_cast<double>(n_features) / static_cast<double>(present) * sum);
+}
 
 Estimator& KNNImputer::fit(const MatrixXd& X, const VectorXd& y) {
+    (void)y;
     if (n_neighbors_ <= 0) {
         throw std::invalid_argument("n_neighbors must be positive");
     }
@@ -21,19 +63,24 @@ Estimator& KNNImputer::fit(const MatrixXd& X, const VectorXd& y) {
         throw std::invalid_argument("X cannot be empty");
     }
     X_fitted_ = X;
-    
-    // Create missing mask (NaN values)
-    missing_mask_.clear();
-    for (int i = 0; i < X.rows(); ++i) {
-        for (int j = 0; j < X.cols(); ++j) {
-            if (std::isnan(X(i, j))) {
-                missing_mask_.push_back(true);
+    valid_column_.assign(static_cast<size_t>(X.cols()), 0);
+    indicator_features_.clear();
+    for (int feature = 0; feature < X.cols(); ++feature) {
+        bool any_observed = false;
+        bool any_missing = false;
+        for (int row = 0; row < X.rows(); ++row) {
+            if (is_missing(X_fitted_(row, feature))) {
+                X_fitted_(row, feature) = std::numeric_limits<double>::quiet_NaN();
+                any_missing = true;
             } else {
-                missing_mask_.push_back(false);
+                any_observed = true;
             }
         }
+        valid_column_[static_cast<size_t>(feature)] = any_observed ? 1 : 0;
+        if (any_missing) {
+            indicator_features_.push_back(feature);
+        }
     }
-    
     fitted_ = true;
     return *this;
 }
@@ -133,27 +180,120 @@ MatrixXd KNNImputer::transform(const MatrixXd& X) const {
     if (!fitted_) {
         throw std::runtime_error("KNNImputer must be fitted before transform");
     }
-    
-    MatrixXd X_imputed = X;
-    
-    for (int i = 0; i < X.rows(); ++i) {
-        VectorXd sample = X.row(i);
-        bool has_missing = false;
-        for (int j = 0; j < sample.size(); ++j) {
-            if (std::isnan(sample(j))) {
-                has_missing = true;
-                break;
+    if (X.cols() != X_fitted_.cols()) {
+        throw std::invalid_argument("X has a different number of features than the fitted data");
+    }
+
+    MatrixXd work = X;
+    std::vector<std::vector<char>> missing(static_cast<size_t>(X.rows()), std::vector<char>(static_cast<size_t>(X.cols()), 0));
+    bool any_valid_missing = false;
+    for (int row = 0; row < X.rows(); ++row) {
+        for (int feature = 0; feature < X.cols(); ++feature) {
+            if (is_missing(work(row, feature))) {
+                work(row, feature) = std::numeric_limits<double>::quiet_NaN();
+                missing[static_cast<size_t>(row)][static_cast<size_t>(feature)] = 1;
+                if (valid_column_[static_cast<size_t>(feature)]) {
+                    any_valid_missing = true;
+                }
             }
         }
-        
-        if (has_missing) {
-            std::vector<int> neighbors = find_neighbors(sample, X_fitted_, n_neighbors_);
-            VectorXd imputed = impute_sample(sample, X_fitted_, neighbors);
-            X_imputed.row(i) = imputed;
+    }
+
+    if (any_valid_missing) {
+        const int n_train = static_cast<int>(X_fitted_.rows());
+        for (int row = 0; row < work.rows(); ++row) {
+            bool row_missing = false;
+            for (int feature = 0; feature < work.cols(); ++feature) {
+                if (valid_column_[static_cast<size_t>(feature)] && missing[static_cast<size_t>(row)][static_cast<size_t>(feature)]) {
+                    row_missing = true;
+                    break;
+                }
+            }
+            if (!row_missing) {
+                continue;
+            }
+            std::vector<double> distances(static_cast<size_t>(n_train));
+            for (int train = 0; train < n_train; ++train) {
+                distances[static_cast<size_t>(train)] = paired_distance(work, row, X_fitted_, train);
+            }
+            for (int feature = 0; feature < work.cols(); ++feature) {
+                if (!valid_column_[static_cast<size_t>(feature)] || !missing[static_cast<size_t>(row)][static_cast<size_t>(feature)]) {
+                    continue;
+                }
+                std::vector<std::pair<double, int>> donors;
+                double observed_sum = 0.0;
+                int observed_count = 0;
+                for (int train = 0; train < n_train; ++train) {
+                    if (std::isnan(X_fitted_(train, feature))) {
+                        continue;
+                    }
+                    observed_sum += X_fitted_(train, feature);
+                    ++observed_count;
+                    if (std::isfinite(distances[static_cast<size_t>(train)])) {
+                        donors.push_back({distances[static_cast<size_t>(train)], train});
+                    }
+                }
+                if (donors.empty()) {
+                    work(row, feature) = observed_count > 0 ? observed_sum / static_cast<double>(observed_count) : 0.0;
+                    continue;
+                }
+                std::sort(donors.begin(), donors.end());
+                const int neighbor_count = std::min(n_neighbors_, static_cast<int>(donors.size()));
+                bool zero_distance = false;
+                for (int neighbor = 0; neighbor < neighbor_count; ++neighbor) {
+                    if (donors[static_cast<size_t>(neighbor)].first == 0.0) {
+                        zero_distance = true;
+                        break;
+                    }
+                }
+                double weighted_sum = 0.0;
+                double weight_sum = 0.0;
+                for (int neighbor = 0; neighbor < neighbor_count; ++neighbor) {
+                    const double distance = donors[static_cast<size_t>(neighbor)].first;
+                    double weight = 1.0;
+                    if (weights_ == "distance") {
+                        weight = zero_distance ? (distance == 0.0 ? 1.0 : 0.0) : 1.0 / distance;
+                    }
+                    weighted_sum += weight * X_fitted_(donors[static_cast<size_t>(neighbor)].second, feature);
+                    weight_sum += weight;
+                }
+                work(row, feature) = weight_sum > 0.0 ? weighted_sum / weight_sum : observed_sum / static_cast<double>(observed_count);
+            }
         }
     }
-    
-    return X_imputed;
+
+    int kept_columns = keep_empty_features_ ? static_cast<int>(work.cols()) : 0;
+    if (!keep_empty_features_) {
+        for (char valid : valid_column_) {
+            kept_columns += valid ? 1 : 0;
+        }
+    }
+    const int indicator_width = add_indicator_ ? static_cast<int>(indicator_features_.size()) : 0;
+    MatrixXd result(work.rows(), kept_columns + indicator_width);
+    int column = 0;
+    for (int feature = 0; feature < work.cols(); ++feature) {
+        if (!keep_empty_features_ && !valid_column_[static_cast<size_t>(feature)]) {
+            continue;
+        }
+        for (int row = 0; row < work.rows(); ++row) {
+            double value = work(row, feature);
+            if (keep_empty_features_ && !valid_column_[static_cast<size_t>(feature)]) {
+                value = 0.0;
+            }
+            result(row, column) = value;
+        }
+        ++column;
+    }
+    if (add_indicator_) {
+        for (int index = 0; index < indicator_width; ++index) {
+            const int feature = indicator_features_[static_cast<size_t>(index)];
+            for (int row = 0; row < work.rows(); ++row) {
+                result(row, column) = missing[static_cast<size_t>(row)][static_cast<size_t>(feature)] ? 1.0 : 0.0;
+            }
+            ++column;
+        }
+    }
+    return result;
 }
 
 MatrixXd KNNImputer::inverse_transform(const MatrixXd& X) const {
@@ -170,6 +310,10 @@ Params KNNImputer::get_params() const {
     Params params;
     params["n_neighbors"] = std::to_string(n_neighbors_);
     params["metric"] = metric_;
+    params["missing_values"] = std::isnan(missing_value_) ? "nan" : std::to_string(missing_value_);
+    params["weights"] = weights_;
+    params["add_indicator"] = add_indicator_ ? "true" : "false";
+    params["keep_empty_features"] = keep_empty_features_ ? "true" : "false";
     return params;
 }
 
@@ -387,11 +531,23 @@ Estimator& IterativeImputer::set_params(const Params& params) {
     return *this;
 }
 
-MissingIndicator::MissingIndicator(const std::string& features)
-    : features_(features), fitted_(false), features_indices_() {
+MissingIndicator::MissingIndicator(const std::string& features, double missing_values, const std::string& sparse,
+                                   bool error_on_new)
+    : features_(features), missing_value_(missing_values), sparse_(sparse), error_on_new_(error_on_new),
+      fitted_(false), features_indices_() {
     if (features_ != "missing-only" && features_ != "all") {
         throw std::invalid_argument("features must be \"missing-only\" or \"all\"");
     }
+    if (sparse_ != "auto" && sparse_ != "true" && sparse_ != "false") {
+        throw std::invalid_argument("sparse must be 'auto', True, or False");
+    }
+}
+
+bool MissingIndicator::is_missing(double value) const {
+    if (std::isnan(missing_value_)) {
+        return std::isnan(value);
+    }
+    return value == missing_value_;
 }
 
 Estimator& MissingIndicator::fit(const MatrixXd& X, const VectorXd& y) {
@@ -400,6 +556,7 @@ Estimator& MissingIndicator::fit(const MatrixXd& X, const VectorXd& y) {
         throw std::invalid_argument("features must be \"missing-only\" or \"all\"");
     }
 
+    n_features_ = static_cast<int>(X.cols());
     features_indices_.clear();
     if (features_ == "all") {
         for (int j = 0; j < X.cols(); ++j) {
@@ -409,7 +566,7 @@ Estimator& MissingIndicator::fit(const MatrixXd& X, const VectorXd& y) {
         for (int j = 0; j < X.cols(); ++j) {
             bool has_missing = false;
             for (int i = 0; i < X.rows(); ++i) {
-                if (std::isnan(X(i, j))) {
+                if (is_missing(X(i, j))) {
                     has_missing = true;
                     break;
                 }
@@ -428,11 +585,41 @@ MatrixXd MissingIndicator::transform(const MatrixXd& X) const {
     if (!fitted_) {
         throw std::runtime_error("MissingIndicator must be fitted before transform");
     }
+    if (X.cols() != n_features_) {
+        throw std::invalid_argument("X has a different number of features than the fitted data");
+    }
+    if (features_ == "missing-only" && error_on_new_) {
+        std::vector<int> unexpected;
+        for (int column = 0; column < X.cols(); ++column) {
+            bool was_seen = std::find(features_indices_.begin(), features_indices_.end(), column) != features_indices_.end();
+            if (was_seen) {
+                continue;
+            }
+            for (int row = 0; row < X.rows(); ++row) {
+                if (is_missing(X(row, column))) {
+                    unexpected.push_back(column);
+                    break;
+                }
+            }
+        }
+        if (!unexpected.empty()) {
+            std::ostringstream message;
+            message << "The features [";
+            for (size_t index = 0; index < unexpected.size(); ++index) {
+                if (index > 0) {
+                    message << " ";
+                }
+                message << unexpected[index];
+            }
+            message << "] have missing values in transform but have no missing values in fit.";
+            throw std::invalid_argument(message.str());
+        }
+    }
     MatrixXd indicators(X.rows(), static_cast<int>(features_indices_.size()));
     for (int i = 0; i < X.rows(); ++i) {
         for (size_t k = 0; k < features_indices_.size(); ++k) {
             int col = features_indices_[k];
-            indicators(i, static_cast<int>(k)) = std::isnan(X(i, col)) ? 1.0 : 0.0;
+            indicators(i, static_cast<int>(k)) = is_missing(X(i, col)) ? 1.0 : 0.0;
         }
     }
     return indicators;
@@ -450,6 +637,9 @@ MatrixXd MissingIndicator::fit_transform(const MatrixXd& X, const VectorXd& y) {
 Params MissingIndicator::get_params() const {
     Params params;
     params["features"] = features_;
+    params["missing_values"] = std::isnan(missing_value_) ? "nan" : std::to_string(missing_value_);
+    params["sparse"] = sparse_;
+    params["error_on_new"] = error_on_new_ ? "true" : "false";
     return params;
 }
 
@@ -459,6 +649,18 @@ Estimator& MissingIndicator::set_params(const Params& params) {
         throw std::invalid_argument("features must be \"missing-only\" or \"all\"");
     }
     features_ = features;
+    auto sparse = params.find("sparse");
+    if (sparse != params.end()) {
+        sparse_ = sparse->second;
+    }
+    auto error_on_new = params.find("error_on_new");
+    if (error_on_new != params.end()) {
+        error_on_new_ = error_on_new->second == "true" || error_on_new->second == "1";
+    }
+    auto missing = params.find("missing_values");
+    if (missing != params.end()) {
+        missing_value_ = missing->second == "nan" ? std::numeric_limits<double>::quiet_NaN() : std::stod(missing->second);
+    }
     return *this;
 }
 

@@ -43,15 +43,53 @@ VectorXd gather(const VectorXd& values, const std::vector<int>& rows) {
     return out;
 }
 
+bool integer_valued(const VectorXd& values) {
+    for (int row = 0; row < values.size(); ++row) {
+        if (std::abs(values(row) - std::round(values(row))) > 1e-8) {
+            return false;
+        }
+    }
+    return true;
+}
+
+VectorXd label_codes(const VectorXd& y, const std::vector<double>& classes) {
+    VectorXd codes(y.size());
+    for (int row = 0; row < y.size(); ++row) {
+        int index = category_index(classes, y(row));
+        if (index < 0) {
+            throw std::invalid_argument("y contains a label outside the fitted classes");
+        }
+        codes(row) = static_cast<double>(index);
+    }
+    return codes;
+}
+
+std::vector<double> feature_categories(const VectorXd& column, const std::vector<double>& supplied) {
+    if (supplied.empty()) {
+        return sorted_categories(column);
+    }
+    for (size_t index = 1; index < supplied.size(); ++index) {
+        if (!(supplied[index] > supplied[index - 1])) {
+            throw std::invalid_argument("Unsorted categories are not supported for numerical categories");
+        }
+    }
+    return supplied;
+}
+
 } // namespace
 
-TargetEncoder::TargetEncoder(double smooth, int cv, bool auto_smooth, bool shuffle, int random_state)
-    : smooth_(smooth), auto_smooth_(auto_smooth), cv_(cv), shuffle_(shuffle), random_state_(random_state) {
+TargetEncoder::TargetEncoder(double smooth, int cv, bool auto_smooth, bool shuffle, int random_state,
+                             const std::vector<std::vector<double>>& categories, const std::string& target_type)
+    : smooth_(smooth), auto_smooth_(auto_smooth), cv_(cv), shuffle_(shuffle), random_state_(random_state),
+      target_type_(target_type), supplied_categories_(categories) {
     if (smooth_ < 0.0) {
         throw std::invalid_argument("smooth must be non-negative");
     }
     if (cv_ < 2) {
         throw std::invalid_argument("cv must be at least 2");
+    }
+    if (target_type_ != "auto" && target_type_ != "continuous" && target_type_ != "binary" && target_type_ != "multiclass") {
+        throw std::invalid_argument("target_type must be 'auto', 'continuous', 'binary', or 'multiclass'");
     }
 }
 
@@ -105,14 +143,73 @@ std::vector<double> TargetEncoder::encode_feature(const VectorXd& column, const 
 
 Estimator& TargetEncoder::fit(const MatrixXd& X, const VectorXd& y) {
     validation::check_X_y(X, y);
-    target_mean_ = y.mean();
-    double variance = population_variance(y, target_mean_);
+    if (!supplied_categories_.empty() && static_cast<int>(supplied_categories_.size()) != X.cols()) {
+        throw std::invalid_argument("categories must contain one list per feature");
+    }
+    const bool labels_are_integral = integer_valued(y);
+    const std::vector<double> labels = sorted_categories(y);
+    if (target_type_ == "auto") {
+        if (!labels_are_integral || labels.size() < 2) {
+            resolved_target_type_ = "continuous";
+        } else if (labels.size() == 2) {
+            resolved_target_type_ = "binary";
+        } else {
+            resolved_target_type_ = "multiclass";
+        }
+    } else {
+        resolved_target_type_ = target_type_;
+    }
+
+    classes_ = labels;
+    VectorXd encoded_target = y;
+    if (resolved_target_type_ == "binary") {
+        encoded_target = label_codes(y, classes_);
+    }
+    target_mean_ = resolved_target_type_ == "multiclass" ? 0.0 : encoded_target.mean();
+    double variance = population_variance(encoded_target, target_mean_);
+
     categories_.assign(static_cast<size_t>(X.cols()), {});
-    encodings_.assign(static_cast<size_t>(X.cols()), {});
     for (int feature = 0; feature < X.cols(); ++feature) {
-        categories_[static_cast<size_t>(feature)] = sorted_categories(X.col(feature));
-        encodings_[static_cast<size_t>(feature)] = encode_feature(
-            X.col(feature), y, target_mean_, variance, categories_[static_cast<size_t>(feature)]);
+        const std::vector<double> supplied = supplied_categories_.empty()
+            ? std::vector<double>()
+            : supplied_categories_[static_cast<size_t>(feature)];
+        categories_[static_cast<size_t>(feature)] = feature_categories(X.col(feature), supplied);
+    }
+
+    encodings_.clear();
+    class_means_.clear();
+    if (resolved_target_type_ == "multiclass") {
+        if (classes_.size() < 2) {
+            throw std::invalid_argument("multiclass target_type requires at least two classes");
+        }
+        class_means_.assign(classes_.size(), 0.0);
+        for (size_t cls = 0; cls < classes_.size(); ++cls) {
+            VectorXd indicator(y.size());
+            for (int row = 0; row < y.size(); ++row) {
+                indicator(row) = y(row) == classes_[cls] ? 1.0 : 0.0;
+            }
+            class_means_[cls] = indicator.mean();
+            double class_variance = population_variance(indicator, class_means_[cls]);
+            for (int feature = 0; feature < X.cols(); ++feature) {
+                encodings_.push_back(encode_feature(
+                    X.col(feature), indicator, class_means_[cls], class_variance, categories_[static_cast<size_t>(feature)]));
+            }
+        }
+        std::vector<std::vector<double>> feature_major;
+        const int n_features = static_cast<int>(X.cols());
+        const int n_classes = static_cast<int>(classes_.size());
+        feature_major.reserve(static_cast<size_t>(n_features * n_classes));
+        for (int feature = 0; feature < n_features; ++feature) {
+            for (int cls = 0; cls < n_classes; ++cls) {
+                feature_major.push_back(encodings_[static_cast<size_t>(cls * n_features + feature)]);
+            }
+        }
+        encodings_ = std::move(feature_major);
+    } else {
+        for (int feature = 0; feature < X.cols(); ++feature) {
+            encodings_.push_back(encode_feature(
+                X.col(feature), encoded_target, target_mean_, variance, categories_[static_cast<size_t>(feature)]));
+        }
     }
     fitted_ = true;
     return *this;
@@ -126,13 +223,19 @@ MatrixXd TargetEncoder::transform(const MatrixXd& X) const {
     if (X.cols() != static_cast<int>(categories_.size())) {
         throw std::invalid_argument("X has a different number of features than the fitted encoder");
     }
-    MatrixXd encoded(X.rows(), X.cols());
-    for (int feature = 0; feature < X.cols(); ++feature) {
+    const int n_features = static_cast<int>(categories_.size());
+    const int n_classes = resolved_target_type_ == "multiclass" ? static_cast<int>(classes_.size()) : 1;
+    MatrixXd encoded(X.rows(), n_features * n_classes);
+    for (int feature = 0; feature < n_features; ++feature) {
         const auto& categories = categories_[static_cast<size_t>(feature)];
-        const auto& encoding = encodings_[static_cast<size_t>(feature)];
-        for (int row = 0; row < X.rows(); ++row) {
-            int index = category_index(categories, X(row, feature));
-            encoded(row, feature) = index < 0 ? target_mean_ : encoding[static_cast<size_t>(index)];
+        for (int cls = 0; cls < n_classes; ++cls) {
+            const int column = feature * n_classes + cls;
+            const auto& encoding = encodings_[static_cast<size_t>(column)];
+            const double fallback = n_classes == 1 ? target_mean_ : class_means_[static_cast<size_t>(cls)];
+            for (int row = 0; row < X.rows(); ++row) {
+                int index = category_index(categories, X(row, feature));
+                encoded(row, column) = index < 0 ? fallback : encoding[static_cast<size_t>(index)];
+            }
         }
     }
     return encoded;
@@ -144,11 +247,15 @@ MatrixXd TargetEncoder::inverse_transform(const MatrixXd&) const {
 
 MatrixXd TargetEncoder::fit_transform(const MatrixXd& X, const VectorXd& y) {
     fit(X, y);
+    if (resolved_target_type_ == "multiclass") {
+        return transform(X);
+    }
+    VectorXd encoded_target = resolved_target_type_ == "binary" ? label_codes(y, classes_) : y;
     model_selection::KFold splitter(cv_, shuffle_, random_state_);
-    auto splits = splitter.split(X, y);
+    auto splits = splitter.split(X, encoded_target);
     MatrixXd encoded(X.rows(), X.cols());
     for (const auto& split : splits) {
-        VectorXd y_train = gather(y, split.first);
+        VectorXd y_train = gather(encoded_target, split.first);
         double train_mean = y_train.mean();
         double train_variance = population_variance(y_train, train_mean);
         for (int feature = 0; feature < X.cols(); ++feature) {

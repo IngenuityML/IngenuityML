@@ -5,6 +5,7 @@
 #include <vector>
 #include <string>
 #include <cmath>
+#include <limits>
 
 namespace ingenuityml {
 namespace impute {
@@ -24,9 +25,17 @@ class KNNImputer : public Estimator, public Transformer {
 private:
     int n_neighbors_;
     std::string metric_;
+    double missing_value_;
+    std::string weights_;
+    bool add_indicator_;
+    bool keep_empty_features_;
     bool fitted_;
     MatrixXd X_fitted_;
-    std::vector<bool> missing_mask_;
+    std::vector<char> valid_column_;
+    std::vector<int> indicator_features_;
+
+    bool is_missing(double value) const;
+    double paired_distance(const MatrixXd& left, int left_row, const MatrixXd& right, int right_row) const;
 
 public:
     /**
@@ -34,7 +43,10 @@ public:
      * @param n_neighbors Number of neighbors to use
      * @param metric Distance metric ("euclidean", "manhattan", "minkowski")
      */
-    KNNImputer(int n_neighbors = 5, const std::string& metric = "euclidean");
+    KNNImputer(int n_neighbors = 5, const std::string& metric = "euclidean",
+               double missing_values = std::numeric_limits<double>::quiet_NaN(),
+               const std::string& weights = "uniform", bool add_indicator = false,
+               bool keep_empty_features = false);
     
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     MatrixXd transform(const MatrixXd& X) const override;
@@ -114,11 +126,22 @@ private:
 class MissingIndicator : public Estimator, public Transformer {
 private:
     std::string features_;
+    double missing_value_;
+    std::string sparse_;
+    bool error_on_new_;
     bool fitted_;
+    int n_features_ = 0;
     std::vector<int> features_indices_;
 
+    bool is_missing(double value) const;
+
 public:
-    explicit MissingIndicator(const std::string& features = "missing-only");
+    explicit MissingIndicator(const std::string& features = "missing-only",
+                              double missing_values = std::numeric_limits<double>::quiet_NaN(),
+                              const std::string& sparse = "auto",
+                              bool error_on_new = true);
+
+    bool wants_sparse() const { return sparse_ == "true"; }
 
     Estimator& fit(const MatrixXd& X, const VectorXd& y) override;
     MatrixXd transform(const MatrixXd& X) const override;
